@@ -1,4 +1,5 @@
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PaperType {
     Letter,
     Legal,
@@ -15,6 +16,20 @@ impl PaperType {
             PaperType::A5 => (148.0, 210.0),
             PaperType::Letter | PaperType::Custom => (215.9, 279.4),
         }
+    }
+
+    /// Reverse-map page dimensions (mm) back to a named paper type, falling back
+    /// to [`PaperType::Custom`] when they don't match a known size. Used when
+    /// loading a saved layout to restore the paper-type selection.
+    pub fn from_dimensions_mm(width_mm: f32, height_mm: f32) -> Self {
+        const TOLERANCE_MM: f32 = 0.5;
+        for paper in [Self::Letter, Self::Legal, Self::A4, Self::A5] {
+            let (w, h) = paper.dimensions_mm();
+            if (w - width_mm).abs() < TOLERANCE_MM && (h - height_mm).abs() < TOLERANCE_MM {
+                return paper;
+            }
+        }
+        Self::Custom
     }
 
     pub fn name(&self) -> &'static str {
@@ -64,6 +79,7 @@ impl MeasurementSystem {
 use crate::types::{FlashcardError, Result};
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FlashcardOptions {
     pub page_width_mm: f32,
     pub page_height_mm: f32,
@@ -123,5 +139,31 @@ impl FlashcardOptions {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_maps_known_paper_sizes() {
+        for paper in [
+            PaperType::Letter,
+            PaperType::Legal,
+            PaperType::A4,
+            PaperType::A5,
+        ] {
+            let (w, h) = paper.dimensions_mm();
+            assert_eq!(PaperType::from_dimensions_mm(w, h), paper);
+        }
+    }
+
+    #[test]
+    fn reverse_maps_unknown_size_to_custom() {
+        assert_eq!(
+            PaperType::from_dimensions_mm(123.0, 456.0),
+            PaperType::Custom
+        );
     }
 }
