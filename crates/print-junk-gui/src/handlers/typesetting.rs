@@ -20,12 +20,16 @@ fn convert(
     kind: InputFormat,
     payload: &str,
     resolver: &dyn pdf_typeset::AssetResolver,
-    smart: bool,
-) -> pdf_typeset::ImportedDoc {
-    match kind {
-        InputFormat::Markdown => pdf_typeset::import_markdown(payload, resolver, smart),
-        _ => pdf_typeset::import_html(payload, resolver),
-    }
+    options: &pdf_typeset::ConversionOptions,
+) -> pdf_typeset::PreparedDocument {
+    pdf_typeset::prepare(
+        &TypesetInput {
+            text: payload.to_string(),
+            format: kind,
+        },
+        resolver,
+        options,
+    )
 }
 
 fn send_error(update_tx: &mpsc::UnboundedSender<PdfUpdate>, message: String) {
@@ -80,12 +84,8 @@ pub async fn handle_import(
         let imported = pdf_import::fetch(&source).map_err(|e| format!("Import failed: {e}"))?;
         // Capture the assets the importer fetches so they can be cached offline.
         let cap = pdf_typeset::CapturingResolver::new(&imported);
-        let doc = convert(
-            imported.kind,
-            &imported.payload,
-            &cap,
-            config.smart_punctuation,
-        );
+        let conversion = pdf_typeset::ConversionOptions::from_config(&config);
+        let doc = convert(imported.kind, &imported.payload, &cap, &conversion);
         let raw_assets = cap.into_assets();
         // The import emits content only; the extracted title seeds the template's
         // title page unless the user already chose one. The UI mirrors this same
@@ -95,7 +95,7 @@ pub async fn handle_import(
         {
             config.doc_title.clone_from(title);
         }
-        let pdf = pdf_typeset::compile_imported(&doc, &config)
+        let pdf = pdf_typeset::compile_prepared(&doc, &config)
             .map_err(|e| format!("Typesetting failed: {e}"))?;
         // Read after conversion — figure upgrades are counted as they resolve.
         let asset_report = imported.asset_report();
@@ -105,12 +105,13 @@ pub async fn handle_import(
             imported.payload,
             raw_assets,
             doc,
+            conversion,
             pdf,
             asset_report,
         ))
     });
     match task.await {
-        Ok(Ok((source, kind, payload, raw_assets, doc, pdf_bytes, asset_report))) => {
+        Ok(Ok((source, kind, payload, raw_assets, doc, conversion, pdf_bytes, asset_report))) => {
             let page_count = count_pdf_pages(&pdf_bytes);
             let _ = update_tx.send(PdfUpdate::TypesetImported {
                 pdf_bytes,
@@ -124,6 +125,7 @@ pub async fn handle_import(
                 outline: Arc::new(doc.outline),
                 title: doc.title,
                 stats: doc.stats,
+                conversion,
                 asset_report,
             });
         }
@@ -145,14 +147,15 @@ pub async fn handle_reconvert(
 ) {
     let task = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let resolver = pdf_typeset::MapResolver::new(raw_assets.iter().cloned());
-        let doc = convert(kind, &payload, &resolver, config.smart_punctuation);
+        let conversion = pdf_typeset::ConversionOptions::from_config(&config);
+        let doc = convert(kind, &payload, &resolver, &conversion);
         let assembled = pdf_typeset::assemble_body(&doc.body, &doc.outline, &overrides);
         let pdf = pdf_typeset::compile_body(&assembled, &doc.assets, &config)
             .map_err(|e| format!("Typesetting failed: {e}"))?;
-        Ok((doc, pdf))
+        Ok((doc, conversion, pdf))
     });
     match task.await {
-        Ok(Ok((doc, pdf_bytes))) => {
+        Ok(Ok((doc, conversion, pdf_bytes))) => {
             let page_count = count_pdf_pages(&pdf_bytes);
             let _ = update_tx.send(PdfUpdate::TypesetReconverted {
                 pdf_bytes,
@@ -162,6 +165,7 @@ pub async fn handle_reconvert(
                 outline: Arc::new(doc.outline),
                 title: doc.title,
                 stats: doc.stats,
+                conversion,
             });
         }
         Ok(Err(msg)) => send_error(update_tx, msg),
@@ -317,7 +321,7 @@ mod tests {
             } => {
                 assert!(!pdf_bytes.is_empty() && page_count >= 1, "valid PDF");
                 assert_eq!(stats.citations, 1, "one citation linked");
-                assert!(stats.math_tex >= 1, "native math converted");
+                assert!(stats.math_native >= 1, "native math converted");
                 assert!(
                     raw_assets.iter().any(|(n, _)| n == "fig.png"),
                     "the fetched image was captured for caching"

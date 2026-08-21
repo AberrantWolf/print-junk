@@ -48,7 +48,7 @@ pub enum BreakPosition {
 
 /// A user-defined page break: when a line equals `pattern` (trimmed), insert a
 /// page break before/after it or in place of it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageBreakRule {
     pub pattern: String,
     pub position: BreakPosition,

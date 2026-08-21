@@ -1,6 +1,6 @@
 //! Document outline for imported documents, and per-section overrides.
 //!
-//! The HTML importer records one [`OutlineEntry`] per heading it emits, carrying
+//! Source preparation records one [`OutlineEntry`] per heading it emits, carrying
 //! a byte offset into the converted body. A section's extent runs from its
 //! heading to the next heading of equal or shallower level, so hiding an entry
 //! hides its whole subtree. [`assemble_body`] applies a set of

@@ -9,6 +9,7 @@
 
 mod asset;
 mod config;
+mod document;
 mod html;
 mod markup;
 mod math;
@@ -20,9 +21,11 @@ pub use config::{
     BreakPosition, Color, FontChoice, HAlign, HeadingStyle, InputFormat, PageBreakRule,
     TableBorder, TableStyle, TypesetConfig, TypesetInput,
 };
-pub use html::{AssetResolver, CapturingResolver, ImportStats, ImportedDoc, MapResolver, NoAssets};
-pub use markup::import_markdown;
-pub use math::{MathAsset, MathPipeline, MathRender, MathSource, Tex2TypstRs, TexMathEngine, Tier};
+pub use document::{ConversionOptions, ImportStats, PreparedDocument};
+pub use html::{AssetResolver, CapturingResolver, MapResolver, NoAssets};
+pub use math::{
+    MathAsset, MathPipeline, MathProfile, MathRender, MathSource, Tex2TypstRs, TexMathEngine, Tier,
+};
 pub use outline::{FRONT_MATTER_ID, OutlineEntry, SectionOverride, assemble_body};
 
 use typst::layout::PagedDocument;
@@ -53,32 +56,32 @@ const DEFAULT_SERIF_PREFERENCES: &[&str] = &[
 
 /// Typeset `input` into PDF bytes according to `config`.
 pub fn typeset(input: &TypesetInput, config: &TypesetConfig) -> Result<Vec<u8>, TypesetError> {
-    let effective = effective_config(config);
-    let body = markup::to_typst_body(input, &effective.page_breaks, effective.smart_punctuation);
-    let source = template::build_source(&effective, &body);
-    let engine = build_engine(source, TypstKitFontOptions::default(), &[]);
-    engine_to_pdf(&engine)
+    let options = ConversionOptions::from_config(config);
+    let doc = prepare(input, &NoAssets, &options);
+    compile_prepared(&doc, config)
 }
 
-/// Convert a structured HTML document (e.g. arXiv/LaTeXML) into a typesettable
-/// [`ImportedDoc`] — Typst `body` markup plus its assets (math SVGs, fetched
-/// images). This is the expensive, config-independent half of an import: it
-/// walks the DOM and validates every equation. Images are fetched through
-/// `resolver`; the source's table of contents and page chrome are dropped.
-///
-/// The body is content only. The extracted [`ImportedDoc::title`] is returned for
-/// the caller to feed into [`TypesetConfig::doc_title`] — the template owns all
-/// front matter (title page, table of contents), so the import never duplicates it.
-///
-/// Separated from [`compile_imported`] so callers can convert once and re-compile
-/// to different page sizes/margins cheaply. The logged [`ImportStats`] record how
-/// the math degraded across tiers.
-pub fn import_html(html: &str, resolver: &dyn AssetResolver) -> ImportedDoc {
-    let doc = html::import(html, resolver);
-    let s = &doc.stats;
+/// Convert any supported source format into Typst body markup and required
+/// assets. This is the config-independent preparation phase reused by direct,
+/// imported, CLI, and restored documents.
+pub fn prepare(
+    input: &TypesetInput,
+    resolver: &dyn AssetResolver,
+    options: &ConversionOptions,
+) -> PreparedDocument {
+    let doc = match input.format {
+        InputFormat::Markdown => markup::import_markdown(&input.text, resolver, options),
+        InputFormat::Plaintext => markup::prepare_plaintext(&input.text, &options.page_breaks),
+        InputFormat::Html => {
+            let html = markup::pagebreak_html(&input.text, &options.page_breaks);
+            html::import(&html, resolver)
+        }
+    };
+    let s = doc.stats;
     log::info!(
-        "imported: math {} native / {} image / {} raw, images {} ok / {} failed, {} footnotes, {} citations",
-        s.math_tex,
+        "prepared {:?}: math {} native / {} image / {} raw, images {} ok / {} failed, {} footnotes, {} citations",
+        input.format,
+        s.math_native,
         s.math_image,
         s.math_raw,
         s.images_ok,
@@ -89,18 +92,18 @@ pub fn import_html(html: &str, resolver: &dyn AssetResolver) -> ImportedDoc {
     doc
 }
 
-/// Compile an already-converted [`ImportedDoc`] to PDF bytes under `config`. The
+/// Compile an already-prepared document to PDF bytes under `config`. The
 /// cheap, repeatable half of an import: no DOM walk, no network — only the
 /// template (page size, margins, fonts) varies.
-pub fn compile_imported(
-    doc: &ImportedDoc,
+pub fn compile_prepared(
+    doc: &PreparedDocument,
     config: &TypesetConfig,
 ) -> Result<Vec<u8>, TypesetError> {
     compile_body(&doc.body, &doc.assets, config)
 }
 
 /// Compile pre-converted Typst `body` markup plus its named `assets` to PDF under
-/// `config`. The primitive behind [`compile_imported`]; taking slices lets the GUI
+/// `config`. The primitive behind [`compile_prepared`]; taking slices lets the GUI
 /// recompile a cached (e.g. `Arc`-shared) import without cloning its asset bytes.
 pub fn compile_body(
     body: &str,
@@ -111,16 +114,6 @@ pub fn compile_body(
     let source = template::build_source(&effective, body);
     let engine = build_engine(source, TypstKitFontOptions::default(), assets);
     engine_to_pdf(&engine)
-}
-
-/// Import a structured HTML document and typeset it to PDF in one call —
-/// [`import_html`] followed by [`compile_imported`].
-pub fn typeset_html(
-    html: &str,
-    resolver: &dyn AssetResolver,
-    config: &TypesetConfig,
-) -> Result<Vec<u8>, TypesetError> {
-    compile_imported(&import_html(html, resolver), config)
 }
 
 /// Resolve a sensible default serif when no body font is chosen, so output isn't
@@ -206,6 +199,13 @@ mod tests {
         let pdf = typeset(&input, &TypesetConfig::default()).expect("typeset");
         assert!(pdf.starts_with(b"%PDF"), "output should be a PDF");
         assert!(pdf.len() > 500, "PDF unexpectedly tiny");
+    }
+
+    #[test]
+    fn direct_markdown_svg_math_fallback_typesets_to_pdf() {
+        let input = md(r"A fallback: $\operatornamewithlimits{argmax}_{x} f(x)$.");
+        let pdf = typeset(&input, &TypesetConfig::default()).expect("typeset fallback asset");
+        assert!(pdf.starts_with(b"%PDF"));
     }
 
     #[test]

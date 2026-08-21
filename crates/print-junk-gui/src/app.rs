@@ -567,6 +567,7 @@ impl eframe::App for PrintJunkApp {
                     outline,
                     title,
                     stats,
+                    conversion,
                     asset_report,
                 } => {
                     self.typesetting_state.importing = false;
@@ -604,6 +605,7 @@ impl eframe::App for PrintJunkApp {
                             outline,
                             title,
                             stats,
+                            conversion,
                         }),
                         reconvert_requested: true,
                     });
@@ -622,6 +624,7 @@ impl eframe::App for PrintJunkApp {
                     outline,
                     title,
                     stats,
+                    conversion,
                 } => {
                     self.typesetting_state.preview_page_count = page_count;
                     if let Some(import) = self.typesetting_state.import.as_mut() {
@@ -631,6 +634,7 @@ impl eframe::App for PrintJunkApp {
                             outline,
                             title,
                             stats,
+                            conversion,
                         });
                     }
                     self.progress = None;

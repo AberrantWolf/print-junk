@@ -1,6 +1,10 @@
+#[cfg(feature = "pdf-viewer")]
 use pdf_async_runtime::DocumentId;
+#[cfg(feature = "pdf-viewer")]
 use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "pdf-viewer")]
 use std::path::PathBuf;
+#[cfg(feature = "pdf-viewer")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // Page rendering lives in the shared `junk-libs-platen` crate (driven from
@@ -25,6 +29,7 @@ const MAX_CACHED_PAGES: usize = 50;
 
 /// Quantize a zoom fraction to a discrete percentage for cache keys.
 /// Steps: every 25% from 25-100, every 50% from 100-400.
+#[cfg(feature = "pdf-viewer")]
 pub fn quantize_zoom(zoom: f32) -> u32 {
     let percent = (zoom * 100.0).round() as i32;
     let clamped = percent.clamp(25, 400);

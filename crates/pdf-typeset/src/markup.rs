@@ -3,14 +3,16 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::asset::AssetRegistry;
-use crate::config::{BreakPosition, InputFormat, PageBreakRule, TypesetInput};
+use crate::config::{BreakPosition, PageBreakRule};
+use crate::math::MathRenderer;
 use crate::outline::{OutlineEntry, SECTION_MARK, strip_markers};
 use crate::typst_table::{Align, Cell, Table as TypstTable};
-use crate::{AssetResolver, ImportStats, ImportedDoc, NoAssets};
+use crate::{AssetResolver, ConversionOptions, ImportStats, MathProfile, PreparedDocument};
 
 /// Characters that carry markup meaning in Typst and must be backslash-escaped
 /// when emitting literal text. Brackets are included so literal `[`/`]` don't
@@ -19,24 +21,25 @@ const INLINE_SPECIALS: &[char] = &[
     '\\', '`', '*', '_', '#', '$', '<', '>', '@', '~', '=', '-', '+', '[', ']',
 ];
 
-/// Convert an input document to a Typst body, inserting `#pagebreak()` at the
-/// boundaries produced by `rules`. `smart` enables Markdown smart punctuation
-/// (typographic dashes/ellipses); quote handling is set in the template.
-pub fn to_typst_body(input: &TypesetInput, rules: &[PageBreakRule], smart: bool) -> String {
-    let pages = paginate(&input.text, rules);
-    let chunks: Vec<String> = pages
+pub(crate) fn prepare_plaintext(text: &str, rules: &[PageBreakRule]) -> PreparedDocument {
+    let body = paginate(text, rules)
         .iter()
-        .map(|p| convert(p, input.format, smart))
-        .collect();
-    chunks.join("\n\n#pagebreak()\n\n")
+        .map(|page| plaintext_to_typst(page))
+        .collect::<Vec<_>>()
+        .join("\n\n#pagebreak()\n\n");
+    PreparedDocument {
+        body,
+        assets: Vec::new(),
+        outline: Vec::new(),
+        title: None,
+        stats: ImportStats::default(),
+    }
 }
 
-fn convert(text: &str, format: InputFormat, smart: bool) -> String {
-    match format {
-        InputFormat::Markdown => markdown_to_typst(text, smart),
-        InputFormat::Plaintext => plaintext_to_typst(text),
-        InputFormat::Html => plaintext_to_typst(&html_to_text(text)),
-    }
+/// Preserve exact-line page-break rules in structured HTML by inserting a
+/// private empty element that the DOM importer recognizes.
+pub(crate) fn pagebreak_html(text: &str, rules: &[PageBreakRule]) -> String {
+    paginate(text, rules).join("\n<div data-print-junk-pagebreak></div>\n")
 }
 
 // =============================================================================
@@ -73,6 +76,112 @@ fn paginate(text: &str, rules: &[PageBreakRule]) -> Vec<String> {
     } else {
         out
     }
+}
+
+/// Markdown-aware form of [`paginate`]. Exact-line rules are ignored inside
+/// fenced/indented code and display math so preprocessing cannot split a
+/// protected construct into two invalid parser inputs.
+fn paginate_markdown(text: &str, rules: &[PageBreakRule]) -> Vec<String> {
+    let mut pages = vec![String::new()];
+    let protected = markdown_protected_ranges(text);
+    let mut offset = 0usize;
+    for line in text.lines() {
+        let line_range = offset..offset + line.len();
+        offset += line.len() + 1; // `lines()` removes the newline.
+        if protected
+            .iter()
+            .any(|range| ranges_overlap(&line_range, range))
+        {
+            push_line(&mut pages, line);
+            continue;
+        }
+        match rules.iter().find(|r| line_matches(line, &r.pattern)) {
+            Some(rule) => match rule.position {
+                BreakPosition::Replace => pages.push(String::new()),
+                BreakPosition::Before => {
+                    pages.push(String::new());
+                    push_line(&mut pages, line);
+                }
+                BreakPosition::After => {
+                    push_line(&mut pages, line);
+                    pages.push(String::new());
+                }
+            },
+            None => push_line(&mut pages, line),
+        }
+    }
+    let pages: Vec<_> = pages
+        .into_iter()
+        .filter(|page| !page.trim().is_empty())
+        .collect();
+    if pages.is_empty() {
+        vec![String::new()]
+    } else {
+        pages
+    }
+}
+
+fn ranges_overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn markdown_protected_ranges(text: &str) -> Vec<Range<usize>> {
+    // Raw delimiter pairing supplements parser events: content such as `-----`
+    // can be interpreted as a thematic break before the math extension claims
+    // the block, but a page-break rule still must not split its `$$` pair.
+    let mut ranges = display_math_ranges(text);
+    let mut code_block_start = None;
+    for (event, range) in Parser::new_ext(text, markdown_options(false)).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code_block_start = Some(range.start),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(start) = code_block_start.take() {
+                    ranges.push(start..range.end);
+                }
+            }
+            Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => ranges.push(range),
+            _ => {}
+        }
+    }
+    ranges
+}
+
+fn display_math_ranges(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut open = None;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            let backslashes = bytes[..i]
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b'\\')
+                .count();
+            if backslashes % 2 == 0 {
+                if let Some(start) = open.take() {
+                    ranges.push(start..i + 2);
+                } else {
+                    open = Some(i);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    ranges
+}
+
+fn markdown_options(smart: bool) -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_MATH);
+    if smart {
+        options.insert(Options::ENABLE_SMART_PUNCTUATION);
+    }
+    options
 }
 
 fn push_line(pages: &mut [String], line: &str) {
@@ -173,6 +282,8 @@ fn heading_level_num(level: HeadingLevel) -> usize {
 /// recording one so headings become [`OutlineEntry`]s and images are resolved.
 struct MdCtx<'r> {
     assets: AssetRegistry<'r>,
+    math: MathRenderer,
+    stats: ImportStats,
     /// `Some` while recording a document outline: each heading is wrapped in
     /// [`SECTION_MARK`]s and pushed here. `None` for the editable path, which
     /// emits plain headings and no markers (byte-identical to before).
@@ -188,6 +299,8 @@ impl<'r> MdCtx<'r> {
     fn new(resolver: &'r dyn AssetResolver, record: bool) -> Self {
         Self {
             assets: AssetRegistry::new(resolver),
+            math: MathRenderer::default(),
+            stats: ImportStats::default(),
             outline: record.then(Vec::new),
             heading: None,
             in_image: false,
@@ -235,18 +348,22 @@ impl<'r> MdCtx<'r> {
             title.push_str(text);
         }
     }
+
+    fn render_math(&mut self, tex: &str, display: bool) -> String {
+        self.note_heading_text(&strip_section_mark(tex));
+        self.math.render(
+            tex,
+            display,
+            MathProfile::Author,
+            &mut self.assets,
+            &mut self.stats,
+        )
+    }
 }
 
-/// Drive the Markdown parser into Typst markup through `ctx`. Shared by the
-/// editable text path (via [`markdown_to_typst`]) and [`import_markdown`].
+/// Drive the Markdown parser into Typst markup through `ctx`.
 fn markdown_events(md: &str, smart: bool, ctx: &mut MdCtx) -> String {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TABLES);
-    if smart {
-        opts.insert(Options::ENABLE_SMART_PUNCTUATION);
-    }
-    let parser = Parser::new_ext(md, opts);
+    let parser = Parser::new_ext(md, markdown_options(smart));
 
     let mut out = String::new();
     // For each open list: the running ordered index, or None for a bullet list.
@@ -259,7 +376,7 @@ fn markdown_events(md: &str, smart: bool, ctx: &mut MdCtx) -> String {
         // Inside a table, inline content is routed into the current cell and the
         // structural events build up the grid; everything else is suppressed.
         if let Some(tb) = table.as_mut() {
-            if tb.handle(&event) {
+            if tb.handle(&event, ctx) {
                 continue;
             }
             // End(Table) falls through here so we can flush and clear the state.
@@ -358,6 +475,12 @@ fn markdown_events(md: &str, smart: bool, ctx: &mut MdCtx) -> String {
                 out.push('`');
                 ctx.note_heading_text(&t);
             }
+            Event::InlineMath(tex) => out.push_str(&ctx.render_math(&tex, false)),
+            Event::DisplayMath(tex) => {
+                out.push_str("\n\n");
+                out.push_str(&ctx.render_math(&tex, true));
+                out.push_str("\n\n");
+            }
             Event::SoftBreak => out.push(' '),
             Event::HardBreak => out.push_str(" \\\n"),
             Event::Rule => out.push_str("\n#line(length: 100%)\n\n"),
@@ -368,22 +491,31 @@ fn markdown_events(md: &str, smart: bool, ctx: &mut MdCtx) -> String {
     out
 }
 
-/// Convert Markdown for the editable text path: no assets, no recorded outline —
-/// byte-identical to the pre-import behavior.
+/// Lightweight conversion helper for unit tests that do not inspect assets or
+/// outline metadata.
+#[cfg(test)]
 fn markdown_to_typst(md: &str, smart: bool) -> String {
-    let mut ctx = MdCtx::new(&NoAssets, false);
+    let mut ctx = MdCtx::new(&crate::NoAssets, false);
     markdown_events(md, smart, &mut ctx)
 }
 
-/// Convert a Markdown document into a typesettable [`ImportedDoc`] — the Markdown
-/// counterpart to [`crate::import_html`]. Images are fetched through `resolver`
+/// Convert a Markdown document into a [`PreparedDocument`]. Images are fetched through `resolver`
 /// (relative paths resolve against the source file's directory when it is a
 /// local-file resolver), and every heading becomes an [`OutlineEntry`] driving
 /// per-section overrides. Front matter (title page, table of contents) stays
 /// template-owned, so no title is extracted from the body.
-pub fn import_markdown(md: &str, resolver: &dyn AssetResolver, smart: bool) -> ImportedDoc {
+pub fn import_markdown(
+    md: &str,
+    resolver: &dyn AssetResolver,
+    options: &ConversionOptions,
+) -> PreparedDocument {
     let mut ctx = MdCtx::new(resolver, true);
-    let raw = markdown_events(md, smart, &mut ctx);
+    let pages = paginate_markdown(md, &options.page_breaks);
+    let raw = pages
+        .iter()
+        .map(|page| markdown_events(page, options.smart_punctuation, &mut ctx))
+        .collect::<Vec<_>>()
+        .join("\n\n#pagebreak()\n\n");
     let mut outline = ctx.outline.take().unwrap_or_default();
     let mut body = strip_markers(&raw, &mut outline);
 
@@ -398,18 +530,19 @@ pub fn import_markdown(md: &str, resolver: &dyn AssetResolver, smart: bool) -> I
         }
     }
 
-    let stats = ImportStats {
-        images_ok: ctx.assets.ok,
-        images_failed: ctx.assets.failed,
-        ..ImportStats::default()
-    };
+    ctx.stats.images_ok = ctx.assets.ok;
+    ctx.stats.images_failed = ctx.assets.failed;
+    let stats = ctx.stats;
     log::info!(
-        "imported markdown: images {} ok / {} failed, {} headings",
+        "prepared markdown: math {} native / {} image / {} raw, images {} ok / {} failed, {} headings",
+        stats.math_native,
+        stats.math_image,
+        stats.math_raw,
         stats.images_ok,
         stats.images_failed,
         outline.len()
     );
-    ImportedDoc {
+    PreparedDocument {
         body,
         assets: ctx.assets.into_assets(),
         outline,
@@ -454,7 +587,7 @@ impl TableBuilder {
     /// event was consumed; only `End(Table)` returns `false`, signalling the
     /// caller to flush and render. Structural row/head starts and any stray
     /// events fall through the catch-all (consumed, no effect).
-    fn handle(&mut self, event: &Event) -> bool {
+    fn handle(&mut self, event: &Event, ctx: &mut MdCtx<'_>) -> bool {
         match event {
             Event::End(TagEnd::Table) => return false, // caller flushes and renders
             Event::End(TagEnd::TableHead) => {
@@ -472,6 +605,10 @@ impl TableBuilder {
                 self.cur_cell.push_str(t);
                 self.cur_cell.push('`');
             }
+            Event::InlineMath(tex) => self.cur_cell.push_str(&ctx.render_math(tex, false)),
+            // A display delimiter in a table cannot create a page-level block;
+            // retain display-style glyph layout inside the cell.
+            Event::DisplayMath(tex) => self.cur_cell.push_str(&ctx.render_math(tex, true)),
             Event::Start(Tag::Emphasis) | Event::End(TagEnd::Emphasis) => self.cur_cell.push('_'),
             Event::Start(Tag::Strong) | Event::End(TagEnd::Strong) => self.cur_cell.push('*'),
             Event::Start(Tag::Strikethrough) => self.cur_cell.push_str("#strike["),
@@ -525,78 +662,17 @@ fn align_to_typst(a: Alignment) -> Align {
     }
 }
 
-// =============================================================================
-// HTML → text (basic; structured HTML support is a follow-up)
-// =============================================================================
-
-/// Strip HTML tags to readable text, turning block-level tags into blank lines
-/// and decoding common entities. Good enough for simple HTML; rich structure
-/// (bold/headings) is a planned follow-up using a real HTML parser.
-fn html_to_text(html: &str) -> String {
-    const BLOCK_TAGS: &[&str] = &[
-        "p",
-        "div",
-        "br",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "li",
-        "ul",
-        "ol",
-        "blockquote",
-        "section",
-        "article",
-        "header",
-        "footer",
-        "pre",
-        "table",
-        "tr",
-    ];
-
-    let mut out = String::new();
-    let mut chars = html.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '<' {
-            // Consume the tag.
-            let mut tag = String::new();
-            for c in chars.by_ref() {
-                if c == '>' {
-                    break;
-                }
-                tag.push(c);
-            }
-            let name: String = tag
-                .trim_start_matches('/')
-                .chars()
-                .take_while(char::is_ascii_alphanumeric)
-                .collect::<String>()
-                .to_ascii_lowercase();
-            if BLOCK_TAGS.contains(&name.as_str()) {
-                out.push_str("\n\n");
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    decode_entities(&out)
-}
-
-fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NoAssets;
+
+    fn options(smart_punctuation: bool) -> ConversionOptions {
+        ConversionOptions {
+            smart_punctuation,
+            page_breaks: Vec::new(),
+        }
+    }
 
     #[test]
     fn markdown_table_becomes_typst_table() {
@@ -643,7 +719,7 @@ mod tests {
 
     #[test]
     fn import_markdown_resolves_relative_image_and_drops_alt() {
-        let doc = import_markdown("![a caption](fig.png)\n", &OneImage, false);
+        let doc = import_markdown("![a caption](fig.png)\n", &OneImage, &options(false));
         assert_eq!(doc.stats.images_ok, 1);
         assert!(
             doc.body.contains("#box(image(\"img-"),
@@ -657,7 +733,7 @@ mod tests {
 
     #[test]
     fn import_markdown_unresolved_image_keeps_alt() {
-        let doc = import_markdown("![missing fig](none.png)\n", &NoAssets, false);
+        let doc = import_markdown("![missing fig](none.png)\n", &NoAssets, &options(false));
         assert_eq!(doc.stats.images_failed, 1);
         assert_eq!(doc.stats.images_ok, 0);
         assert!(doc.body.contains("missing fig"), "alt kept: {}", doc.body);
@@ -668,7 +744,11 @@ mod tests {
     /// heading-first document has no phantom leading front matter.
     #[test]
     fn import_markdown_records_outline_offsets() {
-        let doc = import_markdown("# Intro\n\ntext\n\n## Details\n\nmore\n", &NoAssets, false);
+        let doc = import_markdown(
+            "# Intro\n\ntext\n\n## Details\n\nmore\n",
+            &NoAssets,
+            &options(false),
+        );
         assert!(doc.title.is_none(), "no title extracted");
         assert_eq!(doc.outline.len(), 2);
         assert_eq!(
@@ -687,7 +767,7 @@ mod tests {
 
     #[test]
     fn import_markdown_heading_title_ignores_inline_markup() {
-        let doc = import_markdown("## The *fast* `path`\n", &NoAssets, false);
+        let doc = import_markdown("## The *fast* `path`\n", &NoAssets, &options(false));
         assert_eq!(doc.outline.len(), 1);
         assert_eq!(doc.outline[0].title, "The fast path");
         // The body heading keeps the emphasis/raw markup.
@@ -702,9 +782,83 @@ mod tests {
     /// offset, so the rail can offer a "front matter" row.
     #[test]
     fn import_markdown_keeps_front_matter_before_first_heading() {
-        let doc = import_markdown("A preamble paragraph.\n\n# One\n", &NoAssets, false);
+        let doc = import_markdown(
+            "A preamble paragraph.\n\n# One\n",
+            &NoAssets,
+            &options(false),
+        );
         assert_eq!(doc.outline.len(), 1);
         assert!(doc.outline[0].offset > 0, "front matter precedes heading");
         assert!(doc.body.starts_with("A preamble paragraph."));
+    }
+
+    #[test]
+    fn markdown_math_renders_inline_display_table_and_heading() {
+        let md = "# Energy $E=mc^2$\n\nInline $f_1$ here.\n\n$$\n\\frac{a}{b}\n$$\n\n| Value |\n|---|\n| $6f$ |\n";
+        let doc = import_markdown(md, &NoAssets, &options(false));
+        assert_eq!(doc.stats.math_native, 4, "body: {}", doc.body);
+        assert_eq!(doc.stats.math_image, 0);
+        assert_eq!(doc.stats.math_raw, 0);
+        assert_eq!(doc.outline[0].title, "Energy E=mc^2");
+        assert!(doc.body.contains("#table("), "table retained: {}", doc.body);
+        assert!(doc.body.contains('$'), "native Typst math emitted");
+    }
+
+    #[test]
+    fn code_escaped_dollars_and_currency_are_not_math() {
+        let md = "`$x$` and \\$5; costs $5 and $10.\n\n```tex\n$x$\n```\n";
+        let doc = import_markdown(md, &NoAssets, &options(false));
+        assert_eq!(doc.stats.math_native, 0, "body: {}", doc.body);
+        assert_eq!(doc.stats.math_image, 0);
+        assert_eq!(doc.stats.math_raw, 0);
+        assert!(
+            doc.body.contains("$x$"),
+            "code remains literal: {}",
+            doc.body
+        );
+    }
+
+    #[test]
+    fn repeated_fallback_math_reuses_one_asset() {
+        let tex = r"\operatornamewithlimits{argmax}_{x} f(x)";
+        let md = format!("${tex}$ and ${tex}$");
+        let doc = import_markdown(&md, &NoAssets, &options(false));
+        assert_eq!(doc.stats.math_image, 2);
+        assert_eq!(doc.assets.len(), 1, "repeated SVG must be de-duplicated");
+    }
+
+    #[test]
+    fn inline_and_display_fallbacks_use_distinct_assets() {
+        let tex = r"\operatornamewithlimits{argmax}_{x} f(x)";
+        let md = format!("${tex}$\n\n$${tex}$$");
+        let doc = import_markdown(&md, &NoAssets, &options(false));
+        assert_eq!(doc.stats.math_image, 2);
+        assert_eq!(doc.assets.len(), 2, "display style changes SVG geometry");
+        assert_ne!(doc.assets[0].0, doc.assets[1].0);
+    }
+
+    #[test]
+    fn page_break_rules_ignore_code_and_display_math() {
+        let opts = ConversionOptions {
+            smart_punctuation: false,
+            page_breaks: vec![
+                PageBreakRule::new("-----", BreakPosition::Replace),
+                PageBreakRule::new("`BREAK`", BreakPosition::Replace),
+                PageBreakRule::new("$BREAK$", BreakPosition::Replace),
+            ],
+        };
+        let md =
+            "before\n\n-----\n\nafter\n\n`BREAK`\n\n$BREAK$\n\n```\n-----\n```\n\n$$\n-----\n$$\n";
+        let doc = import_markdown(md, &NoAssets, &opts);
+        assert_eq!(doc.body.matches("#pagebreak()").count(), 1, "{}", doc.body);
+        assert!(doc.body.contains("```\n-----\n```"), "{}", doc.body);
+    }
+
+    #[test]
+    fn math_cannot_forge_outline_markers() {
+        let md = format!("# Safe $x{SECTION_MARK}y$\n");
+        let doc = import_markdown(&md, &NoAssets, &options(false));
+        assert_eq!(doc.outline[0].title, "Safe xy");
+        assert!(!doc.body.contains(SECTION_MARK));
     }
 }

@@ -7,8 +7,8 @@ pub use pdf_import::{ArchiveStatus, AssetReport};
 pub use pdf_impose::{ImpositionOptions, ImpositionStatistics};
 #[cfg(not(target_arch = "wasm32"))]
 pub use pdf_typeset::{
-    FRONT_MATTER_ID, ImportStats, InputFormat, OutlineEntry, SectionOverride, TypesetConfig,
-    TypesetInput,
+    ConversionOptions, FRONT_MATTER_ID, ImportStats, InputFormat, OutlineEntry, SectionOverride,
+    TypesetConfig, TypesetInput,
 };
 
 /// Named, in-memory document assets (math SVGs, fetched images) shared across the
@@ -256,6 +256,7 @@ pub enum PdfUpdate {
         outline: SharedOutline,
         title: Option<String>,
         stats: ImportStats,
+        conversion: ConversionOptions,
         /// What the asset pipeline did (source archive, figure upgrades).
         asset_report: AssetReport,
     },
@@ -270,6 +271,7 @@ pub enum PdfUpdate {
         outline: SharedOutline,
         title: Option<String>,
         stats: ImportStats,
+        conversion: ConversionOptions,
     },
 }
 

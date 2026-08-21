@@ -1,10 +1,10 @@
 //! Math conversion: `LaTeX` math → `Typst`.
 //!
-//! Format-agnostic — a [`MathSource`] in, a [`MathRender`] out — so any importer
-//! (the HTML/`arXiv` path, or a future Markdown `$...$` path) can reuse it. The
+//! Format-agnostic — a [`MathSource`] in, a [`MathRender`] out — so HTML and
+//! Markdown preparation share conversion, validation, and fallback behavior. The
 //! pipeline degrades through tiers and reports which [`Tier`] it used:
 //!
-//! 1. [`Tier::Tex`] — native `Typst` via [`engine`], accepted only if it compiles
+//! 1. [`Tier::Native`] — native `Typst` via [`engine`], accepted only if it compiles
 //!    ([`validate`]). Reflowable and font-matched; ~99% of real equations.
 //! 2. [`Tier::Image`] — an `SVG` of the original math via [`image`] (`RaTeX`), for
 //!    the structural residue. Faithful but fixed (doesn't reflow).
@@ -19,7 +19,21 @@ mod validate;
 
 pub use engine::{Tex2TypstRs, TexMathEngine};
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+
+use crate::asset::AssetRegistry;
+use crate::document::ImportStats;
+use crate::outline::SECTION_MARK;
+
+/// Source-specific cleanup applied before conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MathProfile {
+    /// `TeX` authored directly in Markdown or another source format.
+    Author,
+    /// `TeX` annotations emitted by `LaTeXML`.
+    Latexml,
+}
 
 /// One formula to convert.
 pub struct MathSource<'a> {
@@ -27,6 +41,7 @@ pub struct MathSource<'a> {
     pub tex: &'a str,
     /// Block (display) vs inline.
     pub display: bool,
+    pub profile: MathProfile,
 }
 
 /// Which tier produced a [`MathRender`] — surfaced so callers can report how much
@@ -34,7 +49,7 @@ pub struct MathSource<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
     /// Native `Typst` math (best: reflowable, font-matched).
-    Tex,
+    Native,
     /// `SVG` image via `RaTeX` (faithful, not reflowable).
     Image,
     /// Raw `TeX` shown verbatim (last resort).
@@ -44,6 +59,7 @@ pub enum Tier {
 /// An `SVG` asset referenced by [`MathRender::typst`]; the caller must make it
 /// available to `Typst` (e.g. as a virtual file) under [`MathAsset::name`] before
 /// compiling.
+#[derive(Clone)]
 pub struct MathAsset {
     pub name: String,
     pub svg: Vec<u8>,
@@ -51,6 +67,7 @@ pub struct MathAsset {
 
 /// The converted formula: `Typst` markup ready to splice into the body, the tier
 /// it came from, and any image assets the markup references.
+#[derive(Clone)]
 pub struct MathRender {
     pub typst: String,
     pub tier: Tier,
@@ -79,7 +96,10 @@ impl<E: TexMathEngine> MathPipeline<E> {
 
     /// Convert one formula, degrading through tiers as needed.
     pub fn render(&self, src: &MathSource) -> MathRender {
-        let tex = fixup::normalize(src.tex);
+        let tex = match src.profile {
+            MathProfile::Author => fixup::normalize_common(src.tex),
+            MathProfile::Latexml => fixup::normalize_latexml(src.tex),
+        };
 
         // Tier 1: native Typst, accepted only if it compiles.
         if let Ok(math) = self.engine.convert(&tex)
@@ -87,7 +107,7 @@ impl<E: TexMathEngine> MathPipeline<E> {
         {
             return MathRender {
                 typst: wrap_math(&math, src.display),
-                tier: Tier::Tex,
+                tier: Tier::Native,
                 assets: Vec::new(),
             };
         }
@@ -98,7 +118,10 @@ impl<E: TexMathEngine> MathPipeline<E> {
         // descent (`baseline: …em`) so it sits on the text baseline rather than
         // floating on the box's bottom edge. Display math gets its own centered line.
         if let Some(m) = image::render_svg(&tex, src.display) {
-            let name = format!("math-{:016x}.svg", hash(src.tex));
+            let name = format!(
+                "math-{:016x}.svg",
+                hash(&(src.tex, src.display, src.profile))
+            );
             let img = format!("image(\"{name}\", height: {:.4}em)", m.height_em);
             let typst = if src.display {
                 format!("#align(center, box({img}))")
@@ -113,8 +136,13 @@ impl<E: TexMathEngine> MathPipeline<E> {
         }
 
         // Tier 3: raw TeX, verbatim. Always succeeds.
+        let raw = format!("#raw({})", typst_string(src.tex));
         MathRender {
-            typst: format!("#raw({})", typst_string(src.tex)),
+            typst: if src.display {
+                format!("#align(center, block[{raw}])")
+            } else {
+                raw
+            },
             tier: Tier::Raw,
             assets: Vec::new(),
         }
@@ -147,10 +175,68 @@ fn typst_string(s: &str) -> String {
     out
 }
 
-fn hash(s: &str) -> u64 {
+fn hash(value: &impl Hash) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
+    value.hash(&mut h);
     h.finish()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    tex: String,
+    display: bool,
+    profile: MathProfile,
+}
+
+/// Document-scoped math rendering, shared by every source importer. It caches
+/// conversion work while statistics continue to count source occurrences.
+#[derive(Default)]
+pub(crate) struct MathRenderer {
+    pipeline: MathPipeline,
+    cache: HashMap<CacheKey, MathRender>,
+}
+
+impl MathRenderer {
+    pub fn render(
+        &mut self,
+        tex: &str,
+        display: bool,
+        profile: MathProfile,
+        assets: &mut AssetRegistry<'_>,
+        stats: &mut ImportStats,
+    ) -> String {
+        // Importer section markers are an internal framing protocol and must
+        // never be forgeable by source content, including raw-math fallback.
+        let clean: String = tex.chars().filter(|&c| c != SECTION_MARK).collect();
+        let key = CacheKey {
+            tex: clean.clone(),
+            display,
+            profile,
+        };
+        let mut rendered = self
+            .cache
+            .entry(key)
+            .or_insert_with(|| {
+                self.pipeline.render(&MathSource {
+                    tex: &clean,
+                    display,
+                    profile,
+                })
+            })
+            .clone();
+        match rendered.tier {
+            Tier::Native => stats.math_native += 1,
+            Tier::Image => stats.math_image += 1,
+            Tier::Raw => stats.math_raw += 1,
+        }
+        for asset in rendered.assets.drain(..) {
+            let actual = assets.generated(asset.name.clone(), asset.svg);
+            if actual != asset.name {
+                rendered.typst = rendered.typst.replace(&asset.name, &actual);
+            }
+        }
+        rendered.typst
+    }
 }
 
 #[cfg(test)]
@@ -158,25 +244,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn simple_fraction_uses_native_tex_tier() {
+    fn simple_fraction_uses_native_tier() {
         let pipe = MathPipeline::default();
         let r = pipe.render(&MathSource {
             tex: "\\frac{a}{b}",
             display: false,
+            profile: MathProfile::Author,
         });
-        assert_eq!(r.tier, Tier::Tex);
+        assert_eq!(r.tier, Tier::Native);
         assert!(r.typst.starts_with('$') && r.typst.ends_with('$'));
         assert!(r.assets.is_empty());
     }
 
     #[test]
-    fn bm_vector_renders_bold_italic_via_tex_tier() {
+    fn bm_vector_renders_bold_italic_via_native_tier() {
         let pipe = MathPipeline::default();
         let r = pipe.render(&MathSource {
             tex: "\\bm{x}",
             display: false,
+            profile: MathProfile::Author,
         });
-        assert_eq!(r.tier, Tier::Tex);
+        assert_eq!(r.tier, Tier::Native);
         assert!(r.typst.contains("bold(x)"), "got {:?}", r.typst);
         assert!(!r.typst.contains("upright"), "got {:?}", r.typst);
     }
@@ -188,6 +276,7 @@ mod tests {
         let r = pipe.render(&MathSource {
             tex: "\\operatornamewithlimits{argmax}_{x} f(x)",
             display: true,
+            profile: MathProfile::Author,
         });
         assert_eq!(r.tier, Tier::Image);
         assert_eq!(r.assets.len(), 1);
@@ -205,11 +294,33 @@ mod tests {
         let r = pipe.render(&MathSource {
             tex: "\\operatornamewithlimits{argmax}_{x} f(x)",
             display: false,
+            profile: MathProfile::Author,
         });
         assert_eq!(r.tier, Tier::Image);
         // Inline images hang below the baseline by their descent and track text size.
         assert!(r.typst.contains("baseline:"), "got {:?}", r.typst);
         assert!(r.typst.contains("height:") && r.typst.contains("em"));
         assert!(!r.typst.contains("align(center"));
+    }
+
+    struct RejectAll;
+
+    impl TexMathEngine for RejectAll {
+        fn convert(&self, _tex: &str) -> Result<String, String> {
+            Err("rejected for test".to_string())
+        }
+    }
+
+    #[test]
+    fn display_raw_fallback_preserves_block_structure() {
+        let pipe = MathPipeline::with_engine(RejectAll);
+        let r = pipe.render(&MathSource {
+            tex: "\\begin{definitely-unknown}",
+            display: true,
+            profile: MathProfile::Author,
+        });
+        assert_eq!(r.tier, Tier::Raw);
+        assert!(r.typst.starts_with("#align(center, block["), "{}", r.typst);
+        assert!(r.assets.is_empty());
     }
 }

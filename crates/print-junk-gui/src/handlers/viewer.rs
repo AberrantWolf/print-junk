@@ -1,9 +1,12 @@
-use pdf_async_runtime::{DocumentId, PdfUpdate};
-use std::path::PathBuf;
+use pdf_async_runtime::PdfUpdate;
 use tokio::sync::mpsc;
 
 #[cfg(feature = "pdf-viewer")]
 use crate::viewer::{CachedPage, DocumentSource, ViewerState, quantize_zoom};
+#[cfg(feature = "pdf-viewer")]
+use pdf_async_runtime::DocumentId;
+#[cfg(feature = "pdf-viewer")]
+use std::path::PathBuf;
 
 /// Render one page of a [`DocumentSource`] to RGBA bytes at `scale` (pixels per
 /// point), via the shared `junk-libs-platen` core. Returns the pixels, raster

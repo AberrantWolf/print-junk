@@ -184,46 +184,55 @@ fn transform(chars: &[char]) -> String {
     out
 }
 
-/// Normalize a `LaTeXML` math annotation into `TeX` a converter can handle:
-/// strip cruft, rewrite legacy primitives, and expand known package macros.
-pub fn normalize(tex: &str) -> String {
+/// Normalize author-written `TeX`: rewrite legacy primitives and expand known
+/// package macros without discarding intentional style commands.
+pub fn normalize_common(tex: &str) -> String {
+    transform(&tex.chars().collect::<Vec<_>>())
+}
+
+/// Additionally remove layout residue inserted by `LaTeXML`.
+pub fn normalize_latexml(tex: &str) -> String {
     let mut s = tex.to_string();
     for tok in CRUFT {
         s = s.replace(tok, " ");
     }
     s = s.replace("~{}", " ");
-    transform(&s.chars().collect::<Vec<_>>())
+    normalize_common(&s)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use super::{normalize_common, normalize_latexml};
 
     #[test]
     fn strips_displaystyle_cruft() {
-        assert_eq!(normalize("\\displaystyle x").trim(), "x");
+        assert_eq!(normalize_latexml("\\displaystyle x").trim(), "x");
+        assert_eq!(normalize_common("\\displaystyle x"), "\\displaystyle x");
     }
 
     #[test]
     fn rewrites_over_to_frac() {
-        assert_eq!(normalize("{\\beta \\over 4}"), "{\\frac{\\beta}{4}}");
+        assert_eq!(normalize_common("{\\beta \\over 4}"), "{\\frac{\\beta}{4}}");
     }
 
     #[test]
     fn rewrites_legacy_font_switch() {
         // `{\rm nl}` becomes `\mathrm{nl}` inside the surrounding braces.
-        assert_eq!(normalize("\\tau_{\\rm nl}"), "\\tau_{\\mathrm{nl}}");
+        assert_eq!(normalize_common("\\tau_{\\rm nl}"), "\\tau_{\\mathrm{nl}}");
     }
 
     #[test]
     fn bm_maps_to_boldsymbol_not_mathbf() {
-        let out = normalize("\\bm{x}");
+        let out = normalize_common("\\bm{x}");
         assert!(out.contains("\\boldsymbol{x}"), "got {out:?}");
         assert!(!out.contains("\\mathbf"), "got {out:?}");
     }
 
     #[test]
     fn ket_expands_to_delimited_form() {
-        assert_eq!(normalize("\\ket{\\psi}"), "\\left|\\psi\\right\\rangle");
+        assert_eq!(
+            normalize_common("\\ket{\\psi}"),
+            "\\left|\\psi\\right\\rangle"
+        );
     }
 }

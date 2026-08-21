@@ -23,9 +23,10 @@ use scraper::{ElementRef, Html, Selector};
 
 use crate::asset::AssetRegistry;
 use crate::markup::escape_inline;
+use crate::math::MathRenderer;
 use crate::outline::{OutlineEntry, SECTION_MARK, strip_markers};
 use crate::typst_table::{Align, Cell, Table as TypstTable};
-use crate::{MathPipeline, MathSource, Tier};
+use crate::{ImportStats, MathProfile, PreparedDocument};
 
 /// Resolves a referenced asset (an `<img src>`) to its bytes. Implemented by the
 /// acquisition layer (HTTP/file); `None` skips the asset.
@@ -93,39 +94,13 @@ impl AssetResolver for MapResolver {
     }
 }
 
-/// Counts of how each part of the document was handled, for QA/logging.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ImportStats {
-    pub math_tex: usize,
-    pub math_image: usize,
-    pub math_raw: usize,
-    pub images_ok: usize,
-    pub images_failed: usize,
-    pub footnotes: usize,
-    pub citations: usize,
-}
-
-/// The result of importing an HTML document.
-pub struct ImportedDoc {
-    /// `Typst` body markup (no template).
-    pub body: String,
-    /// Named in-memory files (math SVGs, fetched images) to register before
-    /// compiling.
-    pub assets: Vec<(String, Vec<u8>)>,
-    /// One entry per heading, with its byte offset into `body` — drives
-    /// per-section overrides (see [`crate::assemble_body`]).
-    pub outline: Vec<OutlineEntry>,
-    pub title: Option<String>,
-    pub stats: ImportStats,
-}
-
 /// Import an HTML document into `Typst` markup plus its assets.
 ///
 /// The body is pure content: the document title is extracted into
-/// [`ImportedDoc::title`] but *not* emitted, and no outline is injected — front
+/// [`PreparedDocument::title`] but *not* emitted, and no outline is injected — front
 /// matter (title page, table of contents) is owned by the template via
 /// [`crate::TypesetConfig`], so it is never duplicated.
-pub fn import(html: &str, resolver: &dyn AssetResolver) -> ImportedDoc {
+pub fn import(html: &str, resolver: &dyn AssetResolver) -> PreparedDocument {
     let doc = Html::parse_document(html);
     let mut imp = Importer::new(resolver);
     if let Ok(sel) = Selector::parse(".ltx_bibitem") {
@@ -144,7 +119,7 @@ pub fn import(html: &str, resolver: &dyn AssetResolver) -> ImportedDoc {
     let mut stats = imp.stats;
     stats.images_ok = imp.assets.ok;
     stats.images_failed = imp.assets.failed;
-    ImportedDoc {
+    PreparedDocument {
         body,
         assets: imp.assets.into_assets(),
         outline,
@@ -198,7 +173,7 @@ fn is_skipped(el: ElementRef<'_>) -> bool {
 }
 
 struct Importer<'r> {
-    math: MathPipeline,
+    math: MathRenderer,
     /// Fetched images and math SVGs, registered as named `Typst` files.
     assets: AssetRegistry<'r>,
     title: Option<String>,
@@ -220,7 +195,7 @@ struct Importer<'r> {
 impl<'r> Importer<'r> {
     fn new(resolver: &'r dyn AssetResolver) -> Self {
         Self {
-            math: MathPipeline::default(),
+            math: MathRenderer::default(),
             assets: AssetRegistry::new(resolver),
             title: None,
             stats: ImportStats::default(),
@@ -252,6 +227,9 @@ impl<'r> Importer<'r> {
     }
 
     fn render_element(&mut self, el: ElementRef<'_>) -> String {
+        if el.value().attr("data-print-junk-pagebreak").is_some() {
+            return "\n\n#pagebreak()\n\n".to_string();
+        }
         if is_skipped(el) {
             return String::new();
         }
@@ -302,6 +280,7 @@ impl<'r> Importer<'r> {
             "sub" => format!("#sub[{}]", self.render_children(el)),
             "code" | "tt" => format!("#raw({})", typst_string(&el.text().collect::<String>())),
             "br" => "#linebreak() ".to_string(),
+            "hr" => "\n#line(length: 100%)\n\n".to_string(),
             "blockquote" => format!(
                 "#quote(block: true)[{}]\n\n",
                 self.render_children(el).trim()
@@ -412,16 +391,13 @@ impl<'r> Importer<'r> {
     /// Run `TeX` through the math pipeline, recording stats and assets, and return
     /// the `Typst` markup (unwrapped — no display spacing).
     fn render_tex(&mut self, tex: &str, display: bool) -> String {
-        let r = self.math.render(&MathSource { tex, display });
-        match r.tier {
-            Tier::Tex => self.stats.math_tex += 1,
-            Tier::Image => self.stats.math_image += 1,
-            Tier::Raw => self.stats.math_raw += 1,
-        }
-        for asset in r.assets {
-            self.assets.push(asset.name, asset.svg);
-        }
-        r.typst
+        self.math.render(
+            tex,
+            display,
+            MathProfile::Latexml,
+            &mut self.assets,
+            &mut self.stats,
+        )
     }
 
     /// The author block, centered. The `\And` separators `LaTeXML` emits as a
@@ -704,27 +680,42 @@ fn collapse_ws(s: &str) -> String {
     out
 }
 
-/// A heading's display text for the outline: all descendant text except math
-/// (whose `<annotation>` carries raw `TeX` source) and skipped markers.
+/// A heading's display text for the outline. Math contributes its `TeX` annotation
+/// so a heading such as `Energy E=mc²` remains meaningful in the section rail.
 fn heading_text(el: ElementRef<'_>) -> String {
-    fn collect(el: ElementRef<'_>, out: &mut String) {
+    fn collect(el: ElementRef<'_>, annotation_sel: &Selector, out: &mut String) {
         for child in el.children() {
             match child.value() {
                 Node::Text(t) => out.push_str(&t.text),
-                Node::Element(e) if e.name() != "math" => {
+                Node::Element(e) if e.name() == "math" => {
+                    if let Some(math) = ElementRef::wrap(child)
+                        && let Some(tex) = math
+                            .select(annotation_sel)
+                            .find(|a| a.value().attr("encoding") == Some("application/x-tex"))
+                    {
+                        out.push_str(&tex.text().collect::<String>());
+                    }
+                }
+                Node::Element(_) => {
                     if let Some(ce) = ElementRef::wrap(child)
                         && !is_skipped(ce)
                     {
-                        collect(ce, out);
+                        collect(ce, annotation_sel, out);
                     }
                 }
                 _ => {}
             }
         }
     }
+    let annotation_sel = Selector::parse("annotation").expect("static selector");
     let mut s = String::new();
-    collect(el, &mut s);
-    collapse_ws(&s).trim().to_string()
+    collect(el, &annotation_sel, &mut s);
+    collapse_ws(&s)
+        .chars()
+        .filter(|&c| c != SECTION_MARK)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Escape a string for a `Typst` double-quoted string literal.
@@ -810,7 +801,7 @@ mod tests {
             doc.body
         );
         assert!(doc.body.contains('$'), "inline math present: {}", doc.body);
-        assert_eq!(doc.stats.math_tex, 1);
+        assert_eq!(doc.stats.math_native, 1);
         assert_eq!(doc.stats.footnotes, 1);
     }
 
@@ -879,7 +870,7 @@ mod tests {
             doc.body
         );
         assert!(doc.body.contains('$'), "display math present: {}", doc.body);
-        assert_eq!(doc.stats.math_tex, 1);
+        assert_eq!(doc.stats.math_native, 1);
     }
 
     /// An `align` group: each row's math fragments (split around the alignment
@@ -910,7 +901,11 @@ mod tests {
             "no visible table: {}",
             doc.body
         );
-        assert_eq!(doc.stats.math_tex, 2, "one equation per row: {}", doc.body);
+        assert_eq!(
+            doc.stats.math_native, 2,
+            "one equation per row: {}",
+            doc.body
+        );
     }
 
     const SAMPLE_BIB: &str = r##"

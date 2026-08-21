@@ -1,7 +1,9 @@
 use pdf_async_runtime::{PdfCommand, PdfUpdate};
 use tokio::sync::mpsc;
 
-use crate::{handlers, viewer};
+use crate::handlers;
+#[cfg(feature = "pdf-viewer")]
+use crate::viewer;
 
 /// Async worker task that processes PDF commands and sends updates
 pub async fn worker_task(

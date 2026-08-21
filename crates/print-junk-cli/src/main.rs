@@ -447,19 +447,19 @@ async fn main() -> Result<()> {
                 config.margin_inner_mm = m;
                 config.margin_outer_mm = m;
             }
-            let doc = match imported.kind {
-                pdf_typeset::InputFormat::Markdown => pdf_typeset::import_markdown(
-                    &imported.payload,
-                    &imported,
-                    config.smart_punctuation,
-                ),
-                _ => pdf_typeset::import_html(&imported.payload, &imported),
-            };
+            let doc = pdf_typeset::prepare(
+                &pdf_typeset::TypesetInput {
+                    text: imported.payload.clone(),
+                    format: imported.kind,
+                },
+                &imported,
+                &pdf_typeset::ConversionOptions::from_config(&config),
+            );
             // The template owns all front matter: the extracted title becomes the
             // title page, and the table of contents replaces the source's own.
             config.doc_title = doc.title.clone().unwrap_or_default();
             config.generate_toc = true;
-            let pdf = pdf_typeset::compile_imported(&doc, &config)?;
+            let pdf = pdf_typeset::compile_prepared(&doc, &config)?;
             std::fs::write(&output, &pdf)?;
             println!(
                 "Imported {} → {} ({} KB)",
@@ -467,6 +467,13 @@ async fn main() -> Result<()> {
                 output.display(),
                 pdf.len() / 1024
             );
+            let math_total = doc.stats.math_native + doc.stats.math_image + doc.stats.math_raw;
+            if math_total > 0 {
+                println!(
+                    "Math preflight: {} native, {} SVG, {} raw",
+                    doc.stats.math_native, doc.stats.math_image, doc.stats.math_raw
+                );
+            }
             match imported.asset_report() {
                 pdf_import::AssetReport {
                     archive: pdf_import::ArchiveStatus::Fetched { .. },

@@ -73,6 +73,8 @@ pub struct ConvertedImport {
     pub outline: SharedOutline,
     pub title: Option<String>,
     pub stats: ImportStats,
+    /// Conversion-affecting settings used to build this artifact.
+    pub conversion: pdf_async_runtime::ConversionOptions,
 }
 
 /// Serde for `raw_assets`: each asset's bytes are base64-encoded so the embedded
@@ -404,10 +406,10 @@ fn imported_source(
 /// unresolved count), and citations (only when present).
 fn import_stats_summary(s: &ImportStats) -> String {
     let mut parts = Vec::new();
-    if s.math_tex + s.math_image + s.math_raw > 0 {
+    if s.math_native + s.math_image + s.math_raw > 0 {
         parts.push(format!(
             "math {} native/{} image/{} raw",
-            s.math_tex, s.math_image, s.math_raw
+            s.math_native, s.math_image, s.math_raw
         ));
     }
     parts.push(if s.images_failed > 0 {
@@ -539,6 +541,19 @@ fn editable_source(
 fn maybe_regenerate(state: &mut TypesettingState, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
     if let Some(import) = &mut state.import {
         match &import.converted {
+            // Conversion options changed: rebuild from the cached raw source and
+            // assets. Layout-only settings keep the cheap compile path.
+            Some(conv) if state.needs_regeneration && conversion_changed(conv, &state.config) => {
+                state.needs_regeneration = false;
+                import.reconvert_requested = true;
+                let _ = command_tx.send(PdfCommand::TypesetReconvert {
+                    payload: Arc::new(import.payload.clone()),
+                    kind: import.kind,
+                    raw_assets: Arc::new(import.raw_assets.clone()),
+                    overrides: import.overrides.clone(),
+                    config: state.config.clone(),
+                });
+            }
             // Settings change with the converted artifact in hand: cheap recompile.
             Some(conv) if state.needs_regeneration => {
                 state.needs_regeneration = false;
@@ -571,6 +586,10 @@ fn maybe_regenerate(state: &mut TypesettingState, command_tx: &mpsc::UnboundedSe
             config: state.config.clone(),
         });
     }
+}
+
+fn conversion_changed(converted: &ConvertedImport, config: &TypesetConfig) -> bool {
+    converted.conversion != pdf_async_runtime::ConversionOptions::from_config(config)
 }
 
 fn page_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
@@ -771,9 +790,10 @@ fn tables_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
 }
 
 fn document_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
-    // Smart punctuation is baked in at conversion time; for an imported document
-    // that conversion is cached, so the toggle would be inert — hide it there.
-    let imported = state.import.is_some();
+    let supports_smart = state
+        .import
+        .as_ref()
+        .is_none_or(|session| session.kind == InputFormat::Markdown);
     let c = &mut state.config;
     let mut changed = false;
 
@@ -798,7 +818,7 @@ fn document_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
                     num_field(ui, &mut c.toc_depth, 1..=6, "")
                 });
             }
-            if !imported {
+            if supports_smart {
                 changed |= form_row_info(
                     ui,
                     "Smart quotes",
@@ -922,9 +942,14 @@ fn spacing_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
 }
 
 fn page_breaks_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
-    // Page-break rules run over editable source text before conversion; an
-    // imported document is converted once, so they don't apply to it.
-    if state.import.is_some() {
+    // Source-line rules apply to editable text and Markdown imports. Structured
+    // HTML imports can still carry rules from saved configuration, but exposing
+    // exact HTML source matching is not useful in the document-oriented UI.
+    if state
+        .import
+        .as_ref()
+        .is_some_and(|session| session.kind != InputFormat::Markdown)
+    {
         return;
     }
     let mut changed = false;
@@ -1070,6 +1095,9 @@ mod tests {
                 outline: Arc::new(Vec::new()),
                 title: Some("T".into()),
                 stats: ImportStats::default(),
+                conversion: pdf_async_runtime::ConversionOptions::from_config(
+                    &TypesetConfig::default(),
+                ),
             }),
             reconvert_requested: true,
         };
@@ -1086,6 +1114,27 @@ mod tests {
         assert_eq!(back.raw_assets, session.raw_assets);
         assert!(back.converted.is_none());
         assert!(!back.reconvert_requested);
+    }
+
+    #[test]
+    fn conversion_settings_require_reconversion_but_layout_settings_do_not() {
+        let base = TypesetConfig::default();
+        let converted = ConvertedImport {
+            body: Arc::new(String::new()),
+            assets: Arc::new(Vec::new()),
+            outline: Arc::new(Vec::new()),
+            title: None,
+            stats: ImportStats::default(),
+            conversion: pdf_async_runtime::ConversionOptions::from_config(&base),
+        };
+
+        let mut layout = base.clone();
+        layout.margin_inner_mm += 1.0;
+        assert!(!conversion_changed(&converted, &layout));
+
+        let mut conversion = base;
+        conversion.smart_punctuation = !conversion.smart_punctuation;
+        assert!(conversion_changed(&converted, &conversion));
     }
 
     /// A save written before `payload`/`kind` existed (the field was `html`, with
