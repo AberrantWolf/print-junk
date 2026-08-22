@@ -5,7 +5,52 @@ use lopdf::Document;
 use pdf_geometry::{BoxOrigin, PageGeometry, analyze_document};
 use pdf_units::{AffineTransform, Insets, Length, Point, Rect, Size};
 
+pub const PRODUCTION_CONFIG_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ImpositionJobOptions {
+    pub version: u32,
+    pub input_files: Vec<std::path::PathBuf>,
+    pub production: ProductionOptions,
+}
+
+impl Default for ImpositionJobOptions {
+    fn default() -> Self {
+        Self {
+            version: PRODUCTION_CONFIG_VERSION,
+            input_files: Vec::new(),
+            production: ProductionOptions::default(),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl ImpositionJobOptions {
+    pub async fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let bytes = tokio::fs::read(path).await?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| ImposeError::Config(format!("failed to parse configuration: {e}")))?;
+        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        if version != Some(u64::from(PRODUCTION_CONFIG_VERSION)) {
+            return Err(ImposeError::Config(format!(
+                "legacy imposition configuration is not compatible; create a new version {PRODUCTION_CONFIG_VERSION} configuration and explicitly review finished size and bleed"
+            )));
+        }
+        serde_json::from_value(value)
+            .map_err(|e| ImposeError::Config(format!("failed to parse configuration: {e}")))
+    }
+
+    pub async fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| ImposeError::Config(format!("failed to serialize configuration: {e}")))?;
+        tokio::fs::write(path, bytes).await?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FinishSizeBasis {
     ExplicitTrimBox,
     CropBoxOverride,
@@ -13,6 +58,7 @@ pub enum FinishSizeBasis {
     Custom(Size),
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ScalingPolicy {
     ActualSize,
     FitFinish,
@@ -22,6 +68,7 @@ pub enum ScalingPolicy {
     Custom { x_percent: f64, y_percent: f64 },
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PageAlignment {
     TopLeft,
     Top,
@@ -35,6 +82,7 @@ pub enum PageAlignment {
     BottomRight,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BleedRepair {
     #[default]
     None,
@@ -43,6 +91,7 @@ pub enum BleedRepair {
     RasterRepeatEdge,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RasterResolution(pub u16);
 impl Default for RasterResolution {
     fn default() -> Self {
@@ -50,6 +99,7 @@ impl Default for RasterResolution {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BleedOptions {
     pub required: Insets,
     pub repair: BleedRepair,
@@ -68,18 +118,16 @@ impl Default for BleedOptions {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PageGap {
+    #[default]
     AutomaticDoubleCut,
     Custom(Length),
     SingleCut,
 }
-impl Default for PageGap {
-    fn default() -> Self {
-        Self::AutomaticDoubleCut
-    }
-}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OutputPlan {
     #[default]
     DuplexInterleaved,
@@ -87,13 +135,16 @@ pub enum OutputPlan {
     Simplex,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CreepDirection {
     #[default]
     In,
     Out,
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CreepOptions {
+    #[default]
     None,
     ManualTotal {
         total: Length,
@@ -104,32 +155,22 @@ pub enum CreepOptions {
         direction: CreepDirection,
     },
 }
-impl Default for CreepOptions {
-    fn default() -> Self {
-        Self::None
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PressMargins {
+    #[default]
     Automatic,
     Manual(Insets),
 }
-impl Default for PressMargins {
-    fn default() -> Self {
-        Self::Automatic
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MarkOffset {
+    #[default]
     Automatic,
     Custom(Length),
 }
-impl Default for MarkOffset {
-    fn default() -> Self {
-        Self::Automatic
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProductionMarks {
     pub trim: bool,
     pub bleed: bool,
@@ -165,6 +206,7 @@ impl ProductionMarks {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProductionOptions {
     pub finish_size: FinishSizeBasis,
     pub scaling: ScalingPolicy,
@@ -194,7 +236,7 @@ impl Default for ProductionOptions {
             press_margins: PressMargins::Automatic,
             output: OutputPlan::DuplexInterleaved,
             duplex_flip: FlipAxis::LongEdge,
-            binding: BindingType::Signature,
+            binding: BindingType::SaddleStitch,
             arrangement: PageArrangement::Folio,
             sheets_per_signature: 1,
             source_rotation: Rotation::None,
@@ -236,10 +278,13 @@ pub struct PlannedPlacement {
     pub trim_rect: Rect,
     pub bleed_rect: Rect,
     pub clip_rect: Rect,
+    pub source_reference_rect: Rect,
+    pub source_bleed_rect: Rect,
     pub transform: AffineTransform,
     pub rotation_degrees: i32,
     pub edge_roles: [EdgeRole; 4],
-    pub synthetic_bleed: bool,
+    /// Top, bottom, left, and right source edges requiring synthetic repair.
+    pub synthetic_bleed_edges: [bool; 4],
     pub scale_percent: (f64, f64),
     pub creep: Length,
 }
@@ -325,20 +370,21 @@ pub fn analyze_imposition(
                 }
                 FinishSizeBasis::CropBoxOverride => geometry.crop_box.rect,
                 FinishSizeBasis::MediaBoxOverride => geometry.media_box,
-                FinishSizeBasis::Custom(size) => Rect::from_origin_size(Point::default(), size),
+                FinishSizeBasis::Custom(_) => geometry
+                    .explicit_trim_box()
+                    .unwrap_or(geometry.crop_box.rect),
             };
-            let finish_rect = if matches!(options.finish_size, FinishSizeBasis::Custom(_)) {
-                raw
-            } else {
-                geometry.normalized_rect(raw)
-            };
+            let finish_rect = geometry.normalized_rect(raw);
             let bleed_rect = geometry.normalized_rect(geometry.bleed_box.rect);
-            let available = Insets {
-                top: bleed_rect.max.y - finish_rect.max.y,
-                bottom: finish_rect.min.y - bleed_rect.min.y,
-                left: finish_rect.min.x - bleed_rect.min.x,
-                right: bleed_rect.max.x - finish_rect.max.x,
-            };
+            let available = rotate_insets(
+                Insets {
+                    top: bleed_rect.max.y - finish_rect.max.y,
+                    bottom: finish_rect.min.y - bleed_rect.min.y,
+                    left: finish_rect.min.x - bleed_rect.min.x,
+                    right: bleed_rect.max.x - finish_rect.max.x,
+                },
+                options.source_rotation,
+            );
             check_bleed(page, available, options, &mut issues);
             sources.push(PlannedSourcePage {
                 document_index,
@@ -374,13 +420,27 @@ pub fn analyze_imposition(
         }
         PageGap::SingleCut => Length::ZERO,
     };
-    let (printer_pages, physical_sheets, blank_pages, signatures) = plan_sheets(
-        sources.len(),
-        finish_size,
-        effective_gap,
-        options,
-        &mut issues,
-    );
+    if options.bleed.crossover > effective_gap * 0.5 {
+        issues.push(block(
+            None,
+            &format!(
+                "bleed between pages ({:.2} mm) exceeds half the {:.2} mm page gap",
+                options.bleed.crossover.mm(),
+                effective_gap.mm()
+            ),
+        ));
+    }
+    if options.output == OutputPlan::Simplex && options.binding.uses_signatures() {
+        issues.push(block(None,"simplex output is not physically applicable to folded signatures; choose a duplex organization"));
+    }
+    if !options.binding.uses_signatures() && !matches!(options.creep, CreepOptions::None) {
+        issues.push(block(
+            None,
+            "creep compensation requires nested folded signatures",
+        ));
+    }
+    let (printer_pages, physical_sheets, blank_pages, signatures) =
+        plan_sheets(&sources, finish_size, effective_gap, options, &mut issues);
     let outputs = plan_outputs(options.output, &printer_pages);
     let maximum_creep = total_creep(options);
     let statistics = PlanStatistics {
@@ -420,6 +480,33 @@ fn validate_options(o: &ProductionOptions) -> Result<()> {
             "required bleed must be finite and non-negative".into(),
         ));
     }
+    if let FinishSizeBasis::Custom(size) = o.finish_size
+        && !size.is_valid()
+    {
+        return Err(ImposeError::Config(
+            "custom finished size must be finite and positive".into(),
+        ));
+    }
+    let non_negative = |value: Length| value.is_finite() && value >= Length::ZERO;
+    if !non_negative(o.bleed.crossover) {
+        return Err(ImposeError::Config(
+            "bleed between pages must be finite and non-negative".into(),
+        ));
+    }
+    if let PageGap::Custom(gap) = o.page_gap
+        && !non_negative(gap)
+    {
+        return Err(ImposeError::Config(
+            "custom page gap must be finite and non-negative".into(),
+        ));
+    }
+    if let PressMargins::Manual(margins) = o.press_margins
+        && !margins.is_non_negative_finite()
+    {
+        return Err(ImposeError::Config(
+            "press margins must be finite and non-negative".into(),
+        ));
+    }
     if let ScalingPolicy::Custom {
         x_percent,
         y_percent,
@@ -436,6 +523,32 @@ fn validate_options(o: &ProductionOptions) -> Result<()> {
     if o.marks.any() && (!o.marks.gray.is_finite() || !(0.0..=1.0).contains(&o.marks.gray)) {
         return Err(ImposeError::Config(
             "mark gray must be between zero and one".into(),
+        ));
+    }
+    if o.marks.any()
+        && (!o.marks.weight.is_finite()
+            || o.marks.weight <= Length::ZERO
+            || !o.marks.length.is_finite()
+            || o.marks.length <= Length::ZERO
+            || matches!(o.marks.offset, MarkOffset::Custom(v) if !non_negative(v)))
+    {
+        return Err(ImposeError::Config(
+            "mark weight must be positive and mark length/offset finite and non-negative".into(),
+        ));
+    }
+    let creep_is_valid = match o.creep {
+        CreepOptions::None => true,
+        CreepOptions::ManualTotal { total, .. } => non_negative(total),
+        CreepOptions::CaliperEstimate { caliper, .. } => non_negative(caliper),
+    };
+    if !creep_is_valid {
+        return Err(ImposeError::Config(
+            "creep and caliper values must be finite and non-negative".into(),
+        ));
+    }
+    if !(72..=2400).contains(&o.bleed.raster_resolution.0) {
+        return Err(ImposeError::Config(
+            "raster bleed resolution must be between 72 and 2400 ppi".into(),
         ));
     }
     Ok(())
@@ -469,7 +582,7 @@ fn check_bleed(page: usize, a: Insets, o: &ProductionOptions, issues: &mut Vec<P
                         got.mm(),
                         need.mm()
                     ),
-                ))
+                ));
             } else {
                 issues.push(PreflightIssue {
                     severity: PreflightSeverity::Warning,
@@ -482,14 +595,14 @@ fn check_bleed(page: usize, a: Insets, o: &ProductionOptions, issues: &mut Vec<P
                             "synthetically repaired"
                         }
                     ),
-                })
+                });
             }
         }
     }
 }
 
 fn plan_sheets(
-    count: usize,
+    sources: &[PlannedSourcePage],
     finish: Size,
     gap: Length,
     o: &ProductionOptions,
@@ -500,6 +613,7 @@ fn plan_sheets(
     usize,
     Option<usize>,
 ) {
+    let count = sources.len();
     let folded = o.binding.uses_signatures();
     let capacity = if folded {
         o.arrangement.pages_per_sheet()
@@ -514,13 +628,15 @@ fn plan_sheets(
     } else {
         (2, 1)
     };
-    let width = finish.width * cols as f64 + gap * cols.saturating_sub(1) as f64;
-    let height = finish.height * rows as f64 + gap * rows.saturating_sub(1) as f64;
+    let inter_column_gap = if folded { Length::ZERO } else { gap };
+    let inter_row_gap = if folded { Length::ZERO } else { gap };
+    let width = finish.width * cols as f64 + inter_column_gap * cols.saturating_sub(1) as f64;
+    let height = finish.height * rows as f64 + inter_row_gap * rows.saturating_sub(1) as f64;
     let reserve = reserve(o);
     if width + reserve.left + reserve.right > o.press_sheet.width
         || height + reserve.top + reserve.bottom > o.press_sheet.height
     {
-        issues.push(block(None,&format!("layout plus bleed/mark envelope ({:.2} × {:.2} mm) does not fit the {:.2} × {:.2} mm press sheet",(width+reserve.left+reserve.right).mm(),(height+reserve.top+reserve.bottom).mm(),o.press_sheet.width.mm(),o.press_sheet.height.mm())))
+        issues.push(block(None,&format!("layout plus bleed/mark envelope ({:.2} × {:.2} mm) does not fit the {:.2} × {:.2} mm press sheet",(width+reserve.left+reserve.right).mm(),(height+reserve.top+reserve.bottom).mm(),o.press_sheet.width.mm(),o.press_sheet.height.mm())));
     }
     let ox = (o.press_sheet.width - width) / 2.0;
     let oy = (o.press_sheet.height - height) / 2.0;
@@ -542,8 +658,9 @@ fn plan_sheets(
             ox,
             oy,
             finish,
-            gap,
+            if folded { Length::ZERO } else { gap },
             o,
+            sources,
         ));
         let back = if o.output == OutputPlan::Simplex {
             None
@@ -558,8 +675,9 @@ fn plan_sheets(
                 ox,
                 oy,
                 finish,
-                gap,
+                if folded { Length::ZERO } else { gap },
                 o,
+                sources,
             ));
             Some(n)
         };
@@ -577,26 +695,42 @@ fn signature_indices(
     total: usize,
     o: &ProductionOptions,
 ) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
-    use crate::layout::{Rect as OldRect, SheetPosition, SheetSide, build_sheet_slots};
-    use pdf_units::LeafMargins;
     let sig = sheet / o.sheets_per_signature;
-    let p = SheetPosition {
-        sheet_idx: sheet % o.sheets_per_signature,
-        sheets_per_signature: o.sheets_per_signature,
-        sig_start: sig * o.sheets_per_signature * o.arrangement.pages_per_sheet(),
+    let sheet_index = sheet % o.sheets_per_signature;
+    let pages_per_sheet = o.arrangement.pages_per_sheet();
+    let half = pages_per_sheet / 2;
+    let signature_start = sig * o.sheets_per_signature * pages_per_sheet;
+    let remap: Vec<_> = (0..pages_per_sheet)
+        .map(|index| {
+            if index < half {
+                sheet_index * half + index
+            } else {
+                o.sheets_per_signature * pages_per_sheet - (sheet_index + 1) * half + (index - half)
+            }
+        })
+        .collect();
+    let (front, long_edge_back): (Vec<usize>, Vec<usize>) = match o.arrangement {
+        PageArrangement::Folio => (vec![3, 0], vec![1, 2]),
+        PageArrangement::Quarto => (vec![0, 7, 3, 4], vec![1, 6, 2, 5]),
+        PageArrangement::Octavo => (
+            vec![15, 0, 1, 14, 13, 2, 3, 12],
+            vec![7, 8, 9, 6, 5, 10, 11, 4],
+        ),
     };
-    let b = OldRect::new(0.0, 0.0, 100.0, 100.0);
-    let m = LeafMargins {
-        trim_allowance_mm: 0.0,
-        ..LeafMargins::default()
+    let back = match o.duplex_flip {
+        FlipAxis::LongEdge => long_edge_back,
+        FlipAxis::ShortEdge => long_edge_back.into_iter().rev().collect(),
     };
-    let side = |s| {
-        build_sheet_slots(o.arrangement, b, &m, p, total, s)
+    let map = |order: Vec<usize>| {
+        order
             .into_iter()
-            .map(|x| x.source_page)
+            .map(|index| {
+                let absolute = signature_start + remap[index];
+                (absolute < total).then_some(absolute)
+            })
             .collect()
     };
-    (side(SheetSide::Front), side(SheetSide::Back))
+    (map(front), map(back))
 }
 fn loose_indices(
     sheet: usize,
@@ -624,6 +758,7 @@ fn make_face(
     finish: Size,
     gap: Length,
     o: &ProductionOptions,
+    sources: &[PlannedSourcePage],
 ) -> PlannedPrinterPage {
     let mut placements = Vec::new();
     let mut trims = Vec::new();
@@ -634,7 +769,7 @@ fn make_face(
         let x = ox + (finish.width + gap) * col as f64;
         let y = oy + (finish.height + gap) * row as f64;
         let trim = Rect::from_origin_size(Point::new(x, y), finish);
-        let roles = edge_roles(col, cols, o.binding.uses_signatures());
+        let roles = edge_roles(col, row, cols, rows, o);
         let req = logical_bleed(o.bleed.required, roles, o.bleed.crossover);
         let bleed = Rect::from_points(
             (x - req.left).points(),
@@ -642,64 +777,209 @@ fn make_face(
             (x + finish.width + req.right).points(),
             (y + finish.height + req.top).points(),
         );
-        let target = if matches!(
+        let scale_to_bleed = matches!(
             o.scaling,
             ScalingPolicy::FitBleed | ScalingPolicy::FillBleed
+        );
+        let target = if scale_to_bleed { bleed } else { trim };
+        let source_page = source.and_then(|index| sources.get(index));
+        let source_reference_rect =
+            source_page.map_or(Rect::from_origin_size(Point::default(), finish), |source| {
+                if scale_to_bleed {
+                    source.bleed_rect
+                } else {
+                    source.finish_rect
+                }
+            });
+        let source_bleed_rect =
+            source_page.map_or(source_reference_rect, |source| source.bleed_rect);
+        let mut source_size = source_reference_rect.size();
+        if matches!(
+            o.source_rotation,
+            Rotation::Clockwise90 | Rotation::Clockwise270
         ) {
-            bleed
+            source_size = Size::new(source_size.height, source_size.width);
+        }
+        let (mut transform, scale) =
+            placement_transform(source_size, target, o.scaling, o.alignment);
+        let creep = placement_creep(sheet, roles, o);
+        let creep_sign = if roles[2] == EdgeRole::Spine {
+            1.0
+        } else if roles[3] == EdgeRole::Spine {
+            -1.0
         } else {
-            trim
+            0.0
         };
-        let (transform, scale) = placement_transform(finish, target, o.scaling, o.alignment);
+        let available = source_page.map_or(Insets::uniform(Length::ZERO), |source| {
+            source.available_bleed
+        });
+        let synthetic_bleed_edges = [
+            available.top < req.top,
+            available.bottom < req.bottom,
+            available.left < req.left,
+            available.right < req.right,
+        ]
+        .map(|short| short && o.bleed.repair != BleedRepair::None);
+        transform = transform.then(AffineTransform::translate(creep.points() * creep_sign, 0.0));
         placements.push(PlannedPlacement {
             source_page: *source,
             trim_rect: trim,
             bleed_rect: bleed,
-            clip_rect: target,
+            clip_rect: bleed,
+            source_reference_rect,
+            source_bleed_rect,
             transform,
             rotation_degrees: o.source_rotation.degrees(),
             edge_roles: roles,
-            synthetic_bleed: o.bleed.repair != BleedRepair::None,
+            synthetic_bleed_edges,
             scale_percent: scale,
-            creep: Length::ZERO,
+            creep,
         });
         trims.extend(rect_lines(trim));
         bleeds.extend(rect_lines(bleed));
     }
+    let fold_lines =
+        planned_fold_lines(ox, oy, finish, gap, cols, rows, o.binding.uses_signatures());
     PlannedPrinterPage {
         physical_sheet: sheet,
         face,
         placements,
-        fold_lines: Vec::new(),
+        fold_lines,
         trim_lines: trims,
         bleed_lines: bleeds,
     }
 }
-fn edge_roles(col: usize, cols: usize, folded: bool) -> [EdgeRole; 4] {
-    if !folded {
+fn rotate_insets(insets: Insets, rotation: Rotation) -> Insets {
+    match rotation {
+        Rotation::None => insets,
+        Rotation::Clockwise90 => Insets {
+            top: insets.left,
+            bottom: insets.right,
+            left: insets.bottom,
+            right: insets.top,
+        },
+        Rotation::Clockwise180 => Insets {
+            top: insets.bottom,
+            bottom: insets.top,
+            left: insets.right,
+            right: insets.left,
+        },
+        Rotation::Clockwise270 => Insets {
+            top: insets.right,
+            bottom: insets.left,
+            left: insets.top,
+            right: insets.bottom,
+        },
+    }
+}
+fn edge_roles(
+    col: usize,
+    row: usize,
+    cols: usize,
+    rows: usize,
+    o: &ProductionOptions,
+) -> [EdgeRole; 4] {
+    if !o.binding.uses_signatures() {
+        if o.binding == BindingType::LoosePerfect && o.bleed.crossover > Length::ZERO {
+            return [
+                EdgeRole::TrimCut,
+                EdgeRole::TrimCut,
+                if col == 1 {
+                    EdgeRole::Crossover
+                } else {
+                    EdgeRole::TrimCut
+                },
+                if col == 0 {
+                    EdgeRole::Crossover
+                } else {
+                    EdgeRole::TrimCut
+                },
+            ];
+        }
         return [EdgeRole::TrimCut; 4];
     }
     let mid = cols / 2;
     [
-        EdgeRole::TrimCut,
-        EdgeRole::TrimCut,
+        if row + 1 < rows {
+            EdgeRole::Fold
+        } else {
+            EdgeRole::TrimCut
+        },
+        if row > 0 {
+            EdgeRole::Fold
+        } else {
+            EdgeRole::TrimCut
+        },
         if col == mid {
             EdgeRole::Spine
+        } else if col > 0 {
+            EdgeRole::Fold
         } else {
             EdgeRole::TrimCut
         },
         if col + 1 == mid {
             EdgeRole::Spine
+        } else if col + 1 < cols {
+            EdgeRole::Fold
         } else {
             EdgeRole::TrimCut
         },
     ]
 }
+
+fn placement_creep(sheet: usize, roles: [EdgeRole; 4], o: &ProductionOptions) -> Length {
+    if !o.binding.uses_signatures()
+        || o.sheets_per_signature <= 1
+        || !roles.contains(&EdgeRole::Spine)
+    {
+        return Length::ZERO;
+    }
+    let depth = sheet % o.sheets_per_signature;
+    let spread_creep = total_creep(o) * (depth as f64 / (o.sheets_per_signature - 1) as f64);
+    let direction = match o.creep {
+        CreepOptions::ManualTotal { direction, .. }
+        | CreepOptions::CaliperEstimate { direction, .. } => direction,
+        CreepOptions::None => return Length::ZERO,
+    };
+    spread_creep
+        * 0.5
+        * if direction == CreepDirection::In {
+            1.0
+        } else {
+            -1.0
+        }
+}
+
+fn planned_fold_lines(
+    ox: Length,
+    oy: Length,
+    finish: Size,
+    gap: Length,
+    cols: usize,
+    rows: usize,
+    folded: bool,
+) -> Vec<(Point, Point)> {
+    if !folded {
+        return Vec::new();
+    }
+    let width = finish.width * cols as f64 + gap * cols.saturating_sub(1) as f64;
+    let height = finish.height * rows as f64 + gap * rows.saturating_sub(1) as f64;
+    let mut lines = Vec::new();
+    for col in 1..cols {
+        let x = ox + finish.width * col as f64 + gap * (col - 1) as f64;
+        lines.push((Point::new(x, oy), Point::new(x, oy + height)));
+    }
+    for row in 1..rows {
+        let y = oy + finish.height * row as f64 + gap * (row - 1) as f64;
+        lines.push((Point::new(ox, y), Point::new(ox + width, y)));
+    }
+    lines
+}
 fn logical_bleed(i: Insets, r: [EdgeRole; 4], cross: Length) -> Insets {
     let f = |v, role| match role {
         EdgeRole::Fold | EdgeRole::Spine => Length::ZERO,
         EdgeRole::Crossover => cross,
-        _ => v,
+        EdgeRole::TrimCut => v,
     };
     Insets {
         top: f(i.top, r[0]),
@@ -778,10 +1058,10 @@ fn reserve(o: &ProductionOptions) -> Insets {
                 Length::ZERO
             };
             Insets {
-                top: b.top + mark,
-                bottom: b.bottom + mark,
-                left: b.left + mark,
-                right: b.right + mark,
+                top: mark,
+                bottom: mark,
+                left: mark,
+                right: mark,
             }
         }
     }
@@ -861,22 +1141,48 @@ mod tests {
     #[test]
     fn missing_trim_blocks() {
         let p = analyze_imposition(&[doc(false, 0.0)], &ProductionOptions::default()).unwrap();
-        assert!(p.has_blocking_errors())
+        assert!(p.has_blocking_errors());
     }
     #[test]
     fn explicit_trim_with_bleed_passes() {
-        let mut o = ProductionOptions::default();
-        o.press_sheet = Size::from_mm(500.0, 500.0);
+        let o = ProductionOptions {
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
         let p = analyze_imposition(&[doc(true, 10.0)], &o).unwrap();
-        assert!(!p.has_blocking_errors(), "{:?}", p.issues)
+        assert!(!p.has_blocking_errors(), "{:?}", p.issues);
+    }
+
+    #[test]
+    fn sufficient_supplied_bleed_is_preserved_without_synthetic_repair() {
+        let mut o = ProductionOptions {
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
+        o.bleed.repair = BleedRepair::VectorMirror;
+        let plan = analyze_imposition(&[doc(true, 10.0)], &o).unwrap();
+        let placement = plan.printer_pages[0]
+            .placements
+            .iter()
+            .find(|placement| placement.source_page.is_some())
+            .unwrap();
+        assert_eq!(placement.clip_rect, placement.bleed_rect);
+        assert_eq!(placement.synthetic_bleed_edges, [false; 4]);
+        assert!(
+            placement
+                .source_bleed_rect
+                .contains(placement.source_reference_rect)
+        );
     }
     #[test]
     fn loose_leaves_have_mirrored_backs() {
-        let mut o = ProductionOptions::default();
-        o.finish_size = FinishSizeBasis::MediaBoxOverride;
-        o.binding = BindingType::PerfectBinding;
+        let mut o = ProductionOptions {
+            finish_size: FinishSizeBasis::MediaBoxOverride,
+            binding: BindingType::LoosePerfect,
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
         o.bleed.accept_insufficient = true;
-        o.press_sheet = Size::from_mm(500.0, 500.0);
         let docs = [
             doc(false, 0.0),
             doc(false, 0.0),
@@ -899,6 +1205,234 @@ mod tests {
                 .map(|x| x.source_page)
                 .collect::<Vec<_>>(),
             vec![Some(3), Some(1)]
-        )
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[tokio::test]
+    async fn standalone_legacy_config_has_actionable_version_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), br#"{"input_files":[]}"#).unwrap();
+        let error = ImpositionJobOptions::load(file.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("legacy imposition configuration"));
+        assert!(error.contains("finished size and bleed"));
+    }
+
+    #[test]
+    fn automatic_gap_is_sum_of_adjacent_three_mm_bleeds() {
+        let o = ProductionOptions {
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
+        let p = analyze_imposition(&[doc(true, 10.0)], &o).unwrap();
+        assert!((p.effective_gap.mm() - 6.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn undersized_custom_gap_blocks_but_single_cut_is_explicit() {
+        let mut o = ProductionOptions {
+            finish_size: FinishSizeBasis::MediaBoxOverride,
+            binding: BindingType::LoosePerfect,
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
+        o.bleed.accept_insufficient = true;
+        o.page_gap = PageGap::Custom(Length::from_mm(2.0));
+        let blocked = analyze_imposition(&[doc(false, 0.0)], &o).unwrap();
+        assert!(blocked.has_blocking_errors());
+        o.page_gap = PageGap::SingleCut;
+        let accepted = analyze_imposition(&[doc(false, 0.0)], &o).unwrap();
+        assert!(
+            !accepted
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("custom page gap"))
+        );
+    }
+
+    #[test]
+    fn separate_front_back_is_real_output_accounting() {
+        let mut o = ProductionOptions {
+            finish_size: FinishSizeBasis::MediaBoxOverride,
+            binding: BindingType::LoosePerfect,
+            output: OutputPlan::SeparateFrontBack,
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
+        o.bleed.accept_insufficient = true;
+        let docs = [
+            doc(false, 0.0),
+            doc(false, 0.0),
+            doc(false, 0.0),
+            doc(false, 0.0),
+        ];
+        let plan = analyze_imposition(&docs, &o).unwrap();
+        assert_eq!(plan.outputs.len(), 2);
+        assert_eq!(plan.outputs[0].printer_pages.len(), 1);
+        assert_eq!(plan.outputs[1].printer_pages.len(), 1);
+        assert_eq!(plan.statistics.physical_sheets, 1);
+    }
+
+    #[test]
+    fn manual_total_creep_moves_each_page_half_by_nesting_depth() {
+        let mut o = ProductionOptions {
+            press_sheet: Size::from_mm(500.0, 500.0),
+            sheets_per_signature: 3,
+            creep: CreepOptions::ManualTotal {
+                total: Length::from_mm(1.2),
+                direction: CreepDirection::In,
+            },
+            ..ProductionOptions::default()
+        };
+        o.bleed.accept_insufficient = true;
+        let documents = (0..12).map(|_| doc(true, 10.0)).collect::<Vec<_>>();
+        let plan = analyze_imposition(&documents, &o).unwrap();
+        let inner = &plan.printer_pages[4];
+        assert!(
+            inner
+                .placements
+                .iter()
+                .all(|placement| (placement.creep.mm() - 0.6).abs() < 0.001)
+        );
+        assert!((plan.statistics.maximum_creep.mm() - 1.2).abs() < 0.001);
+    }
+
+    #[test]
+    fn folds_are_clipped_without_bleed_or_page_gap() {
+        let mut o = ProductionOptions {
+            arrangement: PageArrangement::Quarto,
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
+        o.bleed.accept_insufficient = true;
+        let documents = (0..8).map(|_| doc(true, 10.0)).collect::<Vec<_>>();
+        let plan = analyze_imposition(&documents, &o).unwrap();
+        let page = &plan.printer_pages[0];
+        assert_eq!(page.fold_lines.len(), 2);
+        for placement in &page.placements {
+            for (index, role) in placement.edge_roles.iter().enumerate() {
+                if matches!(role, EdgeRole::Fold | EdgeRole::Spine) {
+                    let trim = placement.trim_rect;
+                    let bleed = placement.bleed_rect;
+                    assert!(match index {
+                        0 => trim.max.y == bleed.max.y,
+                        1 => trim.min.y == bleed.min.y,
+                        2 => trim.min.x == bleed.min.x,
+                        _ => trim.max.x == bleed.max.x,
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_custom_scale() {
+        let options = ProductionOptions {
+            scaling: ScalingPolicy::Custom {
+                x_percent: f64::NAN,
+                y_percent: 100.0,
+            },
+            ..ProductionOptions::default()
+        };
+        assert!(matches!(
+            analyze_imposition(&[doc(true, 10.0)], &options),
+            Err(ImposeError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn all_scaling_policies_produce_expected_proportions() {
+        let source = Size::new(Length::from_points(100.0), Length::from_points(200.0));
+        let target = Rect::from_points(0.0, 0.0, 300.0, 300.0);
+        let (_, fit) = placement_transform(
+            source,
+            target,
+            ScalingPolicy::FitFinish,
+            PageAlignment::Center,
+        );
+        let (_, fill) = placement_transform(
+            source,
+            target,
+            ScalingPolicy::FillFinish,
+            PageAlignment::Center,
+        );
+        let (_, custom) = placement_transform(
+            source,
+            target,
+            ScalingPolicy::Custom {
+                x_percent: 80.0,
+                y_percent: 120.0,
+            },
+            PageAlignment::Center,
+        );
+        assert_eq!(fit, (150.0, 150.0));
+        assert_eq!(fill, (300.0, 300.0));
+        assert_eq!(custom, (80.0, 120.0));
+    }
+
+    #[test]
+    fn signature_backs_follow_the_global_duplex_axis() {
+        let mut options = ProductionOptions {
+            arrangement: PageArrangement::Quarto,
+            sheets_per_signature: 1,
+            duplex_flip: FlipAxis::LongEdge,
+            ..ProductionOptions::default()
+        };
+        let (_, long_back) = signature_indices(0, 8, &options);
+        options.duplex_flip = FlipAxis::ShortEdge;
+        let (_, short_back) = signature_indices(0, 8, &options);
+        assert_eq!(long_back, vec![Some(1), Some(6), Some(2), Some(5)]);
+        assert_eq!(short_back, vec![Some(5), Some(2), Some(6), Some(1)]);
+    }
+
+    #[test]
+    fn standard_octavo_map_matches_the_physical_dummy_signature() {
+        let options = ProductionOptions {
+            arrangement: PageArrangement::Octavo,
+            sheets_per_signature: 1,
+            ..ProductionOptions::default()
+        };
+        let (front, back) = signature_indices(0, 16, &options);
+        assert_eq!(
+            front,
+            vec![
+                Some(15),
+                Some(0),
+                Some(1),
+                Some(14),
+                Some(13),
+                Some(2),
+                Some(3),
+                Some(12)
+            ]
+        );
+        assert_eq!(
+            back,
+            vec![
+                Some(7),
+                Some(8),
+                Some(9),
+                Some(6),
+                Some(5),
+                Some(10),
+                Some(11),
+                Some(4)
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_geometry_options() {
+        let options = ProductionOptions {
+            page_gap: PageGap::Custom(Length::from_points(f64::NAN)),
+            ..ProductionOptions::default()
+        };
+        assert!(matches!(
+            analyze_imposition(&[doc(true, 10.0)], &options),
+            Err(ImposeError::Config(_))
+        ));
     }
 }

@@ -1,16 +1,13 @@
-use pdf_impose::{ImpositionOptions, ImpositionStatistics};
+use pdf_impose::{ImpositionJobOptions, ImpositionPlan, PreflightIssue};
 
 use super::super::ViewerState;
 
 #[derive(Default)]
 pub struct ImposeState {
-    pub options: ImpositionOptions,
-    pub preview_page_count: usize,
-    pub stats: Option<ImpositionStatistics>,
+    pub options: ImpositionJobOptions,
+    pub plan: Option<ImpositionPlan>,
+    pub preflight_issues: Vec<PreflightIssue>,
+    pub migration_notice: Option<String>,
     pub preview_viewer: Option<ViewerState>,
     pub needs_regeneration: bool,
-    /// Number of signatures shown in the current preview (None if no preview)
-    pub preview_signatures_shown: Option<usize>,
-    /// Total signatures in the full imposition (None if no preview)
-    pub preview_total_signatures: Option<usize>,
 }

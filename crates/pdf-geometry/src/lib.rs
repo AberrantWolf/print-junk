@@ -28,6 +28,8 @@ pub enum GeometryError {
     },
     #[error("page {page}: unsupported Rotate value {value}; expected 0, 90, 180, or 270")]
     UnsupportedRotation { page: usize, value: i64 },
+    #[error("page {page}: malformed Rotate; expected an integer")]
+    MalformedRotation { page: usize },
     #[error("page {page}: UserUnit must be finite and greater than zero")]
     InvalidUserUnit { page: usize },
     #[error("cyclic indirect PDF object reference")]
@@ -85,6 +87,7 @@ pub fn resolve_page_geometry(
     page_id: ObjectId,
     page_number: usize,
 ) -> Result<PageGeometry> {
+    let page = doc.get_dictionary(page_id)?;
     let media = inherited(doc, page_id, b"MediaBox")
         .ok_or(GeometryError::MissingMediaBox { page: page_number })?;
     let media_box = parse_box(doc, media, page_number, "MediaBox")?;
@@ -102,7 +105,7 @@ pub fn resolve_page_geometry(
     };
     require_contained(page_number, crop_box.rect, "CropBox", media_box, "MediaBox")?;
 
-    let trim_raw = inherited(doc, page_id, b"TrimBox");
+    let trim_raw = page.get(b"TrimBox").ok();
     let trim_box = ResolvedBox {
         rect: match trim_raw {
             Some(v) => parse_box(doc, v, page_number, "TrimBox")?,
@@ -122,7 +125,7 @@ pub fn resolve_page_geometry(
         "CropBox",
     )?;
 
-    let bleed_raw = inherited(doc, page_id, b"BleedBox");
+    let bleed_raw = page.get(b"BleedBox").ok();
     let bleed_box = ResolvedBox {
         rect: match bleed_raw {
             Some(v) => parse_box(doc, v, page_number, "BleedBox")?,
@@ -149,13 +152,15 @@ pub fn resolve_page_geometry(
         "BleedBox",
     )?;
 
-    let rotation = match inherited(doc, page_id, b"Rotate")
-        .map(|o| deref(doc, o))
+    let rotation_value = inherited(doc, page_id, b"Rotate")
+        .map(|object| {
+            deref(doc, object)?
+                .as_i64()
+                .map_err(|_| GeometryError::MalformedRotation { page: page_number })
+        })
         .transpose()?
-        .and_then(|o| o.as_i64().ok())
-        .unwrap_or(0_i64)
-        .rem_euclid(360)
-    {
+        .unwrap_or(0_i64);
+    let rotation = match rotation_value.rem_euclid(360) {
         0 => 0,
         90 => 90,
         180 => 180,
@@ -179,15 +184,22 @@ pub fn resolve_page_geometry(
 
     let source_to_normalized = normalization_transform(media_box, rotation, user_unit);
     let normalized_media = source_to_normalized.transform_rect(media_box);
-    let clipped_bleed = bleed_box
-        .rect
-        .intersection(media_box)
-        .expect("validated boxes intersect");
+    let clipped_bleed =
+        bleed_box
+            .rect
+            .intersection(media_box)
+            .ok_or(GeometryError::BoxNotContained {
+                page: page_number,
+                inner: "BleedBox",
+                outer: "MediaBox",
+            })?;
+    let normalized_bleed = source_to_normalized.transform_rect(clipped_bleed);
+    let normalized_trim = source_to_normalized.transform_rect(trim_box.rect);
     let available_bleed = Insets {
-        top: clipped_bleed.max.y - trim_box.rect.max.y,
-        bottom: trim_box.rect.min.y - clipped_bleed.min.y,
-        left: trim_box.rect.min.x - clipped_bleed.min.x,
-        right: clipped_bleed.max.x - trim_box.rect.max.x,
+        top: normalized_bleed.max.y - normalized_trim.max.y,
+        bottom: normalized_trim.min.y - normalized_bleed.min.y,
+        left: normalized_trim.min.x - normalized_bleed.min.x,
+        right: normalized_bleed.max.x - normalized_trim.max.x,
     };
     Ok(PageGeometry {
         page_number,
@@ -488,8 +500,8 @@ mod tests {
         assert_eq!(g.trim_box.origin, BoxOrigin::Explicit);
         assert_abs_diff_eq!(g.normalized_size.width.points(), 200.0);
         assert_abs_diff_eq!(g.normalized_size.height.points(), 400.0);
-        assert_abs_diff_eq!(g.available_bleed.left.points(), 5.0);
-        assert_abs_diff_eq!(g.available_bleed.top.points(), 5.0);
+        assert_abs_diff_eq!(g.available_bleed.left.points(), 10.0);
+        assert_abs_diff_eq!(g.available_bleed.top.points(), 10.0);
     }
 
     #[test]
@@ -522,5 +534,67 @@ mod tests {
         let back = t.inverse().unwrap().transform_point(t.transform_point(p));
         assert_abs_diff_eq!(back.x.points(), p.x.points(), epsilon = 1e-10);
         assert_abs_diff_eq!(back.y.points(), p.y.points(), epsilon = 1e-10);
+    }
+
+    #[test]
+    fn resolves_indirect_boxes_and_all_supported_rotations() {
+        for (rotation, width, height) in [
+            (0, 200.0, 100.0),
+            (90, 100.0, 200.0),
+            (180, 200.0, 100.0),
+            (270, 100.0, 200.0),
+        ] {
+            let mut doc = Document::with_version("1.7");
+            let media = doc.add_object(Object::Array(box_array([-10, -20, 190, 80])));
+            let parent = doc.add_object(dictionary! {"MediaBox"=>media,"Rotate"=>rotation});
+            let page = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>parent});
+            let geometry = resolve_page_geometry(&doc, page, 1).unwrap();
+            assert_abs_diff_eq!(geometry.normalized_size.width.points(), width);
+            assert_abs_diff_eq!(geometry.normalized_size.height.points(), height);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_rotation_and_ignores_non_inheritable_trim() {
+        let (doc, id) = page_doc(
+            dictionary! {"Type"=>"Page"},
+            dictionary! {
+                "MediaBox"=>box_array([0,0,100,100]),
+                "TrimBox"=>box_array([10,10,90,90]),
+                "Rotate"=>"sideways"
+            },
+        );
+        assert!(matches!(
+            resolve_page_geometry(&doc, id, 1),
+            Err(GeometryError::MalformedRotation { .. })
+        ));
+
+        let (doc, id) = page_doc(
+            dictionary! {"Type"=>"Page"},
+            dictionary! {
+                "MediaBox"=>box_array([0,0,100,100]),
+                "TrimBox"=>box_array([10,10,90,90])
+            },
+        );
+        assert_eq!(
+            resolve_page_geometry(&doc, id, 1).unwrap().trim_box.origin,
+            BoxOrigin::Defaulted
+        );
+    }
+
+    #[test]
+    fn form_copies_inherited_resources_and_page_transparency_group() {
+        let resources = dictionary! {"ProcSet"=>vec![Object::Name(b"PDF".to_vec())]};
+        let group = dictionary! {"S"=>"Transparency","CS"=>"DeviceRGB"};
+        let (source, id) = page_doc(
+            dictionary! {"Type"=>"Page","Group"=>group},
+            dictionary! {"MediaBox"=>box_array([0,0,100,100]),"Resources"=>resources},
+        );
+        let geometry = resolve_page_geometry(&source, id, 1).unwrap();
+        let mut output = Document::with_version("1.7");
+        let form = create_page_form(&mut output, &source, &geometry, &mut HashMap::new()).unwrap();
+        let stream = output.get_object(form).unwrap().as_stream().unwrap();
+        assert!(stream.dict.get(b"Resources").is_ok());
+        assert!(stream.dict.get(b"Group").is_ok());
     }
 }

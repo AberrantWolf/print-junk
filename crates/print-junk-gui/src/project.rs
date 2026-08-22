@@ -14,7 +14,7 @@
 
 use std::path::Path;
 
-use pdf_async_runtime::ImpositionOptions;
+use pdf_async_runtime::ImpositionJobOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::views::{FlashcardState, TypesettingState};
@@ -30,7 +30,7 @@ pub const PROJECT_VERSION: u32 = 2;
 pub struct ProjectRef<'a> {
     pub version: u32,
     pub flashcards: &'a FlashcardState,
-    pub impose: &'a ImpositionOptions,
+    pub impose: &'a ImpositionJobOptions,
     pub typesetting: &'a TypesettingState,
 }
 
@@ -40,7 +40,7 @@ pub struct ProjectRef<'a> {
 pub struct AppProject {
     pub version: u32,
     pub flashcards: FlashcardState,
-    pub impose: ImpositionOptions,
+    pub impose: ImpositionJobOptions,
     pub typesetting: TypesettingState,
 }
 
@@ -53,7 +53,7 @@ pub fn to_json(project: &ProjectRef) -> Result<String, serde_json::Error> {
 pub fn from_json(json: &str) -> Result<AppProject, serde_json::Error> {
     let mut project: AppProject = serde_json::from_str(json)?;
     if project.version < PROJECT_VERSION {
-        project.impose = ImpositionOptions::default();
+        project.impose = ImpositionJobOptions::default();
     }
     Ok(project)
 }
@@ -82,7 +82,7 @@ mod tests {
             ..Default::default()
         };
 
-        let impose = ImpositionOptions::default();
+        let impose = ImpositionJobOptions::default();
 
         let typesetting = TypesettingState {
             source_path: Some("/tmp/book.md".into()),
@@ -122,8 +122,10 @@ mod tests {
         let loaded = from_json(json).unwrap();
         assert_eq!(loaded.flashcards.csv_path, "/tmp/cards.csv");
         assert_eq!(
-            loaded.impose.sheets_per_signature,
-            ImpositionOptions::default().sheets_per_signature
+            loaded.impose.production.sheets_per_signature,
+            ImpositionJobOptions::default()
+                .production
+                .sheets_per_signature
         );
     }
 }

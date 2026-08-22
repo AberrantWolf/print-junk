@@ -1,4 +1,4 @@
-//! Shared print units, paper sizes, orientation, and margin types.
+//! Shared print units, paper sizes, orientation, and geometry types.
 //!
 //! This crate is the single source of truth for physical-unit handling across
 //! the print-junk tools (imposition, flashcards, typesetting). Keeping it free
@@ -227,8 +227,22 @@ impl AffineTransform {
         e: 0.0,
         f: 0.0,
     };
-    pub const fn new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Self {
-        Self { a, b, c, d, e, f }
+    pub const fn new(
+        matrix_a: f64,
+        matrix_b: f64,
+        matrix_c: f64,
+        matrix_d: f64,
+        translate_x: f64,
+        translate_y: f64,
+    ) -> Self {
+        Self {
+            a: matrix_a,
+            b: matrix_b,
+            c: matrix_c,
+            d: matrix_d,
+            e: translate_x,
+            f: translate_y,
+        }
     }
     pub fn translate(x: f64, y: f64) -> Self {
         Self::new(1.0, 0.0, 0.0, 1.0, x, y)
@@ -291,31 +305,52 @@ impl AffineTransform {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MeasurementUnit {
     #[default]
-    Millimetres,
+    #[cfg_attr(feature = "serde", serde(alias = "Millimetres"))]
+    Millimeters,
     Inches,
     Points,
 }
 impl MeasurementUnit {
     pub fn from_points(self, points: f64) -> f64 {
         match self {
-            Self::Millimetres => points / POINTS_PER_MM_F64,
+            Self::Millimeters => points / POINTS_PER_MM_F64,
             Self::Inches => points / 72.0,
             Self::Points => points,
         }
     }
     pub fn to_points(self, value: f64) -> f64 {
         match self {
-            Self::Millimetres => value * POINTS_PER_MM_F64,
+            Self::Millimeters => value * POINTS_PER_MM_F64,
             Self::Inches => value * 72.0,
             Self::Points => value,
         }
     }
     pub const fn suffix(self) -> &'static str {
         match self {
-            Self::Millimetres => "mm",
+            Self::Millimeters => "mm",
             Self::Inches => "in",
             Self::Points => "pt",
         }
+    }
+
+    pub fn to_mm(self, value: f32) -> f32 {
+        match self {
+            Self::Millimeters => value,
+            Self::Inches => value * 25.4,
+            Self::Points => pt_to_mm(value),
+        }
+    }
+
+    pub fn from_mm(self, value: f32) -> f32 {
+        match self {
+            Self::Millimeters => value,
+            Self::Inches => value / 25.4,
+            Self::Points => mm_to_pt(value),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.suffix()
     }
 }
 
@@ -550,114 +585,6 @@ impl<'de> serde::Deserialize<'de> for PaperSize {
     }
 }
 
-// =============================================================================
-// Margins
-// =============================================================================
-
-/// Sheet margins - printer-safe area around the entire output sheet.
-///
-/// These margins ensure content stays within the printer's printable area.
-/// 10mm default ensures printer's marks (crop marks, registration marks) remain visible
-/// even on consumer printers that can't print to the edge.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SheetMargins {
-    pub top_mm: f32,
-    pub bottom_mm: f32,
-    pub left_mm: f32,
-    pub right_mm: f32,
-}
-
-impl Default for SheetMargins {
-    fn default() -> Self {
-        Self::uniform(10.0)
-    }
-}
-
-impl SheetMargins {
-    /// Create uniform margins on all sides
-    pub fn uniform(margin_mm: f32) -> Self {
-        Self {
-            top_mm: margin_mm,
-            bottom_mm: margin_mm,
-            left_mm: margin_mm,
-            right_mm: margin_mm,
-        }
-    }
-
-    /// Create with no margins (borderless)
-    pub fn none() -> Self {
-        Self::uniform(0.0)
-    }
-
-    /// Total horizontal margin (left + right)
-    pub fn horizontal_mm(&self) -> f32 {
-        self.left_mm + self.right_mm
-    }
-
-    /// Total vertical margin (top + bottom)
-    pub fn vertical_mm(&self) -> f32 {
-        self.top_mm + self.bottom_mm
-    }
-}
-
-/// Leaf margins - applied to each logical page within the imposed sheet.
-///
-/// These provide:
-/// - Trim space for cutting after folding
-/// - Spine gutter for readability when bound
-/// - Consistent page margins in the final book
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-pub struct LeafMargins {
-    /// Top margin (head) of each leaf
-    pub top_mm: f32,
-    /// Bottom margin (tail) of each leaf
-    pub bottom_mm: f32,
-    /// Outer margin (fore edge) - the edge opposite the spine
-    pub fore_edge_mm: f32,
-    /// Inner margin (spine/gutter) - extra space near the binding
-    pub spine_mm: f32,
-    /// Trim allowance - extra material around fold edges, trimmed away after binding (3mm standard)
-    pub trim_allowance_mm: f32,
-}
-
-impl Default for LeafMargins {
-    fn default() -> Self {
-        Self {
-            top_mm: 0.0,
-            bottom_mm: 0.0,
-            fore_edge_mm: 0.0,
-            spine_mm: 0.0,
-            trim_allowance_mm: 3.0,
-        }
-    }
-}
-
-impl LeafMargins {
-    /// Create uniform margins (except spine and trim allowance)
-    pub fn uniform(margin_mm: f32) -> Self {
-        Self {
-            top_mm: margin_mm,
-            bottom_mm: margin_mm,
-            fore_edge_mm: margin_mm,
-            spine_mm: margin_mm,
-            trim_allowance_mm: 3.0,
-        }
-    }
-}
-
-/// Combined margins for imposition
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Margins {
-    /// Printer-safe margins around the entire output sheet
-    pub sheet: SheetMargins,
-    /// Margins for each logical page/leaf
-    pub leaf: LeafMargins,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,6 +595,8 @@ mod tests {
         assert!((pt_to_mm(mm_to_pt(123.4)) - 123.4).abs() < 1e-3);
         // A4 height in points (297mm) ≈ 841.89pt
         assert!((mm_to_pt(297.0) - 841.89).abs() < 0.1);
+        assert!((MeasurementUnit::Inches.to_mm(1.0) - 25.4).abs() < f32::EPSILON);
+        assert!((MeasurementUnit::Points.from_mm(25.4) - 72.0).abs() < 1e-4);
     }
 
     #[test]

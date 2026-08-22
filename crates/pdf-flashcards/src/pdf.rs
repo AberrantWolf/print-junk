@@ -214,40 +214,6 @@ fn embed_font(
     doc.add_object(type0)
 }
 
-/// Bottom-left corner (mm, PDF coordinates with y measured from the page bottom)
-/// of the front-side cell at grid position `(row, col)`.
-fn front_cell_origin(options: &FlashcardOptions, row: usize, col: usize) -> (f32, f32) {
-    let x =
-        options.margin_left_mm + col as f32 * (options.card_width_mm + options.column_spacing_mm);
-    let y = options.page_height_mm
-        - options.margin_top_mm
-        - (row + 1) as f32 * options.card_height_mm
-        - row as f32 * options.row_spacing_mm;
-    (x, y)
-}
-
-/// Bottom-left corner (mm) of the back-side cell whose front is at `(front_x,
-/// front_y)`. The back is the mirror of the front about the page centre, so card
-/// backs align behind their fronts once the sheet is flipped — for a long-edge
-/// flip that mirrors horizontally, for a short-edge flip vertically. Mirroring
-/// the *position* (rather than swapping margins) keeps backs aligned regardless
-/// of margins or how much slack the grid leaves on the page.
-fn back_cell_origin(options: &FlashcardOptions, front_x: f32, front_y: f32) -> (f32, f32) {
-    match options.duplex {
-        Duplex::LongEdge => (
-            options.page_width_mm - front_x - options.card_width_mm,
-            front_y,
-        ),
-        Duplex::ShortEdge => (
-            front_x,
-            options.page_height_mm - front_y - options.card_height_mm,
-        ),
-        // No back is drawn for one-sided output; return the front position so the
-        // function is total.
-        Duplex::OneSided => (front_x, front_y),
-    }
-}
-
 // --- Card text layout ------------------------------------------------------
 // A card side is the columns assigned to it, joined with newlines. The first
 // field is the headword, drawn at the full font size; any further fields are
@@ -258,6 +224,22 @@ fn back_cell_origin(options: &FlashcardOptions, front_x: f32, front_y: f32) -> (
 const SECONDARY_SCALE: f32 = 0.6;
 /// A detail field wraps to at most this many lines; extras are dropped.
 const MAX_SECONDARY_LINES: usize = 3;
+
+#[cfg(test)]
+fn front_cell_origin(options: &FlashcardOptions, row: usize, col: usize) -> (f32, f32) {
+    options.plan_layout(1).cells[row * options.columns + col].front_origin_mm
+}
+
+#[cfg(test)]
+fn back_cell_origin(options: &FlashcardOptions, front_x: f32, front_y: f32) -> (f32, f32) {
+    options
+        .plan_layout(1)
+        .cells
+        .iter()
+        .find(|cell| cell.front_origin_mm == (front_x, front_y))
+        .and_then(|cell| cell.back_origin_mm)
+        .unwrap_or((front_x, front_y))
+}
 /// Line advance as a multiple of the font size (covers ascent + descent + gap).
 const LINE_SPACING: f32 = 1.2;
 /// Never shrink the headword below this, even if it still overflows.
@@ -454,7 +436,8 @@ fn generate_flashcard_pdf_bytes(
     resources.set("Font", Object::Dictionary(font_dict));
     let resources_id = doc.add_object(resources);
 
-    let cards_per_page = options.rows * options.columns;
+    let layout = options.plan_layout(cards.len());
+    let cards_per_page = layout.cards_per_sheet;
     let page_width_pt = mm_to_pt(options.page_width_mm);
     let page_height_pt = mm_to_pt(options.page_height_mm);
 
@@ -467,10 +450,8 @@ fn generate_flashcard_pdf_bytes(
         let mut back_ops = String::new();
 
         for (i, card) in chunk.iter().enumerate() {
-            let row = i / options.columns;
-            let col = i % options.columns;
-
-            let (front_x, front_y) = front_cell_origin(options, row, col);
+            let cell = layout.cells[i];
+            let (front_x, front_y) = cell.front_origin_mm;
             draw_card_text(
                 &mut front_ops,
                 &card.front,
@@ -482,7 +463,7 @@ fn generate_flashcard_pdf_bytes(
             );
 
             if double_sided {
-                let (back_x, back_y) = back_cell_origin(options, front_x, front_y);
+                let (back_x, back_y) = cell.back_origin_mm.expect("duplex plan has back cells");
                 draw_card_text(
                     &mut back_ops,
                     &card.back,
@@ -671,6 +652,24 @@ mod tests {
         let doc = Document::load_mem(&bytes).unwrap();
         // 2 cards, 1 per sheet, one-sided => 2 pages (no backs).
         assert_eq!(doc.get_pages().len(), 2);
+    }
+
+    #[test]
+    fn generated_pages_have_explicit_trim_and_bleed_boxes() {
+        let bytes = generate_flashcard_pdf_bytes(
+            &[Flashcard {
+                front: "A".into(),
+                back: "B".into(),
+            }],
+            &FlashcardOptions::default(),
+        )
+        .unwrap();
+        let document = Document::load_mem(&bytes).unwrap();
+        for id in document.get_pages().into_values() {
+            let page = document.get_dictionary(id).unwrap();
+            assert!(page.has(b"TrimBox"));
+            assert!(page.has(b"BleedBox"));
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 pub use pdf_flashcards::{ColumnRole, CsvTable, Flashcard, FlashcardOptions, FlashcardWarning};
 #[cfg(not(target_arch = "wasm32"))]
 pub use pdf_import::{ArchiveStatus, AssetReport};
-pub use pdf_impose::{ImpositionOptions, ImpositionStatistics};
+pub use pdf_impose::{ImpositionJobOptions, ImpositionPlan, PlanStatistics, PreflightIssue};
 #[cfg(not(target_arch = "wasm32"))]
 pub use pdf_typeset::{
     ConversionOptions, FRONT_MATTER_ID, ImportStats, InputFormat, OutlineEntry, SectionOverride,
@@ -46,17 +46,17 @@ pub enum PdfCommand {
         input_path: PathBuf,
     },
     ImposeGeneratePreview {
-        options: ImpositionOptions,
+        options: ImpositionJobOptions,
     },
     ImposeGenerate {
-        options: ImpositionOptions,
+        options: ImpositionJobOptions,
         output_path: PathBuf,
     },
     ImposeLoadConfig {
         path: PathBuf,
     },
     ImposeCalculateStats {
-        options: ImpositionOptions,
+        options: ImpositionJobOptions,
     },
     ViewerLoad {
         path: PathBuf,
@@ -184,16 +184,12 @@ pub enum PdfUpdate {
     ImposePreviewGenerated {
         pdf_bytes: Vec<u8>,
         page_count: usize,
-        /// Number of signatures included in this preview
-        signatures_shown: usize,
-        /// Total signatures in the full imposition
-        total_signatures: usize,
     },
     ImposeConfigLoaded {
-        options: ImpositionOptions,
+        options: ImpositionJobOptions,
     },
-    ImposeStatsCalculated {
-        stats: ImpositionStatistics,
+    ImposePlanAnalyzed {
+        plan: ImpositionPlan,
     },
     Error {
         message: String,

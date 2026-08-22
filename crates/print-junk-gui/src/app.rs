@@ -1,5 +1,5 @@
 use eframe::egui;
-use pdf_async_runtime::{ImpositionOptions, PdfCommand, PdfUpdate};
+use pdf_async_runtime::{ImpositionJobOptions, PdfCommand, PdfUpdate};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -222,10 +222,11 @@ impl PrintJunkApp {
             log::warn!(
                 "Legacy project loaded: flashcard and typesetting settings were retained, but imposition settings were reset because professional finished-size and bleed choices require explicit review"
             );
-            ImpositionOptions::default()
+            ImpositionJobOptions::default()
         } else {
             project.impose
         };
+        self.impose_state.migration_notice = legacy.then(|| "This legacy project’s flashcard and typesetting settings were retained. Imposition settings were reset because finished-size and bleed choices now require explicit review.".to_string());
         self.impose_state.needs_regeneration = true;
         let _ = self.command_tx.send(PdfCommand::ImposeCalculateStats {
             options: self.impose_state.options.clone(),
@@ -520,15 +521,8 @@ impl eframe::App for PrintJunkApp {
                 PdfUpdate::ImposePreviewGenerated {
                     pdf_bytes,
                     page_count,
-                    signatures_shown,
-                    total_signatures,
                 } => {
-                    log::info!(
-                        "Preview generated with {page_count} pages ({signatures_shown} of {total_signatures} signatures)"
-                    );
-                    self.impose_state.preview_page_count = page_count;
-                    self.impose_state.preview_signatures_shown = Some(signatures_shown);
-                    self.impose_state.preview_total_signatures = Some(total_signatures);
+                    log::info!("Preview generated with {page_count} printer pages");
                     self.progress = None;
 
                     // Load the preview bytes into the viewer (no disk round-trip)
@@ -547,8 +541,9 @@ impl eframe::App for PrintJunkApp {
                         .command_tx
                         .send(PdfCommand::ImposeCalculateStats { options });
                 }
-                PdfUpdate::ImposeStatsCalculated { stats } => {
-                    self.impose_state.stats = Some(stats);
+                PdfUpdate::ImposePlanAnalyzed { plan } => {
+                    self.impose_state.preflight_issues.clone_from(&plan.issues);
+                    self.impose_state.plan = Some(plan);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetPreviewGenerated {

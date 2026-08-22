@@ -1,36 +1,3 @@
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum MeasurementSystem {
-    Inches,
-    Millimeters,
-    Points,
-}
-
-impl MeasurementSystem {
-    pub fn name(&self) -> &'static str {
-        match self {
-            MeasurementSystem::Inches => "in",
-            MeasurementSystem::Millimeters => "mm",
-            MeasurementSystem::Points => "pt",
-        }
-    }
-
-    pub fn to_mm(&self, value: f32) -> f32 {
-        match self {
-            MeasurementSystem::Inches => value * 25.4,
-            MeasurementSystem::Millimeters => value,
-            MeasurementSystem::Points => value * 0.352_778,
-        }
-    }
-
-    pub fn from_mm(&self, value: f32) -> f32 {
-        match self {
-            MeasurementSystem::Inches => value / 25.4,
-            MeasurementSystem::Millimeters => value,
-            MeasurementSystem::Points => value / 0.352_778,
-        }
-    }
-}
-
 use crate::types::{FlashcardError, Result};
 
 /// How the printed sheet is flipped for two-sided printing, mirroring the

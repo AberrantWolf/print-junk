@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 pdf-flashcards = { path = "../pdf-flashcards" }
-pdf-impose = { path = "../pdf-impose" }
+pdf-impose = { path = "../pdf-impose", features = ["raster-bleed"] }
 pdf-units = { path = "../pdf-units" }
 pdf-typeset = { path = "../pdf-typeset" }
 pdf-import = { path = "../pdf-import" }

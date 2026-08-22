@@ -3,12 +3,10 @@
 //! printable area. Computed in the library so the CLI and GUI render the same
 //! numbers without duplicating layout math.
 
-use crate::options::{Duplex, FlashcardOptions};
+#[cfg(test)]
+use crate::options::Duplex;
+use crate::options::FlashcardOptions;
 use crate::types::FlashcardWarning;
-
-/// Tolerance (mm) when checking whether the grid fits the printable area, to
-/// avoid spurious warnings from floating-point rounding.
-const FIT_TOLERANCE_MM: f32 = 0.01;
 
 /// A summary of how a given card count lays out under some [`FlashcardOptions`].
 #[derive(Debug, Clone, PartialEq)]
@@ -32,39 +30,15 @@ pub struct FlashcardSummary {
 impl FlashcardOptions {
     /// Summarize how `card_count` cards lay out under these options.
     pub fn summarize(&self, card_count: usize) -> FlashcardSummary {
-        let cards_per_sheet = (self.rows * self.columns).max(1);
-        let sheet_count = card_count.div_ceil(cards_per_sheet);
-        let double_sided = self.duplex != Duplex::OneSided;
-        let pdf_page_count = sheet_count * if double_sided { 2 } else { 1 };
-
-        let leftover_slots = if card_count == 0 {
-            0
-        } else {
-            (cards_per_sheet - 1) - (card_count - 1) % cards_per_sheet
-        };
-
-        let mut warnings = Vec::new();
-        let grid_width = self.columns as f32 * self.card_width_mm
-            + self.columns.saturating_sub(1) as f32 * self.column_spacing_mm;
-        let printable_width = self.page_width_mm - self.margin_left_mm - self.margin_right_mm;
-        if grid_width > printable_width + FIT_TOLERANCE_MM {
-            warnings.push(FlashcardWarning::GridWiderThanPrintable);
-        }
-        let grid_height = self.rows as f32 * self.card_height_mm
-            + self.rows.saturating_sub(1) as f32 * self.row_spacing_mm;
-        let printable_height = self.page_height_mm - self.margin_top_mm - self.margin_bottom_mm;
-        if grid_height > printable_height + FIT_TOLERANCE_MM {
-            warnings.push(FlashcardWarning::GridTallerThanPrintable);
-        }
-
+        let plan = self.plan_layout(card_count);
         FlashcardSummary {
             card_count,
-            cards_per_sheet,
-            sheet_count,
-            pdf_page_count,
-            leftover_slots,
-            double_sided,
-            warnings,
+            cards_per_sheet: plan.cards_per_sheet,
+            sheet_count: plan.sheet_count,
+            pdf_page_count: plan.pdf_page_count,
+            leftover_slots: plan.leftover_slots,
+            double_sided: plan.double_sided,
+            warnings: plan.warnings,
         }
     }
 }

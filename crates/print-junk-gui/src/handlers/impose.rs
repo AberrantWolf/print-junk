@@ -1,6 +1,8 @@
 use lopdf::Document;
-use pdf_async_runtime::{ImpositionOptions, PdfUpdate};
-use pdf_impose::{calculate_statistics, generate_preview, impose_and_save, load_multiple_pdfs};
+use pdf_async_runtime::{ImpositionJobOptions, PdfUpdate};
+use pdf_impose::{
+    OutputRole, PlannedOutput, analyze_imposition, load_multiple_pdfs, render_imposition,
+};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -59,7 +61,7 @@ pub async fn handle_load(input_path: PathBuf, update_tx: &mpsc::UnboundedSender<
 }
 
 pub async fn handle_generate_preview(
-    options: ImpositionOptions,
+    options: ImpositionJobOptions,
     doc_store: &mut ImposeDocStore,
     update_tx: &mpsc::UnboundedSender<PdfUpdate>,
 ) {
@@ -82,36 +84,64 @@ pub async fn handle_generate_preview(
         }
     };
 
-    // Calculate and send statistics (also used for total_signatures below)
-    let stats = match calculate_statistics(documents, &options) {
-        Ok(stats) => {
-            let _ = update_tx.send(PdfUpdate::ImposeStatsCalculated {
-                stats: stats.clone(),
-            });
-            Some(stats)
-        }
-        Err(_) => None,
-    };
-    let total_signatures = stats.and_then(|s| s.signatures).unwrap_or(0);
-
-    // Generate preview (smart default limits output to ~16 sheets)
-    let preview_docs = documents.to_vec();
-    let mut preview_result = match generate_preview(preview_docs, &options, None).await {
-        Ok(r) => r,
+    let preview_documents = documents.to_vec();
+    let production = options.production.clone();
+    let plan = match tokio::task::spawn_blocking(move || {
+        analyze_imposition(&preview_documents, &production)
+    })
+    .await
+    {
+        Ok(Ok(plan)) => plan,
         Err(e) => {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Preflight task failed: {e}"),
+            });
+            return;
+        }
+        Ok(Err(e)) => {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Preflight failed: {e}"),
+            });
+            return;
+        }
+    };
+    let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed { plan: plan.clone() });
+    if plan.has_blocking_errors() {
+        return;
+    }
+    let render_documents = documents.to_vec();
+    let mut render_plan = plan.clone();
+    render_plan.outputs = vec![PlannedOutput {
+        role: OutputRole::Interleaved,
+        printer_pages: (0..render_plan.printer_pages.len()).collect(),
+        filename_suffix: "",
+    }];
+    let mut rendered = match tokio::task::spawn_blocking(move || {
+        render_imposition(&render_documents, &render_plan)
+    })
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Err(e) => {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Preview task failed: {e}"),
+            });
+            return;
+        }
+        Ok(Err(e)) => {
             let _ = update_tx.send(PdfUpdate::Error {
                 message: format!("Failed to generate preview: {e}"),
             });
             return;
         }
     };
-
-    let page_count = preview_result.document.get_pages().len();
-    let signatures_shown = preview_result.signatures_shown;
-
+    let Some(mut preview_document) = rendered.documents.pop().map(|output| output.document) else {
+        return;
+    };
+    let page_count = preview_document.get_pages().len();
     // Serialize to bytes for in-memory viewer loading (no disk round-trip)
     let mut pdf_bytes = Vec::new();
-    if let Err(e) = preview_result.document.save_to(&mut pdf_bytes) {
+    if let Err(e) = preview_document.save_to(&mut pdf_bytes) {
         let _ = update_tx.send(PdfUpdate::Error {
             message: format!("Failed to serialize preview: {e}"),
         });
@@ -121,13 +151,11 @@ pub async fn handle_generate_preview(
     let _ = update_tx.send(PdfUpdate::ImposePreviewGenerated {
         pdf_bytes,
         page_count,
-        signatures_shown,
-        total_signatures,
     });
 }
 
 pub async fn handle_generate(
-    options: ImpositionOptions,
+    options: ImpositionJobOptions,
     output_path: PathBuf,
     update_tx: &mpsc::UnboundedSender<PdfUpdate>,
 ) {
@@ -162,16 +190,62 @@ pub async fn handle_generate(
         total: 2,
     });
 
-    // Impose and save (handles split_mode internally)
-    let saved_paths = match impose_and_save(documents, &options, &output_path).await {
-        Ok(paths) => paths,
+    let production = options.production.clone();
+    let analysis_documents = documents.clone();
+    let plan = match tokio::task::spawn_blocking(move || {
+        analyze_imposition(&analysis_documents, &production)
+    })
+    .await
+    {
+        Ok(Ok(plan)) => plan,
         Err(e) => {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Preflight task failed: {e}"),
+            });
+            return;
+        }
+        Ok(Err(e)) => {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Preflight failed: {e}"),
+            });
+            return;
+        }
+    };
+    let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed { plan: plan.clone() });
+    if plan.has_blocking_errors() {
+        return;
+    }
+    let render_plan = plan.clone();
+    let rendered = match tokio::task::spawn_blocking(move || {
+        render_imposition(&documents, &render_plan)
+    })
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Err(e) => {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Imposition task failed: {e}"),
+            });
+            return;
+        }
+        Ok(Err(e)) => {
             let _ = update_tx.send(PdfUpdate::Error {
                 message: format!("Failed to impose PDF: {e}"),
             });
             return;
         }
     };
+    let mut saved_paths = Vec::new();
+    for mut output in rendered.documents {
+        let path = role_path(&output_path, output.filename_suffix);
+        if let Err(e) = output.document.save(&path) {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Failed to save {}: {e}", path.display()),
+            });
+            return;
+        }
+        saved_paths.push(path);
+    }
 
     let primary_path = saved_paths
         .first()
@@ -189,7 +263,7 @@ pub async fn handle_generate(
 }
 
 pub async fn handle_load_config(path: PathBuf, update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
-    match ImpositionOptions::load(&path).await {
+    match ImpositionJobOptions::load(&path).await {
         Ok(options) => {
             let _ = update_tx.send(PdfUpdate::ImposeConfigLoaded { options });
         }
@@ -202,7 +276,7 @@ pub async fn handle_load_config(path: PathBuf, update_tx: &mpsc::UnboundedSender
 }
 
 pub async fn handle_calculate_stats(
-    options: ImpositionOptions,
+    options: ImpositionJobOptions,
     update_tx: &mpsc::UnboundedSender<PdfUpdate>,
 ) {
     if options.input_files.is_empty() {
@@ -222,14 +296,32 @@ pub async fn handle_calculate_stats(
     };
 
     // Calculate statistics
-    match calculate_statistics(&documents, &options) {
-        Ok(stats) => {
-            let _ = update_tx.send(PdfUpdate::ImposeStatsCalculated { stats });
+    let production = options.production.clone();
+    match tokio::task::spawn_blocking(move || analyze_imposition(&documents, &production)).await {
+        Ok(Ok(plan)) => {
+            let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed { plan });
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let _ = update_tx.send(PdfUpdate::Error {
                 message: format!("Failed to calculate statistics: {e}"),
             });
         }
+        Err(e) => {
+            let _ = update_tx.send(PdfUpdate::Error {
+                message: format!("Statistics task failed: {e}"),
+            });
+        }
     }
+}
+
+fn role_path(base: &std::path::Path, suffix: &str) -> PathBuf {
+    if suffix.is_empty() {
+        return base.to_path_buf();
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imposed");
+    let extension = base.extension().and_then(|s| s.to_str()).unwrap_or("pdf");
+    base.with_file_name(format!("{stem}{suffix}.{extension}"))
 }

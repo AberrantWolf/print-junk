@@ -141,10 +141,11 @@ impl ViewerState {
         rgba: Vec<u8>,
         size_pts: (f32, f32),
     ) {
-        if size_pts.0 > 0.0 && size_pts.1 > 0.0 {
-            if let Some(page_size) = self.doc.page_sizes.get_mut(page_index) {
-                *page_size = Some(size_pts);
-            }
+        if size_pts.0 > 0.0
+            && size_pts.1 > 0.0
+            && let Some(page_size) = self.doc.page_sizes.get_mut(page_index)
+        {
+            *page_size = Some(size_pts);
         }
         if let Some(img) = image::RgbaImage::from_raw(width as u32, height as u32, rgba) {
             self.doc.slot = Some((page_index, img));

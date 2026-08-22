@@ -4244,6 +4244,8 @@ dependencies = [
 name = "pdf-impose"
 version = "0.5.0"
 dependencies = [
+ "image",
+ "junk-libs-platen",
  "log",
  "lopdf",
  "pdf-geometry",

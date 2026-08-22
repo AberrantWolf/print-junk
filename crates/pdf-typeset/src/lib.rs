@@ -211,6 +211,16 @@ mod tests {
     }
 
     #[test]
+    fn generated_pages_have_explicit_production_boxes() {
+        let bytes = typeset(&md("Production boxes"), &TypesetConfig::default()).unwrap();
+        let document = lopdf::Document::load_mem(&bytes).unwrap();
+        let geometry = pdf_geometry::analyze_document(&document).unwrap();
+        assert!(geometry.iter().all(|page| page.trim_box.origin
+            == pdf_geometry::BoxOrigin::Explicit
+            && page.bleed_box.origin == pdf_geometry::BoxOrigin::Explicit));
+    }
+
+    #[test]
     fn direct_markdown_svg_math_fallback_typesets_to_pdf() {
         let input = md(r"A fallback: $\operatornamewithlimits{argmax}_{x} f(x)$.");
         let pdf = typeset(&input, &TypesetConfig::default()).expect("typeset fallback asset");
