@@ -4,17 +4,16 @@ use pdf_units::PaperSize;
 /// Layout calculator for flashcard grid sizing
 pub struct FlashcardLayout {
     pub paper_size: PaperSize,
-    pub measurement_system: MeasurementSystem,
-    pub margin_top: f32,
-    pub margin_bottom: f32,
-    pub margin_left: f32,
-    pub margin_right: f32,
-    pub card_width: f32,
-    pub card_height: f32,
+    pub margin_top_mm: f32,
+    pub margin_bottom_mm: f32,
+    pub margin_left_mm: f32,
+    pub margin_right_mm: f32,
+    pub card_width_mm: f32,
+    pub card_height_mm: f32,
     pub rows: usize,
     pub columns: usize,
-    pub row_spacing: f32,
-    pub column_spacing: f32,
+    pub row_spacing_mm: f32,
+    pub column_spacing_mm: f32,
 }
 
 impl FlashcardLayout {
@@ -62,10 +61,7 @@ impl FlashcardLayout {
             available_height
         };
 
-        (
-            self.measurement_system.from_mm(card_width_mm),
-            self.measurement_system.from_mm(card_height_mm),
-        )
+        (card_width_mm, card_height_mm)
     }
 
     /// Convert to `FlashcardOptions` (all values in mm)
@@ -74,41 +70,21 @@ impl FlashcardLayout {
         FlashcardOptions {
             page_width_mm,
             page_height_mm,
-            margin_top_mm: self.measurement_system.to_mm(self.margin_top),
-            margin_bottom_mm: self.measurement_system.to_mm(self.margin_bottom),
-            margin_left_mm: self.measurement_system.to_mm(self.margin_left),
-            margin_right_mm: self.measurement_system.to_mm(self.margin_right),
-            card_width_mm: self.measurement_system.to_mm(self.card_width),
-            card_height_mm: self.measurement_system.to_mm(self.card_height),
+            margin_top_mm: self.margin_top_mm,
+            margin_bottom_mm: self.margin_bottom_mm,
+            margin_left_mm: self.margin_left_mm,
+            margin_right_mm: self.margin_right_mm,
+            card_width_mm: self.card_width_mm,
+            card_height_mm: self.card_height_mm,
             rows: self.rows,
             columns: self.columns,
-            row_spacing_mm: self.measurement_system.to_mm(self.row_spacing),
-            column_spacing_mm: self.measurement_system.to_mm(self.column_spacing),
+            row_spacing_mm: self.row_spacing_mm,
+            column_spacing_mm: self.column_spacing_mm,
             // Font sizes don't affect grid sizing; the real values come from the UI.
             front_font_size_pt: 12.0,
             back_font_size_pt: 12.0,
             duplex: Duplex::default(), // Does not affect grid sizing.
         }
-    }
-}
-
-/// Convert a single value between measurement systems
-pub fn convert_value(
-    value: f32,
-    from_system: MeasurementSystem,
-    to_system: MeasurementSystem,
-) -> f32 {
-    to_system.from_mm(from_system.to_mm(value))
-}
-
-/// Convert multiple values between measurement systems
-pub fn convert_values(
-    values: &mut [&mut f32],
-    from_system: MeasurementSystem,
-    to_system: MeasurementSystem,
-) {
-    for value in values {
-        **value = convert_value(**value, from_system, to_system);
     }
 }
 

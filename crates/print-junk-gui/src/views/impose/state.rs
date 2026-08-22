@@ -2,7 +2,6 @@ use pdf_impose::{ImpositionJobOptions, ImpositionPlan, PreflightIssue};
 
 use super::super::ViewerState;
 
-#[derive(Default)]
 pub struct ImposeState {
     pub options: ImpositionJobOptions,
     pub plan: Option<ImpositionPlan>,
@@ -10,4 +9,19 @@ pub struct ImposeState {
     pub migration_notice: Option<String>,
     pub preview_viewer: Option<ViewerState>,
     pub needs_regeneration: bool,
+    pub bleed_linked: bool,
+}
+
+impl Default for ImposeState {
+    fn default() -> Self {
+        Self {
+            options: ImpositionJobOptions::default(),
+            plan: None,
+            preflight_issues: Vec::new(),
+            migration_notice: None,
+            preview_viewer: None,
+            needs_regeneration: false,
+            bleed_linked: true,
+        }
+    }
 }

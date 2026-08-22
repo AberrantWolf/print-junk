@@ -337,6 +337,7 @@ pub struct ImpositionPlan {
     pub sources: Vec<PlannedSourcePage>,
     pub finish_size: Size,
     pub effective_gap: Length,
+    pub media_clearance: Insets,
     pub printer_pages: Vec<PlannedPrinterPage>,
     pub physical_sheets: Vec<PlannedPhysicalSheet>,
     pub outputs: Vec<PlannedOutput>,
@@ -385,7 +386,6 @@ pub fn analyze_imposition(
                 },
                 options.source_rotation,
             );
-            check_bleed(page, available, options, &mut issues);
             sources.push(PlannedSourcePage {
                 document_index,
                 geometry,
@@ -439,8 +439,31 @@ pub fn analyze_imposition(
             "creep compensation requires nested folded signatures",
         ));
     }
-    let (printer_pages, physical_sheets, blank_pages, signatures) =
+    let (printer_pages, physical_sheets, blank_pages, signatures, media_clearance) =
         plan_sheets(&sources, finish_size, effective_gap, options, &mut issues);
+    for placement in printer_pages
+        .iter()
+        .flat_map(|printer_page| &printer_page.placements)
+    {
+        let Some(source_index) = placement.source_page else {
+            continue;
+        };
+        let source = &sources[source_index];
+        let effective_available = scaled_insets(source.available_bleed, placement.scale_percent);
+        let required = Insets {
+            top: placement.bleed_rect.max.y - placement.trim_rect.max.y,
+            bottom: placement.trim_rect.min.y - placement.bleed_rect.min.y,
+            left: placement.trim_rect.min.x - placement.bleed_rect.min.x,
+            right: placement.bleed_rect.max.x - placement.trim_rect.max.x,
+        };
+        check_bleed(
+            source.geometry.page_number,
+            effective_available,
+            required,
+            options,
+            &mut issues,
+        );
+    }
     let outputs = plan_outputs(options.output, &printer_pages);
     let maximum_creep = total_creep(options);
     let statistics = PlanStatistics {
@@ -456,6 +479,7 @@ pub fn analyze_imposition(
         sources,
         finish_size,
         effective_gap,
+        media_clearance,
         printer_pages,
         physical_sheets,
         outputs,
@@ -536,6 +560,25 @@ fn validate_options(o: &ProductionOptions) -> Result<()> {
             "mark weight must be positive and mark length/offset finite and non-negative".into(),
         ));
     }
+    if o.marks.trim
+        && let MarkOffset::Custom(offset) = o.marks.offset
+    {
+        let largest_bleed = [
+            o.bleed.required.top,
+            o.bleed.required.bottom,
+            o.bleed.required.left,
+            o.bleed.required.right,
+        ]
+        .into_iter()
+        .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or(Length::ZERO);
+        if offset < largest_bleed {
+            return Err(ImposeError::Config(format!(
+                "custom trim-mark offset must be at least {:.2} mm so marks do not enter bleed",
+                largest_bleed.mm()
+            )));
+        }
+    }
     let creep_is_valid = match o.creep {
         CreepOptions::None => true,
         CreepOptions::ManualTotal { total, .. } => non_negative(total),
@@ -566,12 +609,18 @@ fn sizes_match(a: Size, b: Size) -> bool {
 fn max_adjacent(i: Insets) -> Length {
     Length::from_points((i.left + i.right).points().max((i.top + i.bottom).points()))
 }
-fn check_bleed(page: usize, a: Insets, o: &ProductionOptions, issues: &mut Vec<PreflightIssue>) {
+fn check_bleed(
+    page: usize,
+    a: Insets,
+    required: Insets,
+    o: &ProductionOptions,
+    issues: &mut Vec<PreflightIssue>,
+) {
     for (name, got, need) in [
-        ("top", a.top, o.bleed.required.top),
-        ("bottom", a.bottom, o.bleed.required.bottom),
-        ("inside", a.left, o.bleed.required.left),
-        ("outside", a.right, o.bleed.required.right),
+        ("top", a.top, required.top),
+        ("bottom", a.bottom, required.bottom),
+        ("inside", a.left, required.left),
+        ("outside", a.right, required.right),
     ] {
         if got.points() < need.points() {
             if o.bleed.repair == BleedRepair::None && !o.bleed.accept_insufficient {
@@ -600,6 +649,14 @@ fn check_bleed(page: usize, a: Insets, o: &ProductionOptions, issues: &mut Vec<P
         }
     }
 }
+fn scaled_insets(insets: Insets, scale_percent: (f64, f64)) -> Insets {
+    Insets {
+        top: insets.top * (scale_percent.1 / 100.0),
+        bottom: insets.bottom * (scale_percent.1 / 100.0),
+        left: insets.left * (scale_percent.0 / 100.0),
+        right: insets.right * (scale_percent.0 / 100.0),
+    }
+}
 
 fn plan_sheets(
     sources: &[PlannedSourcePage],
@@ -612,11 +669,14 @@ fn plan_sheets(
     Vec<PlannedPhysicalSheet>,
     usize,
     Option<usize>,
+    Insets,
 ) {
     let count = sources.len();
     let folded = o.binding.uses_signatures();
     let capacity = if folded {
         o.arrangement.pages_per_sheet()
+    } else if o.output == OutputPlan::Simplex {
+        2
     } else {
         4
     };
@@ -640,11 +700,19 @@ fn plan_sheets(
     }
     let ox = (o.press_sheet.width - width) / 2.0;
     let oy = (o.press_sheet.height - height) / 2.0;
+    let media_clearance = Insets {
+        top: o.press_sheet.height - (oy + height + reserve.top),
+        bottom: oy - reserve.bottom,
+        left: ox - reserve.left,
+        right: o.press_sheet.width - (ox + width + reserve.right),
+    };
     let mut pages = Vec::new();
     let mut sheets = Vec::new();
     for sheet in 0..sheet_count {
         let (a, b) = if folded {
             signature_indices(sheet, count, o)
+        } else if o.output == OutputPlan::Simplex {
+            simplex_indices(sheet, count)
         } else {
             loose_indices(sheet, count, o.duplex_flip)
         };
@@ -688,7 +756,7 @@ fn plan_sheets(
             signature: signatures.map(|_| sheet / o.sheets_per_signature),
         });
     }
-    (pages, sheets, padded - count, signatures)
+    (pages, sheets, padded - count, signatures, media_clearance)
 }
 fn signature_indices(
     sheet: usize,
@@ -746,6 +814,11 @@ fn loose_indices(
             FlipAxis::ShortEdge => vec![g(s + 1), g(s + 3)],
         },
     )
+}
+fn simplex_indices(sheet: usize, total: usize) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let start = sheet * 2;
+    let page = |index| (index < total).then_some(index);
+    (vec![page(start), page(start + 1)], Vec::new())
 }
 fn make_face(
     sheet: usize,
@@ -811,7 +884,7 @@ fn make_face(
             0.0
         };
         let available = source_page.map_or(Insets::uniform(Length::ZERO), |source| {
-            source.available_bleed
+            scaled_insets(source.available_bleed, scale)
         });
         let synthetic_bleed_edges = [
             available.top < req.top,
@@ -1058,10 +1131,10 @@ fn reserve(o: &ProductionOptions) -> Insets {
                 Length::ZERO
             };
             Insets {
-                top: mark,
-                bottom: mark,
-                left: mark,
-                right: mark,
+                top: if mark > b.top { mark } else { b.top },
+                bottom: if mark > b.bottom { mark } else { b.bottom },
+                left: if mark > b.left { mark } else { b.left },
+                right: if mark > b.right { mark } else { b.right },
             }
         }
     }
@@ -1174,6 +1247,25 @@ mod tests {
                 .contains(placement.source_reference_rect)
         );
     }
+
+    #[test]
+    fn bleed_preflight_uses_the_planned_output_scale() {
+        let options = ProductionOptions {
+            press_sheet: Size::from_mm(500.0, 500.0),
+            scaling: ScalingPolicy::Custom {
+                x_percent: 50.0,
+                y_percent: 50.0,
+            },
+            ..ProductionOptions::default()
+        };
+        let plan = analyze_imposition(&[doc(true, 10.0)], &options).unwrap();
+        assert!(plan.has_blocking_errors());
+        assert!(
+            plan.issues
+                .iter()
+                .any(|issue| issue.message.contains("bleed is"))
+        );
+    }
     #[test]
     fn loose_leaves_have_mirrored_backs() {
         let mut o = ProductionOptions {
@@ -1206,6 +1298,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(3), Some(1)]
         );
+    }
+
+    #[test]
+    fn loose_simplex_places_every_source_page_in_sequence() {
+        let mut options = ProductionOptions {
+            finish_size: FinishSizeBasis::MediaBoxOverride,
+            binding: BindingType::LoosePerfect,
+            output: OutputPlan::Simplex,
+            press_sheet: Size::from_mm(500.0, 500.0),
+            ..ProductionOptions::default()
+        };
+        options.bleed.accept_insufficient = true;
+        let documents = (0..5).map(|_| doc(false, 0.0)).collect::<Vec<_>>();
+        let plan = analyze_imposition(&documents, &options).unwrap();
+        let pages = plan
+            .printer_pages
+            .iter()
+            .flat_map(|page| &page.placements)
+            .filter_map(|placement| placement.source_page)
+            .collect::<Vec<_>>();
+        assert_eq!(pages, vec![0, 1, 2, 3, 4]);
+        assert_eq!(plan.statistics.physical_sheets, 3);
+        assert_eq!(plan.statistics.printer_pages, 3);
     }
 
     #[cfg(feature = "serde")]

@@ -16,7 +16,7 @@ use crate::ui_components::{
 const COLUMN_SEPARATOR: &str = "\n";
 
 mod flashcard_layout;
-use flashcard_layout::{FlashcardLayout, MaxValueType, convert_values, get_max_value};
+use flashcard_layout::{FlashcardLayout, MaxValueType, get_max_value};
 
 /// Amber used for non-fatal warnings, matching the imposition mode.
 const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 200, 80);
@@ -57,13 +57,13 @@ pub struct FlashcardState {
     pub measurement_system: MeasurementSystem,
     pub sizing_mode: SizingMode,
 
-    // Margins in current measurement system
+    // Physical values stay canonical in millimetres; the unit only affects display.
     pub margin_top: f32,
     pub margin_bottom: f32,
     pub margin_left: f32,
     pub margin_right: f32,
 
-    // Card dimensions in current measurement system
+    // Card dimensions in millimetres.
     pub card_width: f32,
     pub card_height: f32,
 
@@ -71,7 +71,7 @@ pub struct FlashcardState {
     pub rows: usize,
     pub columns: usize,
 
-    // Spacing in current measurement system
+    // Spacing in millimetres.
     pub row_spacing: f32,
     pub column_spacing: f32,
 
@@ -113,16 +113,16 @@ impl Default for FlashcardState {
             paper_size: PaperSize::Letter,
             measurement_system,
             sizing_mode: SizingMode::Grid,
-            margin_top: 0.4,
-            margin_bottom: 0.4,
-            margin_left: 0.4,
-            margin_right: 0.4,
-            card_width: 2.5,
-            card_height: 3.5,
+            margin_top: 10.16,
+            margin_bottom: 10.16,
+            margin_left: 10.16,
+            margin_right: 10.16,
+            card_width: 63.5,
+            card_height: 88.9,
             rows: 2,
             columns: 3,
-            row_spacing: 0.2,
-            column_spacing: 0.2,
+            row_spacing: 5.08,
+            column_spacing: 5.08,
             front_font_size_pt: 12.0,
             back_font_size_pt: 12.0,
             duplex: Duplex::LongEdge,
@@ -161,16 +161,16 @@ impl FlashcardState {
         pdf_flashcards::FlashcardOptions {
             page_width_mm,
             page_height_mm,
-            margin_top_mm: self.measurement_system.to_mm(self.margin_top),
-            margin_bottom_mm: self.measurement_system.to_mm(self.margin_bottom),
-            margin_left_mm: self.measurement_system.to_mm(self.margin_left),
-            margin_right_mm: self.measurement_system.to_mm(self.margin_right),
-            card_width_mm: self.measurement_system.to_mm(self.card_width),
-            card_height_mm: self.measurement_system.to_mm(self.card_height),
+            margin_top_mm: self.margin_top,
+            margin_bottom_mm: self.margin_bottom,
+            margin_left_mm: self.margin_left,
+            margin_right_mm: self.margin_right,
+            card_width_mm: self.card_width,
+            card_height_mm: self.card_height,
             rows: self.rows,
             columns: self.columns,
-            row_spacing_mm: self.measurement_system.to_mm(self.row_spacing),
-            column_spacing_mm: self.measurement_system.to_mm(self.column_spacing),
+            row_spacing_mm: self.row_spacing,
+            column_spacing_mm: self.column_spacing,
             front_font_size_pt: self.front_font_size_pt,
             back_font_size_pt: self.back_font_size_pt,
             duplex: self.duplex,
@@ -181,39 +181,36 @@ impl FlashcardState {
     /// to a paper size, and all measurements are converted into the user's
     /// currently selected unit (the saved file is canonical millimetres).
     pub fn apply_options(&mut self, options: &pdf_flashcards::FlashcardOptions) {
-        let sys = self.measurement_system;
         self.paper_size =
             PaperSize::from_dimensions_mm(options.page_width_mm, options.page_height_mm);
-        self.margin_top = sys.from_mm(options.margin_top_mm);
-        self.margin_bottom = sys.from_mm(options.margin_bottom_mm);
-        self.margin_left = sys.from_mm(options.margin_left_mm);
-        self.margin_right = sys.from_mm(options.margin_right_mm);
-        self.card_width = sys.from_mm(options.card_width_mm);
-        self.card_height = sys.from_mm(options.card_height_mm);
+        self.margin_top = options.margin_top_mm;
+        self.margin_bottom = options.margin_bottom_mm;
+        self.margin_left = options.margin_left_mm;
+        self.margin_right = options.margin_right_mm;
+        self.card_width = options.card_width_mm;
+        self.card_height = options.card_height_mm;
         self.rows = options.rows;
         self.columns = options.columns;
-        self.row_spacing = sys.from_mm(options.row_spacing_mm);
-        self.column_spacing = sys.from_mm(options.column_spacing_mm);
+        self.row_spacing = options.row_spacing_mm;
+        self.column_spacing = options.column_spacing_mm;
         self.front_font_size_pt = options.front_font_size_pt;
         self.back_font_size_pt = options.back_font_size_pt;
         self.duplex = options.duplex;
     }
 
-    pub fn convert_all_values(&mut self, old_system: MeasurementSystem) {
-        convert_values(
-            &mut [
-                &mut self.margin_top,
-                &mut self.margin_bottom,
-                &mut self.margin_left,
-                &mut self.margin_right,
-                &mut self.card_width,
-                &mut self.card_height,
-                &mut self.row_spacing,
-                &mut self.column_spacing,
-            ],
-            old_system,
-            self.measurement_system,
-        );
+    pub(crate) fn normalize_legacy_measurements(&mut self) {
+        for value in [
+            &mut self.margin_top,
+            &mut self.margin_bottom,
+            &mut self.margin_left,
+            &mut self.margin_right,
+            &mut self.card_width,
+            &mut self.card_height,
+            &mut self.row_spacing,
+            &mut self.column_spacing,
+        ] {
+            *value = self.measurement_system.to_mm(*value);
+        }
     }
 
     pub fn recalculate_grid_from_card_size(&mut self) {
@@ -239,17 +236,16 @@ impl FlashcardState {
     fn to_layout(&self) -> FlashcardLayout {
         FlashcardLayout {
             paper_size: self.paper_size,
-            measurement_system: self.measurement_system,
-            margin_top: self.margin_top,
-            margin_bottom: self.margin_bottom,
-            margin_left: self.margin_left,
-            margin_right: self.margin_right,
-            card_width: self.card_width,
-            card_height: self.card_height,
+            margin_top_mm: self.margin_top,
+            margin_bottom_mm: self.margin_bottom,
+            margin_left_mm: self.margin_left,
+            margin_right_mm: self.margin_right,
+            card_width_mm: self.card_width,
+            card_height_mm: self.card_height,
             rows: self.rows,
             columns: self.columns,
-            row_spacing: self.row_spacing,
-            column_spacing: self.column_spacing,
+            row_spacing_mm: self.row_spacing,
+            column_spacing_mm: self.column_spacing,
         }
     }
 }
@@ -437,7 +433,6 @@ fn show_paper_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
         (MeasurementSystem::Millimeters, "Millimeters (mm)"),
         (MeasurementSystem::Points, "Points (pt)"),
     ];
-    let old_system = state.measurement_system;
     let mut changed = false;
     form(ui, "fc_page", |ui| {
         changed |= form_row(ui, "Paper", |ui| {
@@ -452,10 +447,6 @@ fn show_paper_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
             )
         });
     });
-    // Switching units only re-expresses the same physical sizes — no regenerate.
-    if old_system != state.measurement_system {
-        state.convert_all_values(old_system);
-    }
     // A new paper size changes the printable area, so refit the derived dimension.
     if changed {
         state.recalculate_for_mode();
@@ -463,22 +454,40 @@ fn show_paper_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
     }
 }
 
+fn measurement_field(
+    ui: &mut egui::Ui,
+    value_mm: &mut f32,
+    system: MeasurementSystem,
+    max: f32,
+) -> bool {
+    let mut display_value = system.from_mm(*value_mm);
+    let changed = num_field(
+        ui,
+        &mut display_value,
+        0.0..=max,
+        &format!(" {}", system.name()),
+    );
+    if changed {
+        *value_mm = system.to_mm(display_value);
+    }
+    changed
+}
+
 fn show_margins_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
     let max = get_max_value(MaxValueType::Margin, state.measurement_system);
-    let unit = format!(" {}", state.measurement_system.name());
     let mut changed = false;
     form(ui, "fc_margins", |ui| {
         changed |= form_row(ui, "Top", |ui| {
-            num_field(ui, &mut state.margin_top, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.margin_top, state.measurement_system, max)
         });
         changed |= form_row(ui, "Bottom", |ui| {
-            num_field(ui, &mut state.margin_bottom, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.margin_bottom, state.measurement_system, max)
         });
         changed |= form_row(ui, "Left", |ui| {
-            num_field(ui, &mut state.margin_left, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.margin_left, state.measurement_system, max)
         });
         changed |= form_row(ui, "Right", |ui| {
-            num_field(ui, &mut state.margin_right, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.margin_right, state.measurement_system, max)
         });
     });
     // Margins change the printable area, so refit the derived dimension.
@@ -494,7 +503,6 @@ fn show_sizing_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
         (SizingMode::CardSize, "Card size"),
     ];
     let max = get_max_value(MaxValueType::CardSize, state.measurement_system);
-    let unit = format!(" {}", state.measurement_system.name());
     let grid_mode = state.sizing_mode == SizingMode::Grid;
 
     let mut mode_changed = false;
@@ -515,10 +523,10 @@ fn show_sizing_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
             num_field(ui, &mut state.columns, 1..=MAX_GRID_DIM, "")
         });
         card_changed |= form_row_enabled(ui, "Width", !grid_mode, |ui| {
-            num_field(ui, &mut state.card_width, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.card_width, state.measurement_system, max)
         });
         card_changed |= form_row_enabled(ui, "Height", !grid_mode, |ui| {
-            num_field(ui, &mut state.card_height, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.card_height, state.measurement_system, max)
         });
     });
 
@@ -542,14 +550,13 @@ fn show_sizing_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
 
 fn show_spacing_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
     let max = get_max_value(MaxValueType::Spacing, state.measurement_system);
-    let unit = format!(" {}", state.measurement_system.name());
     let mut changed = false;
     form(ui, "fc_spacing", |ui| {
         changed |= form_row(ui, "Column gap", |ui| {
-            num_field(ui, &mut state.column_spacing, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.column_spacing, state.measurement_system, max)
         });
         changed |= form_row(ui, "Row gap", |ui| {
-            num_field(ui, &mut state.row_spacing, 0.0..=max, &unit)
+            measurement_field(ui, &mut state.row_spacing, state.measurement_system, max)
         });
     });
     // Gaps change how many cards fit (Card-size mode) or how big they are
@@ -811,4 +818,35 @@ fn show_preview_area(
             ui.label("Click 'Generate Preview' to see the result");
         }
     });
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use super::*;
+
+    #[test]
+    fn changing_display_units_does_not_change_canonical_dimensions() {
+        let mut state = FlashcardState::default();
+        let before = state.to_options();
+        state.measurement_system = MeasurementSystem::Points;
+        let after = state.to_options();
+        assert!((before.margin_top_mm - after.margin_top_mm).abs() < f32::EPSILON);
+        assert!((before.card_width_mm - after.card_width_mm).abs() < f32::EPSILON);
+        assert!((before.column_spacing_mm - after.column_spacing_mm).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn legacy_display_values_are_normalized_once() {
+        let mut state = FlashcardState {
+            measurement_system: MeasurementSystem::Inches,
+            margin_top: 0.4,
+            card_width: 2.5,
+            row_spacing: 0.2,
+            ..FlashcardState::default()
+        };
+        state.normalize_legacy_measurements();
+        assert!((state.margin_top - 10.16).abs() < 0.001);
+        assert!((state.card_width - 63.5).abs() < 0.001);
+        assert!((state.row_spacing - 5.08).abs() < 0.001);
+    }
 }

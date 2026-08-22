@@ -5,8 +5,8 @@ pub use state::ImposeState;
 use eframe::egui;
 use pdf_async_runtime::{PdfCommand, PreflightIssue};
 use pdf_impose::{
-    BindingType, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis, OutputPlan,
-    PageAlignment, PageArrangement, PageGap, PressMargins, Rotation, ScalingPolicy,
+    BindingType, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis, MarkOffset,
+    OutputPlan, PageAlignment, PageArrangement, PageGap, PressMargins, Rotation, ScalingPolicy,
 };
 use pdf_units::{Insets, Length, Size};
 use tokio::sync::mpsc;
@@ -31,9 +31,10 @@ pub fn show_impose(
             if changed { state.needs_regeneration=true; state.plan=None; let _=tx.send(PdfCommand::ImposeCalculateStats{options:state.options.clone()}); }
             ui.separator();
             let blocked=state.preflight_issues.iter().any(|i|i.severity==pdf_impose::PreflightSeverity::Blocking);
+            let ready = state.plan.is_some() && !blocked && !state.options.input_files.is_empty();
             ui.horizontal(|ui| {
-                if ui.add_enabled(!blocked&&!state.options.input_files.is_empty(),egui::Button::new("Generate preview")).clicked(){let _=tx.send(PdfCommand::ImposeGeneratePreview{options:state.options.clone()});}
-                if ui.add_enabled(!blocked&&!state.options.input_files.is_empty(),egui::Button::new("Generate PDF…")).clicked()&&let Some(path)=rfd::FileDialog::new().add_filter("PDF", &["pdf"]).save_file(){let _=tx.send(PdfCommand::ImposeGenerate{options:state.options.clone(),output_path:path});}
+                if ui.add_enabled(ready,egui::Button::new("Generate preview")).clicked(){let _=tx.send(PdfCommand::ImposeGeneratePreview{options:state.options.clone()});}
+                if ui.add_enabled(ready,egui::Button::new("Generate PDF…")).clicked()&&let Some(path)=rfd::FileDialog::new().add_filter("PDF", &["pdf"]).save_file(){let _=tx.send(PdfCommand::ImposeGenerate{options:state.options.clone(),output_path:path});}
             });
             if blocked { ui.colored_label(egui::Color32::RED,"Generation is disabled until blocking preflight items are corrected or explicitly accepted."); }
         });
@@ -62,11 +63,13 @@ fn input_and_preflight(
                 state.options.input_files.push(path);
             }
         }
+        state.plan = None;
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
             options: state.options.clone(),
         });
     }
     if crate::ui_components::FileListEditor::new(&mut state.options.input_files).show(ui) {
+        state.plan = None;
         state.preflight_issues.clear();
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
             options: state.options.clone(),
@@ -268,8 +271,9 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         p.bleed.required.right.mm(),
     ];
     let mut changed = false;
+    ui.checkbox(&mut state.bleed_linked, "Link all bleed edges");
     for (i, name) in ["Top", "Bottom", "Inside", "Outside"].iter().enumerate() {
-        changed |= ui
+        let edge_changed = ui
             .add(
                 egui::DragValue::new(&mut mm[i])
                     .prefix(format!("{name} "))
@@ -277,6 +281,10 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
                     .range(0.0..=50.0),
             )
             .changed();
+        if edge_changed && state.bleed_linked {
+            mm = [mm[i]; 4];
+        }
+        changed |= edge_changed;
     }
     p.bleed.required = Insets::from_mm(mm[0], mm[1], mm[2], mm[3]);
     changed |= ui
@@ -425,9 +433,11 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
                     "Separate front/back files",
                 )
                 .changed();
-            changed |= ui
-                .selectable_value(&mut p.output, OutputPlan::Simplex, "Simplex")
-                .changed();
+            ui.add_enabled_ui(!p.binding.uses_signatures(), |ui| {
+                changed |= ui
+                    .selectable_value(&mut p.output, OutputPlan::Simplex, "Simplex")
+                    .changed();
+            });
         });
     egui::ComboBox::from_label("Source rotation")
         .selected_text(format!("{:?}", p.source_rotation))
@@ -557,10 +567,36 @@ fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
             }
             CreepOptions::None => {}
         }
+        let direction = match &mut p.creep {
+            CreepOptions::ManualTotal { direction, .. }
+            | CreepOptions::CaliperEstimate { direction, .. } => Some(direction),
+            CreepOptions::None => None,
+        };
+        if let Some(direction) = direction {
+            ui.horizontal(|ui| {
+                ui.label("Creep direction");
+                changed |= ui
+                    .selectable_value(direction, CreepDirection::In, "In")
+                    .changed();
+                changed |= ui
+                    .selectable_value(direction, CreepDirection::Out, "Out")
+                    .changed();
+            });
+        }
     }
     changed
 }
 fn marks(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
+    let binding = state.options.production.binding;
+    let required_bleed = state.options.production.bleed.required;
+    let minimum_offset = [
+        required_bleed.top.mm(),
+        required_bleed.bottom.mm(),
+        required_bleed.left.mm(),
+        required_bleed.right.mm(),
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
     let m = &mut state.options.production.marks;
     let mut changed = false;
     changed |= ui.checkbox(&mut m.trim, "Trim marks").changed();
@@ -569,8 +605,13 @@ fn marks(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     changed |= ui
         .checkbox(&mut m.registration, "Registration marks")
         .changed();
-    changed |= ui.checkbox(&mut m.sewing, "Sewing marks").changed();
-    changed |= ui.checkbox(&mut m.collation, "Collation marks").changed();
+    ui.add_enabled_ui(
+        matches!(binding, BindingType::SewnCase | BindingType::SaddleStitch),
+        |ui| changed |= ui.checkbox(&mut m.sewing, "Sewing marks").changed(),
+    );
+    ui.add_enabled_ui(binding.uses_signatures(), |ui| {
+        changed |= ui.checkbox(&mut m.collation, "Collation marks").changed();
+    });
     let mut weight = m.weight.points();
     let mut length = m.length.mm();
     changed |= ui
@@ -594,6 +635,27 @@ fn marks(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         .changed();
     m.weight = Length::from_points(weight);
     m.length = Length::from_mm(length);
+    let mut automatic = matches!(m.offset, MarkOffset::Automatic);
+    changed |= ui
+        .checkbox(&mut automatic, "Automatic mark offset")
+        .changed();
+    m.offset = if automatic {
+        MarkOffset::Automatic
+    } else {
+        let mut offset = match m.offset {
+            MarkOffset::Custom(value) => value.mm(),
+            MarkOffset::Automatic => minimum_offset + 1.0,
+        };
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut offset)
+                    .prefix("Mark offset ")
+                    .suffix(" mm")
+                    .range(minimum_offset..=50.0),
+            )
+            .changed();
+        MarkOffset::Custom(Length::from_mm(offset))
+    };
     changed
 }
 fn statistics(ui: &mut egui::Ui, state: &ImposeState) {
@@ -614,6 +676,31 @@ fn statistics(ui: &mut egui::Ui, state: &ImposeState) {
             plan.finish_size.height.mm()
         ));
         ui.label(format!("Page gap: {:.2} mm", plan.effective_gap.mm()));
+        ui.label(format!(
+            "Media clearance T {:.2} / B {:.2} / L {:.2} / R {:.2} mm",
+            plan.media_clearance.top.mm(),
+            plan.media_clearance.bottom.mm(),
+            plan.media_clearance.left.mm(),
+            plan.media_clearance.right.mm()
+        ));
+        let synthetic_edges = plan
+            .printer_pages
+            .iter()
+            .flat_map(|page| &page.placements)
+            .filter(|placement| placement.source_page.is_some())
+            .flat_map(|placement| placement.synthetic_bleed_edges)
+            .filter(|edge| *edge)
+            .count();
+        let scale = plan
+            .printer_pages
+            .iter()
+            .flat_map(|page| &page.placements)
+            .find(|placement| placement.source_page.is_some())
+            .map_or((100.0, 100.0), |placement| placement.scale_percent);
+        ui.label(format!(
+            "Scale: {:.2}% × {:.2}% · {synthetic_edges} synthetic bleed edges",
+            scale.0, scale.1
+        ));
         for source in &plan.sources {
             ui.label(format!(
                 "Page {} supplied bleed T {:.2} / B {:.2} / I {:.2} / O {:.2} mm ({:?} BleedBox)",

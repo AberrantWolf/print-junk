@@ -21,7 +21,7 @@ use crate::views::{FlashcardState, TypesettingState};
 
 /// Recommended extension for saved project files.
 pub const PROJECT_EXTENSION: &str = "pjproj";
-pub const PROJECT_VERSION: u32 = 2;
+pub const PROJECT_VERSION: u32 = 3;
 
 /// Borrowed view of the app's persistable settings, for serialization. Transient
 /// fields (loaded cards, preview textures, source text) are `#[serde(skip)]`'d on

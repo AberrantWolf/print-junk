@@ -210,6 +210,9 @@ impl PrintJunkApp {
         let legacy = project.version < crate::project::PROJECT_VERSION;
         // Flashcards: settings + re-load the CSV from its path.
         self.flashcard_state = project.flashcards;
+        if legacy {
+            self.flashcard_state.normalize_legacy_measurements();
+        }
         if !self.flashcard_state.csv_path.is_empty() {
             let _ = self.command_tx.send(PdfCommand::FlashcardsLoadCsv {
                 input_path: PathBuf::from(self.flashcard_state.csv_path.clone()),
