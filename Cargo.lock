@@ -4214,6 +4214,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf-geometry"
+version = "0.5.0"
+dependencies = [
+ "approx",
+ "lopdf",
+ "pdf-units",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "pdf-import"
 version = "0.5.0"
 dependencies = [
@@ -4236,6 +4246,7 @@ version = "0.5.0"
 dependencies = [
  "log",
  "lopdf",
+ "pdf-geometry",
  "pdf-units",
  "serde",
  "serde_json",
@@ -4250,6 +4261,8 @@ version = "0.5.0"
 dependencies = [
  "fontdb",
  "log",
+ "lopdf",
+ "pdf-geometry",
  "pdf-units",
  "pulldown-cmark",
  "ratex-layout",
@@ -4618,6 +4631,7 @@ dependencies = [
  "pdf-import",
  "pdf-impose",
  "pdf-typeset",
+ "pdf-units",
  "tokio",
 ]
 

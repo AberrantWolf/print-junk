@@ -39,6 +39,8 @@ pub enum TypesetError {
     Compile(String),
     #[error("PDF export failed: {0}")]
     Pdf(String),
+    #[error("generated PDF page geometry is invalid: {0}")]
+    Geometry(#[from] pdf_geometry::GeometryError),
 }
 
 /// Preferred body fonts, in order, used when no font is chosen. The first one
@@ -158,14 +160,21 @@ fn engine_to_pdf(engine: &TypstEngine<TypstTemplateMainFile>) -> Result<Vec<u8>,
         .output
         .map_err(|e| TypesetError::Compile(e.to_string()))?;
 
-    typst_pdf::pdf(&document, &typst_pdf::PdfOptions::default()).map_err(|diags| {
+    let bytes = typst_pdf::pdf(&document, &typst_pdf::PdfOptions::default()).map_err(|diags| {
         let msg = diags
             .iter()
             .map(|d| d.message.to_string())
             .collect::<Vec<_>>()
             .join("; ");
         TypesetError::Pdf(msg)
-    })
+    })?;
+    let mut pdf =
+        lopdf::Document::load_mem(&bytes).map_err(|e| TypesetError::Pdf(e.to_string()))?;
+    pdf_geometry::make_media_box_explicit_finish(&mut pdf)?;
+    let mut output = Vec::new();
+    pdf.save_to(&mut output)
+        .map_err(|e| TypesetError::Pdf(e.to_string()))?;
+    Ok(output)
 }
 
 /// Sorted, de-duplicated list of installed system font family names, for a font

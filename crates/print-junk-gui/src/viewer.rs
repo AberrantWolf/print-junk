@@ -17,6 +17,7 @@ pub struct CachedPage {
     pub rgba_data: Vec<u8>,
     pub width: usize,
     pub height: usize,
+    pub native_size: (f32, f32),
 }
 
 /// Cache key: (document, page index, quantized zoom percentage)

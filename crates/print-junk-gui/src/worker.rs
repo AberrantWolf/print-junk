@@ -55,9 +55,6 @@ async fn process_command(
         PdfCommand::ImposeLoad { input_path } => {
             handlers::impose::handle_load(input_path, update_tx).await;
         }
-        PdfCommand::ImposeProcess { .. } => {
-            handlers::impose::handle_process(update_tx);
-        }
         PdfCommand::ImposeGeneratePreview { mut options } => {
             // Drain any queued preview commands, keeping only the most recent
             while let Ok(next_cmd) = command_rx.try_recv() {

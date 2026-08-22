@@ -21,12 +21,14 @@ use crate::views::{FlashcardState, TypesettingState};
 
 /// Recommended extension for saved project files.
 pub const PROJECT_EXTENSION: &str = "pjproj";
+pub const PROJECT_VERSION: u32 = 2;
 
 /// Borrowed view of the app's persistable settings, for serialization. Transient
 /// fields (loaded cards, preview textures, source text) are `#[serde(skip)]`'d on
 /// the underlying state structs, so only settings + file paths are written.
 #[derive(Serialize)]
 pub struct ProjectRef<'a> {
+    pub version: u32,
     pub flashcards: &'a FlashcardState,
     pub impose: &'a ImpositionOptions,
     pub typesetting: &'a TypesettingState,
@@ -36,6 +38,7 @@ pub struct ProjectRef<'a> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct AppProject {
+    pub version: u32,
     pub flashcards: FlashcardState,
     pub impose: ImpositionOptions,
     pub typesetting: TypesettingState,
@@ -48,7 +51,11 @@ pub fn to_json(project: &ProjectRef) -> Result<String, serde_json::Error> {
 
 /// Parse project settings from JSON.
 pub fn from_json(json: &str) -> Result<AppProject, serde_json::Error> {
-    serde_json::from_str(json)
+    let mut project: AppProject = serde_json::from_str(json)?;
+    if project.version < PROJECT_VERSION {
+        project.impose = ImpositionOptions::default();
+    }
+    Ok(project)
 }
 
 /// Read and parse a project file.
@@ -88,6 +95,7 @@ mod tests {
         };
 
         let json = to_json(&ProjectRef {
+            version: PROJECT_VERSION,
             flashcards: &flashcards,
             impose: &impose,
             typesetting: &typesetting,
@@ -101,9 +109,21 @@ mod tests {
 
         let loaded = from_json(&json).unwrap();
         assert_eq!(loaded.flashcards.csv_path, "/tmp/cards.csv");
+        assert_eq!(loaded.version, PROJECT_VERSION);
         assert_eq!(loaded.flashcards.rows, 4);
         assert_eq!(loaded.typesetting.source_path, Some("/tmp/book.md".into()));
         assert!(loaded.typesetting.source_text.is_empty());
         assert!((loaded.typesetting.config.margin_inner_mm - 25.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn legacy_project_keeps_other_modes_and_resets_imposition() {
+        let json = r#"{"flashcards":{"csv_path":"/tmp/cards.csv","rows":4},"typesetting":{}}"#;
+        let loaded = from_json(json).unwrap();
+        assert_eq!(loaded.flashcards.csv_path, "/tmp/cards.csv");
+        assert_eq!(
+            loaded.impose.sheets_per_signature,
+            ImpositionOptions::default().sheets_per_signature
+        );
     }
 }

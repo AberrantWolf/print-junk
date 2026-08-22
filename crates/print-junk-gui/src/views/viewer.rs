@@ -30,9 +30,9 @@ pub struct PreviewDoc {
     /// asks for the current page, so a single slot suffices — the worker keeps the
     /// LRU cache of the rest. `None` until the page's render arrives.
     slot: Option<(usize, image::RgbaImage)>,
-    /// Most recent page size in points, used to lay out pages whose bitmap hasn't
-    /// arrived yet (PDF pages are usually uniform); a default until first render.
-    page_size: (f32, f32),
+    /// Native size for each page. Unknown pages use a provisional default until
+    /// their own render arrives; one page never changes another page's geometry.
+    page_sizes: Vec<Option<(f32, f32)>>,
 }
 
 impl PreviewDoc {
@@ -46,7 +46,7 @@ impl PreviewDoc {
             page_count,
             command_tx,
             slot: None,
-            page_size: DEFAULT_PAGE_SIZE,
+            page_sizes: vec![None; page_count],
         }
     }
 }
@@ -56,11 +56,11 @@ impl PageModel for PreviewDoc {
         self.page_count
     }
 
-    fn page_size(&self, _page: usize) -> Option<(f32, f32)> {
+    fn page_size(&self, page: usize) -> Option<(f32, f32)> {
         // Always known (the real size once anything has rendered, else a default),
         // so DocView lays out and drives the render request even before the first
         // bitmap arrives. `None` only when the document is empty.
-        (self.page_count > 0).then_some(self.page_size)
+        (page < self.page_count).then(|| self.page_sizes[page].unwrap_or(DEFAULT_PAGE_SIZE))
     }
 
     fn page_bitmap(&self, page: usize) -> Option<&image::RgbaImage> {
@@ -142,7 +142,9 @@ impl ViewerState {
         size_pts: (f32, f32),
     ) {
         if size_pts.0 > 0.0 && size_pts.1 > 0.0 {
-            self.doc.page_size = size_pts;
+            if let Some(page_size) = self.doc.page_sizes.get_mut(page_index) {
+                *page_size = Some(size_pts);
+            }
         }
         if let Some(img) = image::RgbaImage::from_raw(width as u32, height as u32, rgba) {
             self.doc.slot = Some((page_index, img));
@@ -161,7 +163,7 @@ impl ViewerState {
         self.doc.doc_id = new_doc_id;
         self.doc.page_count = new_page_count;
         self.doc.slot = None;
-        self.doc.page_size = DEFAULT_PAGE_SIZE;
+        self.doc.page_sizes = vec![None; new_page_count];
         self.view.reset();
         self.current_page = self.current_page.min(new_page_count.saturating_sub(1));
         old
@@ -242,9 +244,9 @@ mod tests {
         assert_eq!(v.doc.page_size(0), Some(DEFAULT_PAGE_SIZE));
         v.set_rendered_page(0, 100, 200, rgba(100, 200), (300.0, 600.0));
         assert_eq!(v.doc.page_size(0), Some((300.0, 600.0)));
-        // A cache hit reports size (0, 0); the known size must be kept.
-        v.set_rendered_page(1, 100, 200, rgba(100, 200), (0.0, 0.0));
-        assert_eq!(v.doc.page_size(1), Some((300.0, 600.0)));
+        v.set_rendered_page(1, 100, 200, rgba(100, 200), (600.0, 300.0));
+        assert_eq!(v.doc.page_size(0), Some((300.0, 600.0)));
+        assert_eq!(v.doc.page_size(1), Some((600.0, 300.0)));
     }
 
     /// The single slot must only texture its own page — never a stale one after

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/pdf-async-runtime",
     "crates/pdf-flashcards",
+    "crates/pdf-geometry",
     "crates/pdf-impose",
     "crates/pdf-import",
     "crates/pdf-typeset",

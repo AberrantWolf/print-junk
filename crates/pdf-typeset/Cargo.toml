@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 pdf-units = { path = "../pdf-units" }
+pdf-geometry = { path = "../pdf-geometry" }
+lopdf.workspace = true
 serde = { workspace = true, features = ["derive"] }
 typst = "0.14"
 typst-pdf = "0.14"

@@ -101,10 +101,8 @@ pub async fn handle_render_page(
             height: cached.height,
             rgba_data: cached.rgba_data.clone(),
             zoom_level,
-            // We don't store native size in cache, so re-render path will provide it.
-            // For cache hits, the UI already has page_native_size from a prior render.
-            page_width_pts: 0.0,
-            page_height_pts: 0.0,
+            page_width_pts: cached.native_size.0,
+            page_height_pts: cached.native_size.1,
         });
     } else if let Some(source) = state.get_document(doc_id).cloned() {
         // Not in cache, need to render
@@ -120,6 +118,7 @@ pub async fn handle_render_page(
                         rgba_data: rgba_data.clone(),
                         width,
                         height,
+                        native_size: (page_width_pts, page_height_pts),
                     },
                 );
 
@@ -179,13 +178,14 @@ pub async fn handle_prefetch_pages(
             })
             .await
             {
-                Ok(Ok((rgba_data, width, height, _, _))) => {
+                Ok(Ok((rgba_data, width, height, page_width_pts, page_height_pts))) => {
                     state.add_to_cache(
                         cache_key,
                         CachedPage {
                             rgba_data,
                             width,
                             height,
+                            native_size: (page_width_pts, page_height_pts),
                         },
                     );
                     log::debug!("Prefetched page {page_index} into cache");

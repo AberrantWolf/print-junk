@@ -1,0 +1,17 @@
+[package]
+name = "pdf-geometry"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lopdf.workspace = true
+pdf-units = { path = "../pdf-units", default-features = false }
+thiserror.workspace = true
+
+[dev-dependencies]
+approx = "0.5"

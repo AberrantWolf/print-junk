@@ -413,15 +413,18 @@ fn add_page(
     let mut page = Dictionary::new();
     page.set("Type", Object::Name(b"Page".to_vec()));
     page.set("Parent", Object::Reference(pages_tree_id));
-    page.set(
-        "MediaBox",
-        Object::Array(vec![
-            Object::Integer(0),
-            Object::Integer(0),
-            Object::Real(page_width_pt),
-            Object::Real(page_height_pt),
-        ]),
-    );
+    let page_box = Object::Array(vec![
+        Object::Integer(0),
+        Object::Integer(0),
+        Object::Real(page_width_pt),
+        Object::Real(page_height_pt),
+    ]);
+    page.set("MediaBox", page_box.clone());
+    page.set("CropBox", page_box.clone());
+    page.set("TrimBox", page_box.clone());
+    // Flashcards currently have zero supplied bleed, but make that explicit so
+    // strict downstream preflight can distinguish it from defaulted metadata.
+    page.set("BleedBox", page_box);
     page.set("Resources", Object::Reference(resources_id));
     page.set("Contents", Object::Reference(content_id));
     doc.add_object(page)

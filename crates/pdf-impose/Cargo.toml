@@ -9,9 +9,11 @@ workspace = true
 [features]
 default = ["serde"]
 serde = ["dep:serde", "dep:serde_json", "pdf-units/serde"]
+raster-bleed = []
 
 [dependencies]
 pdf-units = { path = "../pdf-units", default-features = false }
+pdf-geometry = { path = "../pdf-geometry" }
 lopdf.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "sync", "rt"] }

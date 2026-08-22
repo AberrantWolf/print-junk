@@ -3,6 +3,8 @@ pub mod impose;
 pub mod layout;
 mod marks;
 mod options;
+mod plan;
+mod plan_render;
 mod preview;
 mod render;
 mod stats;
@@ -15,6 +17,8 @@ pub use layout::{
     Edge, PagePlacement, Rect, SheetLayout, SheetSide, SheetSlot, max_creep_offset_mm,
 };
 pub use options::*;
+pub use plan::*;
+pub use plan_render::render_imposition;
 pub use preview::{PreviewResult, generate_preview};
 pub use render::{create_page_xobject, get_page_dimensions};
 pub use stats::calculate_statistics;

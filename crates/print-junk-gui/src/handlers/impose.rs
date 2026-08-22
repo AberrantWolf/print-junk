@@ -58,12 +58,6 @@ pub async fn handle_load(input_path: PathBuf, update_tx: &mpsc::UnboundedSender<
     }
 }
 
-pub fn handle_process(update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
-    let _ = update_tx.send(PdfUpdate::Error {
-        message: "Imposition not yet fully implemented".to_string(),
-    });
-}
-
 pub async fn handle_generate_preview(
     options: ImpositionOptions,
     doc_store: &mut ImposeDocStore,

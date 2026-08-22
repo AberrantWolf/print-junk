@@ -1,5 +1,5 @@
 use eframe::egui;
-use pdf_async_runtime::{PdfCommand, PdfUpdate};
+use pdf_async_runtime::{ImpositionOptions, PdfCommand, PdfUpdate};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -207,6 +207,7 @@ impl PrintJunkApp {
     /// referenced files from their stored paths (contents are never persisted).
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_project(&mut self, project: crate::project::AppProject) {
+        let legacy = project.version < crate::project::PROJECT_VERSION;
         // Flashcards: settings + re-load the CSV from its path.
         self.flashcard_state = project.flashcards;
         if !self.flashcard_state.csv_path.is_empty() {
@@ -217,7 +218,14 @@ impl PrintJunkApp {
         }
 
         // Imposition: options carry the input PDF paths; refresh stats + preview.
-        self.impose_state.options = project.impose;
+        self.impose_state.options = if legacy {
+            log::warn!(
+                "Legacy project loaded: flashcard and typesetting settings were retained, but imposition settings were reset because professional finished-size and bleed choices require explicit review"
+            );
+            ImpositionOptions::default()
+        } else {
+            project.impose
+        };
         self.impose_state.needs_regeneration = true;
         let _ = self.command_tx.send(PdfCommand::ImposeCalculateStats {
             options: self.impose_state.options.clone(),
@@ -241,6 +249,7 @@ impl PrintJunkApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn project_ref(&self) -> crate::project::ProjectRef<'_> {
         crate::project::ProjectRef {
+            version: crate::project::PROJECT_VERSION,
             flashcards: &self.flashcard_state,
             impose: &self.impose_state.options,
             typesetting: &self.typesetting_state,

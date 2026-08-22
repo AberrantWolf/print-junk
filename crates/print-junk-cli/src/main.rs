@@ -199,6 +199,51 @@ enum Commands {
         #[arg(long)]
         stats_only: bool,
 
+        /// Finished-size source. Strict `TrimBox` is the production default.
+        #[arg(long, default_value = "trim-box", value_enum)]
+        finish_box: FinishBoxArg,
+
+        /// Custom finished width in millimetres (required with --finish-box custom).
+        #[arg(long, value_parser = positive_f64)]
+        finish_width_mm: Option<f64>,
+
+        /// Custom finished height in millimetres (required with --finish-box custom).
+        #[arg(long, value_parser = positive_f64)]
+        finish_height_mm: Option<f64>,
+
+        #[arg(long, default_value = "3", value_parser = non_negative_f64)]
+        bleed_top_mm: f64,
+        #[arg(long, default_value = "3", value_parser = non_negative_f64)]
+        bleed_bottom_mm: f64,
+        #[arg(long, default_value = "3", value_parser = non_negative_f64)]
+        bleed_inside_mm: f64,
+        #[arg(long, default_value = "3", value_parser = non_negative_f64)]
+        bleed_outside_mm: f64,
+
+        /// Synthetic bleed repair method.
+        #[arg(long, default_value = "none", value_enum)]
+        bleed_repair: BleedRepairArg,
+
+        /// Raster repair resolution (desktop raster builds only).
+        #[arg(long, default_value = "300")]
+        bleed_ppi: u16,
+
+        /// Explicitly accept insufficient source bleed without repairing it.
+        #[arg(long)]
+        accept_insufficient_bleed: bool,
+
+        /// Custom double-cut gap in millimetres; automatic adjacent-bleed spacing is the default.
+        #[arg(long, value_parser = non_negative_f64, conflicts_with = "single_cut")]
+        page_gap_mm: Option<f64>,
+
+        /// Approve a single-cut layout where adjacent bleeds overlap.
+        #[arg(long)]
+        single_cut: bool,
+
+        /// Run structural preflight and print the plan without writing output.
+        #[arg(long)]
+        preflight_only: bool,
+
         /// Cascade: number of columns in the grid
         #[arg(long, default_value = "1")]
         cascade_cols: usize,
@@ -226,6 +271,22 @@ enum CreepModeArg {
     None,
     PerLayer,
     FromCaliper,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FinishBoxArg {
+    TrimBox,
+    CropBox,
+    MediaBox,
+    Custom,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BleedRepairArg {
+    None,
+    VectorMirror,
+    RasterMirror,
+    RasterRepeatEdge,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -374,6 +435,24 @@ fn positive_f32(s: &str) -> std::result::Result<f32, String> {
         Err("value must be positive".into())
     } else {
         Ok(v)
+    }
+}
+
+fn non_negative_f64(s: &str) -> std::result::Result<f64, String> {
+    let value: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err("value must be finite and non-negative".into())
+    }
+}
+
+fn positive_f64(s: &str) -> std::result::Result<f64, String> {
+    let value = non_negative_f64(s)?;
+    if value > 0.0 {
+        Ok(value)
+    } else {
+        Err("value must be positive".into())
     }
 }
 
@@ -528,12 +607,170 @@ async fn main() -> Result<()> {
             creep_per_layer,
             paper_thickness,
             stats_only,
+            finish_box,
+            finish_width_mm,
+            finish_height_mm,
+            bleed_top_mm,
+            bleed_bottom_mm,
+            bleed_inside_mm,
+            bleed_outside_mm,
+            bleed_repair,
+            bleed_ppi,
+            accept_insufficient_bleed,
+            page_gap_mm,
+            single_cut,
+            preflight_only,
             cascade_cols,
             cascade_rows,
             cascade_margin,
             cascade_cut_lines,
             cascade_flip,
         } => {
+            // The new production pipeline is authoritative. `input` is clap-required;
+            // the conditional leaves the legacy loader reachable only for defensive
+            // programmatic construction of an empty command.
+            if !input.is_empty() {
+                use pdf_impose::{
+                    BleedOptions, BleedRepair, FinishSizeBasis, MarkOffset, OutputPlan, PageGap,
+                    PressMargins, ProductionMarks, ProductionOptions, ScalingPolicy,
+                };
+                use pdf_units::{Insets, Length, Size};
+
+                let finish_size = match finish_box {
+                    FinishBoxArg::TrimBox => FinishSizeBasis::ExplicitTrimBox,
+                    FinishBoxArg::CropBox => FinishSizeBasis::CropBoxOverride,
+                    FinishBoxArg::MediaBox => FinishSizeBasis::MediaBoxOverride,
+                    FinishBoxArg::Custom => FinishSizeBasis::Custom(Size::from_mm(
+                        finish_width_mm.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--finish-width-mm is required with --finish-box custom"
+                            )
+                        })?,
+                        finish_height_mm.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "--finish-height-mm is required with --finish-box custom"
+                            )
+                        })?,
+                    )),
+                };
+                let paper_size: pdf_units::PaperSize = paper.into();
+                let output_orientation: pdf_units::Orientation = orientation.into();
+                let (sheet_width, sheet_height) =
+                    paper_size.dimensions_with_orientation(output_orientation);
+                let output_plan = match format {
+                    FormatArg::DoubleSided => OutputPlan::DuplexInterleaved,
+                    FormatArg::TwoSided => OutputPlan::SeparateFrontBack,
+                    FormatArg::SingleSided => OutputPlan::Simplex,
+                };
+                let scaling = match scaling {
+                    ScalingArg::Fit => ScalingPolicy::FitFinish,
+                    ScalingArg::Fill => ScalingPolicy::FillFinish,
+                    ScalingArg::None => ScalingPolicy::ActualSize,
+                    ScalingArg::Stretch => ScalingPolicy::Custom {
+                        x_percent: 100.0,
+                        y_percent: 100.0,
+                    },
+                };
+                let repair = match bleed_repair {
+                    BleedRepairArg::None => BleedRepair::None,
+                    BleedRepairArg::VectorMirror => BleedRepair::VectorMirror,
+                    BleedRepairArg::RasterMirror => BleedRepair::RasterMirror,
+                    BleedRepairArg::RasterRepeatEdge => BleedRepair::RasterRepeatEdge,
+                };
+                let page_gap = if single_cut {
+                    PageGap::SingleCut
+                } else if let Some(mm) = page_gap_mm {
+                    PageGap::Custom(Length::from_mm(mm))
+                } else {
+                    PageGap::AutomaticDoubleCut
+                };
+                let options = ProductionOptions {
+                    finish_size,
+                    scaling,
+                    bleed: BleedOptions {
+                        required: Insets::from_mm(
+                            bleed_top_mm,
+                            bleed_bottom_mm,
+                            bleed_inside_mm,
+                            bleed_outside_mm,
+                        ),
+                        repair,
+                        raster_resolution: pdf_impose::RasterResolution(bleed_ppi),
+                        accept_insufficient: accept_insufficient_bleed,
+                        crossover: Length::ZERO,
+                    },
+                    page_gap,
+                    press_sheet: Size::from_mm(f64::from(sheet_width), f64::from(sheet_height)),
+                    press_margins: if sheet_margin > 0.0 {
+                        PressMargins::Manual(Insets::uniform(Length::from_mm(f64::from(
+                            sheet_margin,
+                        ))))
+                    } else {
+                        PressMargins::Automatic
+                    },
+                    output: output_plan,
+                    binding: binding.into(),
+                    arrangement: arrangement.into(),
+                    sheets_per_signature,
+                    duplex_flip: cascade_flip.into(),
+                    marks: ProductionMarks {
+                        trim: trim_marks,
+                        bleed: false,
+                        fold: fold_lines,
+                        registration: registration_marks,
+                        sewing: sewing_marks,
+                        collation: collation_marks,
+                        gray: f64::from(interior_marks_gray),
+                        offset: MarkOffset::Automatic,
+                        ..ProductionMarks::default()
+                    },
+                    ..ProductionOptions::default()
+                };
+                let documents = pdf_impose::load_multiple_pdfs(&input).await?;
+                let plan = pdf_impose::analyze_imposition(&documents, &options)?;
+                println!(
+                    "Preflight: {} source pages, {} physical sheets, {} printer pages, {:.2} mm page gap",
+                    plan.statistics.source_pages,
+                    plan.statistics.physical_sheets,
+                    plan.statistics.printer_pages,
+                    plan.effective_gap.mm()
+                );
+                for issue in &plan.issues {
+                    eprintln!(
+                        "  {:?}{}: {}",
+                        issue.severity,
+                        issue.page.map_or(String::new(), |p| format!(" page {p}")),
+                        issue.message
+                    );
+                }
+                if plan.has_blocking_errors() {
+                    anyhow::bail!(
+                        "generation blocked by preflight; correct the errors or select the explicit override shown above"
+                    )
+                }
+                if preflight_only || stats_only {
+                    return Ok(());
+                }
+                let rendered = pdf_impose::render_imposition(&documents, &plan)?;
+                for mut role in rendered.documents {
+                    let path = if role.filename_suffix.is_empty() {
+                        output.clone()
+                    } else {
+                        let stem = output
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("imposed");
+                        output.with_file_name(format!(
+                            "{stem}{}.{}",
+                            role.filename_suffix,
+                            output.extension().and_then(|s| s.to_str()).unwrap_or("pdf")
+                        ))
+                    };
+                    role.document.save(&path)?;
+                    println!("Imposed {:?} → {}", role.role, path.display());
+                }
+                return Ok(());
+            }
             let creep = match creep_mode {
                 CreepModeArg::None => pdf_impose::CreepConfig::None,
                 CreepModeArg::PerLayer => pdf_impose::CreepConfig::PerLayer {

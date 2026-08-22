@@ -19,6 +19,9 @@ pub enum ImposeError {
     #[error("PDF error: {0}")]
     Pdf(#[from] lopdf::Error),
 
+    #[error("Page geometry error: {0}")]
+    Geometry(#[from] pdf_geometry::GeometryError),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

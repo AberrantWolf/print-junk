@@ -11,6 +11,8 @@
 
 /// Points per millimeter (1 inch = 72 points, 1 inch = 25.4mm)
 pub const POINTS_PER_MM: f32 = 72.0 / 25.4; // ≈ 2.83465
+/// Double-precision points per millimetre used by production geometry.
+pub const POINTS_PER_MM_F64: f64 = 72.0 / 25.4;
 
 /// Convert millimeters to points
 #[inline]
@@ -22,6 +24,299 @@ pub fn mm_to_pt(mm: f32) -> f32 {
 #[inline]
 pub fn pt_to_mm(pt: f32) -> f32 {
     pt / POINTS_PER_MM
+}
+
+/// A physical length stored canonically in PDF points.
+#[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct Length(f64);
+
+impl Length {
+    pub const ZERO: Self = Self(0.0);
+    pub const fn from_points(points: f64) -> Self {
+        Self(points)
+    }
+    pub fn from_mm(mm: f64) -> Self {
+        Self(mm * POINTS_PER_MM_F64)
+    }
+    pub fn from_inches(inches: f64) -> Self {
+        Self(inches * 72.0)
+    }
+    pub const fn points(self) -> f64 {
+        self.0
+    }
+    pub fn mm(self) -> f64 {
+        self.0 / POINTS_PER_MM_F64
+    }
+    pub fn inches(self) -> f64 {
+        self.0 / 72.0
+    }
+    pub fn is_finite(self) -> bool {
+        self.0.is_finite()
+    }
+}
+
+impl std::ops::Add for Length {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}
+impl std::ops::Sub for Length {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 - rhs.0)
+    }
+}
+impl std::ops::Mul<f64> for Length {
+    type Output = Self;
+    fn mul(self, rhs: f64) -> Self {
+        Self(self.0 * rhs)
+    }
+}
+impl std::ops::Div<f64> for Length {
+    type Output = Self;
+    fn div(self, rhs: f64) -> Self {
+        Self(self.0 / rhs)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Size {
+    pub width: Length,
+    pub height: Length,
+}
+impl Size {
+    pub const fn new(width: Length, height: Length) -> Self {
+        Self { width, height }
+    }
+    pub fn from_mm(width: f64, height: f64) -> Self {
+        Self::new(Length::from_mm(width), Length::from_mm(height))
+    }
+    pub fn is_valid(self) -> bool {
+        self.width.is_finite()
+            && self.height.is_finite()
+            && self.width.0 > 0.0
+            && self.height.0 > 0.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Point {
+    pub x: Length,
+    pub y: Length,
+}
+impl Point {
+    pub const fn new(x: Length, y: Length) -> Self {
+        Self { x, y }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Rect {
+    pub min: Point,
+    pub max: Point,
+}
+impl Rect {
+    pub const fn new(min: Point, max: Point) -> Self {
+        Self { min, max }
+    }
+    pub fn from_points(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        Self::new(
+            Point::new(Length::from_points(x0), Length::from_points(y0)),
+            Point::new(Length::from_points(x1), Length::from_points(y1)),
+        )
+    }
+    pub fn from_origin_size(origin: Point, size: Size) -> Self {
+        Self::new(
+            origin,
+            Point::new(origin.x + size.width, origin.y + size.height),
+        )
+    }
+    pub fn width(self) -> Length {
+        self.max.x - self.min.x
+    }
+    pub fn height(self) -> Length {
+        self.max.y - self.min.y
+    }
+    pub fn size(self) -> Size {
+        Size::new(self.width(), self.height())
+    }
+    pub fn is_valid(self) -> bool {
+        self.min.x.is_finite()
+            && self.min.y.is_finite()
+            && self.max.x.is_finite()
+            && self.max.y.is_finite()
+            && self.width().0 > 0.0
+            && self.height().0 > 0.0
+    }
+    pub fn contains(self, other: Self) -> bool {
+        other.min.x.0 >= self.min.x.0
+            && other.min.y.0 >= self.min.y.0
+            && other.max.x.0 <= self.max.x.0
+            && other.max.y.0 <= self.max.y.0
+    }
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let r = Self::from_points(
+            self.min.x.0.max(other.min.x.0),
+            self.min.y.0.max(other.min.y.0),
+            self.max.x.0.min(other.max.x.0),
+            self.max.y.0.min(other.max.y.0),
+        );
+        r.is_valid().then_some(r)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Insets {
+    pub top: Length,
+    pub bottom: Length,
+    pub left: Length,
+    pub right: Length,
+}
+impl Insets {
+    pub fn uniform(value: Length) -> Self {
+        Self {
+            top: value,
+            bottom: value,
+            left: value,
+            right: value,
+        }
+    }
+    pub fn from_mm(top: f64, bottom: f64, left: f64, right: f64) -> Self {
+        Self {
+            top: Length::from_mm(top),
+            bottom: Length::from_mm(bottom),
+            left: Length::from_mm(left),
+            right: Length::from_mm(right),
+        }
+    }
+    pub fn is_non_negative_finite(self) -> bool {
+        [self.top, self.bottom, self.left, self.right]
+            .into_iter()
+            .all(|v| v.is_finite() && v.0 >= 0.0)
+    }
+}
+
+/// PDF affine matrix `[a b c d e f]` using column-vector composition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AffineTransform {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+impl Default for AffineTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+impl AffineTransform {
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+    pub const fn new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Self {
+        Self { a, b, c, d, e, f }
+    }
+    pub fn translate(x: f64, y: f64) -> Self {
+        Self::new(1.0, 0.0, 0.0, 1.0, x, y)
+    }
+    pub fn scale(x: f64, y: f64) -> Self {
+        Self::new(x, 0.0, 0.0, y, 0.0, 0.0)
+    }
+    pub fn then(self, next: Self) -> Self {
+        Self::new(
+            next.a * self.a + next.c * self.b,
+            next.b * self.a + next.d * self.b,
+            next.a * self.c + next.c * self.d,
+            next.b * self.c + next.d * self.d,
+            next.a * self.e + next.c * self.f + next.e,
+            next.b * self.e + next.d * self.f + next.f,
+        )
+    }
+    pub fn transform_point(self, p: Point) -> Point {
+        Point::new(
+            Length::from_points(self.a * p.x.0 + self.c * p.y.0 + self.e),
+            Length::from_points(self.b * p.x.0 + self.d * p.y.0 + self.f),
+        )
+    }
+    pub fn transform_rect(self, r: Rect) -> Rect {
+        let ps = [
+            self.transform_point(r.min),
+            self.transform_point(Point::new(r.max.x, r.min.y)),
+            self.transform_point(r.max),
+            self.transform_point(Point::new(r.min.x, r.max.y)),
+        ];
+        Rect::from_points(
+            ps.iter().map(|p| p.x.0).fold(f64::INFINITY, f64::min),
+            ps.iter().map(|p| p.y.0).fold(f64::INFINITY, f64::min),
+            ps.iter().map(|p| p.x.0).fold(f64::NEG_INFINITY, f64::max),
+            ps.iter().map(|p| p.y.0).fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+    pub fn inverse(self) -> Option<Self> {
+        let det = self.a * self.d - self.b * self.c;
+        if !det.is_finite() || det.abs() < f64::EPSILON {
+            return None;
+        }
+        Some(Self::new(
+            self.d / det,
+            -self.b / det,
+            -self.c / det,
+            self.a / det,
+            (self.c * self.f - self.d * self.e) / det,
+            (self.b * self.e - self.a * self.f) / det,
+        ))
+    }
+    pub fn is_finite(self) -> bool {
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+            .into_iter()
+            .all(f64::is_finite)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum MeasurementUnit {
+    #[default]
+    Millimetres,
+    Inches,
+    Points,
+}
+impl MeasurementUnit {
+    pub fn from_points(self, points: f64) -> f64 {
+        match self {
+            Self::Millimetres => points / POINTS_PER_MM_F64,
+            Self::Inches => points / 72.0,
+            Self::Points => points,
+        }
+    }
+    pub fn to_points(self, value: f64) -> f64 {
+        match self {
+            Self::Millimetres => value * POINTS_PER_MM_F64,
+            Self::Inches => value * 72.0,
+            Self::Points => value,
+        }
+    }
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Millimetres => "mm",
+            Self::Inches => "in",
+            Self::Points => "pt",
+        }
+    }
 }
 
 // =============================================================================

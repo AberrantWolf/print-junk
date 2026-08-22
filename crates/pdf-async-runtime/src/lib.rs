@@ -45,11 +45,6 @@ pub enum PdfCommand {
     ImposeLoad {
         input_path: PathBuf,
     },
-    ImposeProcess {
-        doc_id: DocumentId,
-        options: ImpositionOptions,
-        output_path: PathBuf,
-    },
     ImposeGeneratePreview {
         options: ImpositionOptions,
     },
