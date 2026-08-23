@@ -11,6 +11,8 @@ pub struct ImposeState {
     pub needs_regeneration: bool,
     pub bleed_linked: bool,
     pub press_sheet_custom: bool,
+    pub preview_revision: u64,
+    pub preview_generation: Option<u64>,
 }
 
 impl Default for ImposeState {
@@ -24,6 +26,15 @@ impl Default for ImposeState {
             needs_regeneration: false,
             bleed_linked: true,
             press_sheet_custom: false,
+            preview_revision: 0,
+            preview_generation: None,
         }
+    }
+}
+
+impl ImposeState {
+    pub fn invalidate_preview(&mut self) {
+        self.needs_regeneration = true;
+        self.preview_revision = self.preview_revision.wrapping_add(1);
     }
 }

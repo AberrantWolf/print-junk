@@ -47,6 +47,7 @@ pub enum PdfCommand {
     },
     ImposeGeneratePreview {
         options: ImpositionJobOptions,
+        revision: u64,
     },
     ImposeGenerate {
         options: ImpositionJobOptions,
@@ -184,6 +185,10 @@ pub enum PdfUpdate {
     ImposePreviewGenerated {
         pdf_bytes: Vec<u8>,
         page_count: usize,
+        revision: u64,
+    },
+    ImposePreviewFinished {
+        revision: u64,
     },
     ImposeConfigLoaded {
         options: ImpositionJobOptions,

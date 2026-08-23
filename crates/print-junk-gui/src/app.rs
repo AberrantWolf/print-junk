@@ -230,7 +230,7 @@ impl PrintJunkApp {
             project.impose
         };
         self.impose_state.migration_notice = legacy.then(|| "This legacy project’s flashcard and typesetting settings were retained. Imposition settings were reset because finished-size and bleed choices now require explicit review.".to_string());
-        self.impose_state.needs_regeneration = true;
+        self.impose_state.invalidate_preview();
         let _ = self.command_tx.send(PdfCommand::ImposeCalculateStats {
             options: self.impose_state.options.clone(),
         });
@@ -353,7 +353,7 @@ impl eframe::App for PrintJunkApp {
                 {
                     log::info!("Adding PDF to impose inputs: {}", path.display());
                     self.impose_state.options.input_files.push(path);
-                    self.impose_state.needs_regeneration = true;
+                    self.impose_state.invalidate_preview();
                 }
                 Mode::Flashcards if ext == "csv" => {
                     log::info!("Loading CSV: {}", path.display());
@@ -424,7 +424,7 @@ impl eframe::App for PrintJunkApp {
                             for path in paths {
                                 if !self.impose_state.options.input_files.contains(&path) {
                                     self.impose_state.options.input_files.push(path);
-                                    self.impose_state.needs_regeneration = true;
+                                    self.impose_state.invalidate_preview();
                                 }
                             }
                         }
@@ -524,20 +524,30 @@ impl eframe::App for PrintJunkApp {
                 PdfUpdate::ImposePreviewGenerated {
                     pdf_bytes,
                     page_count,
+                    revision,
                 } => {
                     log::info!("Preview generated with {page_count} printer pages");
+                    if revision == self.impose_state.preview_revision {
+                        self.impose_state.needs_regeneration = false;
+                        // Load the preview bytes into the viewer (no disk round-trip)
+                        let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
+                            pdf_bytes,
+                            page_count,
+                        });
+                    } else {
+                        log::info!("Discarding preview for superseded imposition settings");
+                    }
+                }
+                PdfUpdate::ImposePreviewFinished { revision } => {
+                    if self.impose_state.preview_generation == Some(revision) {
+                        self.impose_state.preview_generation = None;
+                    }
                     self.progress = None;
-                    self.impose_state.needs_regeneration = false;
-
-                    // Load the preview bytes into the viewer (no disk round-trip)
-                    let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                        pdf_bytes,
-                        page_count,
-                    });
                 }
                 PdfUpdate::ImposeConfigLoaded { options } => {
                     log::info!("Configuration loaded");
                     self.impose_state.options = options.clone();
+                    self.impose_state.invalidate_preview();
                     self.progress = None;
 
                     // Recalculate stats with new options
@@ -661,7 +671,7 @@ impl eframe::App for PrintJunkApp {
                     log::info!("Sending typeset PDF to Impose: {}", path.display());
                     if !self.impose_state.options.input_files.contains(&path) {
                         self.impose_state.options.input_files.push(path);
-                        self.impose_state.needs_regeneration = true;
+                        self.impose_state.invalidate_preview();
                     }
                     self.mode = Mode::Impose;
                     self.progress = None;

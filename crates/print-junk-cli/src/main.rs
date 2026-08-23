@@ -425,7 +425,7 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
         plan.statistics.printer_pages,
         plan.effective_gap.mm()
     );
-    for issue in &plan.issues {
+    for issue in pdf_impose::group_preflight_issues(&plan.issues) {
         eprintln!(
             "  {:?}{}: {}",
             issue.severity,

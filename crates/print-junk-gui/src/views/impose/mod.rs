@@ -7,6 +7,7 @@ use pdf_async_runtime::{PdfCommand, PreflightIssue};
 use pdf_impose::{
     BindingType, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis, MarkOffset,
     OutputPlan, PageAlignment, PageArrangement, PageGap, PressMargins, Rotation, ScalingPolicy,
+    group_preflight_issues,
 };
 use pdf_units::{Insets, Length, Orientation, PaperSize, Size};
 use tokio::sync::mpsc;
@@ -16,34 +17,109 @@ pub fn show_impose(
     state: &mut ImposeState,
     tx: &mpsc::UnboundedSender<PdfCommand>,
 ) {
-    egui::Panel::left("impose_controls").min_size(340.0).show_inside(ui, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Professional imposition");
-            if let Some(notice)=state.migration_notice.take(){ui.colored_label(egui::Color32::YELLOW,notice);}
-            let mut changed=false;
-            section(ui,"Preflight",|ui| input_and_preflight(ui,state,tx));
-            section(ui,"Finished size and scaling",|ui| changed|=finish_scaling(ui,state));
-            section(ui,"Bleed and page spacing",|ui| changed|=bleed_spacing(ui,state));
-            section(ui,"Sheet and duplex output",|ui| changed|=sheet_output(ui,state));
-            section(ui,"Binding and creep",|ui| changed|=binding_creep(ui,state));
-            section(ui,"Marks",|ui| changed|=marks(ui,state));
-            section(ui,"Statistics / output files",|ui| statistics(ui,state));
-            if changed { state.needs_regeneration=true; state.plan=None; let _=tx.send(PdfCommand::ImposeCalculateStats{options:state.options.clone()}); }
-            ui.separator();
-            let blocked=state.preflight_issues.iter().any(|i|i.severity==pdf_impose::PreflightSeverity::Blocking);
-            let ready = state.plan.is_some() && !blocked && !state.options.input_files.is_empty();
-            ui.horizontal(|ui| {
-                let preview_label = if state.preview_viewer.is_some() && state.needs_regeneration { "Regenerate preview" } else { "Generate preview" };
-                if ui.add_enabled(ready,egui::Button::new(preview_label)).clicked(){let _=tx.send(PdfCommand::ImposeGeneratePreview{options:state.options.clone()});}
-                if ui.add_enabled(ready,egui::Button::new("Generate PDF…")).clicked()&&let Some(path)=rfd::FileDialog::new().add_filter("PDF", &["pdf"]).save_file(){let _=tx.send(PdfCommand::ImposeGenerate{options:state.options.clone(),output_path:path});}
+    egui::Panel::left("impose_controls")
+        .min_size(340.0)
+        .show_inside(ui, |ui| {
+            egui::Panel::bottom("impose_actions").show_inside(ui, |ui| {
+                show_impose_actions(ui, state, tx);
             });
-            if state.preview_viewer.is_some() && state.needs_regeneration {
-                ui.colored_label(egui::Color32::YELLOW,"Preview is out of date. Regenerate it to show the current bleed, marks, sheet, and layout settings.");
-            }
-            if blocked { ui.colored_label(egui::Color32::RED,"Generation is disabled until blocking preflight items are corrected or explicitly accepted."); }
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Professional imposition");
+                    if let Some(notice) = state.migration_notice.take() {
+                        ui.colored_label(egui::Color32::YELLOW, notice);
+                    }
+                    let mut changed = false;
+                    section(ui, "Preflight", |ui| input_and_preflight(ui, state, tx));
+                    section(ui, "Finished size and scaling", |ui| {
+                        changed |= finish_scaling(ui, state);
+                    });
+                    section(ui, "Bleed and page spacing", |ui| {
+                        changed |= bleed_spacing(ui, state);
+                    });
+                    section(ui, "Sheet and duplex output", |ui| {
+                        changed |= sheet_output(ui, state);
+                    });
+                    section(ui, "Binding and creep", |ui| {
+                        changed |= binding_creep(ui, state);
+                    });
+                    section(ui, "Marks", |ui| changed |= marks(ui, state));
+                    section(ui, "Statistics / output files", |ui| statistics(ui, state));
+                    if changed {
+                        state.invalidate_preview();
+                        state.plan = None;
+                        let _ = tx.send(PdfCommand::ImposeCalculateStats {
+                            options: state.options.clone(),
+                        });
+                    }
+                });
+            });
         });
-    });
     show_preview(ui, state, tx);
+}
+
+fn show_impose_actions(
+    ui: &mut egui::Ui,
+    state: &mut ImposeState,
+    tx: &mpsc::UnboundedSender<PdfCommand>,
+) {
+    let blocked = state
+        .preflight_issues
+        .iter()
+        .any(|issue| issue.severity == pdf_impose::PreflightSeverity::Blocking);
+    let generating = state.preview_generation.is_some();
+    let has_input = !state.options.input_files.is_empty();
+    let preview_ready = has_input && !generating;
+    let output_ready = state.plan.is_some() && !blocked && has_input && !generating;
+    ui.horizontal(|ui| {
+        let preview_label = if generating {
+            "Generating preview…"
+        } else if state.preview_viewer.is_some() && state.needs_regeneration {
+            "Regenerate preview"
+        } else {
+            "Generate preview"
+        };
+        if ui
+            .add_enabled(preview_ready, egui::Button::new(preview_label))
+            .clicked()
+        {
+            let revision = state.preview_revision;
+            state.preview_generation = Some(revision);
+            let _ = tx.send(PdfCommand::ImposeGeneratePreview {
+                options: state.options.clone(),
+                revision,
+            });
+        }
+        if ui
+            .add_enabled(output_ready, egui::Button::new("Generate PDF…"))
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .save_file()
+        {
+            let _ = tx.send(PdfCommand::ImposeGenerate {
+                options: state.options.clone(),
+                output_path: path,
+            });
+        }
+    });
+    if generating {
+        ui.spinner();
+        ui.label(
+            "Raster previews use 72 ppi edge strips; final output uses the selected resolution.",
+        );
+    } else if state.preview_viewer.is_some() && state.needs_regeneration {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Preview is out of date. Regenerate it to show the current settings.",
+        );
+    }
+    if blocked {
+        ui.colored_label(
+            egui::Color32::RED,
+            "PDF generation is disabled until blocking preflight items are corrected or explicitly accepted.",
+        );
+    }
 }
 
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -67,93 +143,22 @@ fn input_and_preflight(
                 state.options.input_files.push(path);
             }
         }
-        state.needs_regeneration = true;
+        state.invalidate_preview();
         state.plan = None;
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
             options: state.options.clone(),
         });
     }
     if crate::ui_components::FileListEditor::new(&mut state.options.input_files).show(ui) {
-        state.needs_regeneration = true;
+        state.invalidate_preview();
         state.plan = None;
         state.preflight_issues.clear();
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
             options: state.options.clone(),
         });
     }
-    for issue in grouped_preflight_issues(&state.preflight_issues) {
+    for issue in group_preflight_issues(&state.preflight_issues) {
         issue_label(ui, &issue);
-    }
-}
-
-fn grouped_preflight_issues(issues: &[PreflightIssue]) -> Vec<PreflightIssue> {
-    let mut groups: Vec<(pdf_impose::PreflightSeverity, String, Vec<usize>, usize)> = Vec::new();
-    for issue in issues {
-        if let Some((_, _, pages, unscoped_count)) =
-            groups.iter_mut().find(|(severity, message, _, _)| {
-                *severity == issue.severity && *message == issue.message
-            })
-        {
-            if let Some(page) = issue.page {
-                pages.push(page);
-            } else {
-                *unscoped_count += 1;
-            }
-        } else {
-            groups.push((
-                issue.severity,
-                issue.message.clone(),
-                issue.page.into_iter().collect(),
-                usize::from(issue.page.is_none()),
-            ));
-        }
-    }
-
-    groups
-        .into_iter()
-        .map(|(severity, message, mut pages, unscoped_count)| {
-            pages.sort_unstable();
-            pages.dedup();
-            let scope = if pages.len() > 1 {
-                format!("Pages {} ({} pages): ", page_ranges(&pages), pages.len())
-            } else if let Some(page) = pages.first() {
-                format!("Page {page}: ")
-            } else if unscoped_count > 1 {
-                format!("{unscoped_count} occurrences: ")
-            } else {
-                String::new()
-            };
-            PreflightIssue {
-                severity,
-                page: None,
-                message: format!("{scope}{message}"),
-            }
-        })
-        .collect()
-}
-
-fn page_ranges(pages: &[usize]) -> String {
-    let mut ranges = Vec::new();
-    let mut start = pages[0];
-    let mut end = start;
-    for &page in &pages[1..] {
-        if page == end + 1 {
-            end = page;
-        } else {
-            ranges.push(format_page_range(start, end));
-            start = page;
-            end = page;
-        }
-    }
-    ranges.push(format_page_range(start, end));
-    ranges.join(", ")
-}
-
-fn format_page_range(start: usize, end: usize) -> String {
-    if start == end {
-        start.to_string()
-    } else {
-        format!("{start}–{end}")
     }
 }
 
@@ -349,21 +354,45 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         p.bleed.required.right.mm(),
     ];
     let mut changed = false;
-    ui.checkbox(&mut state.bleed_linked, "Link all bleed edges");
-    for (i, name) in ["Top", "Bottom", "Inside", "Outside"].iter().enumerate() {
-        let edge_changed = ui
+    let mut independent = !state.bleed_linked;
+    if ui
+        .checkbox(&mut independent, "Set cut edges independently")
+        .changed()
+    {
+        state.bleed_linked = !independent;
+        if state.bleed_linked {
+            let required = mm.into_iter().fold(0.0, f64::max);
+            mm = [required; 4];
+            changed = true;
+        }
+    }
+    if state.bleed_linked {
+        let mut required = mm.into_iter().fold(0.0, f64::max);
+        if ui
             .add(
-                egui::DragValue::new(&mut mm[i])
-                    .prefix(format!("{name} "))
+                egui::DragValue::new(&mut required)
+                    .prefix("Cut-edge bleed ")
                     .suffix(" mm")
                     .range(0.0..=50.0),
             )
-            .changed();
-        if edge_changed && state.bleed_linked {
-            mm = [mm[i]; 4];
+            .changed()
+        {
+            mm = [required; 4];
+            changed = true;
         }
-        changed |= edge_changed;
+    } else {
+        for (i, name) in ["Top", "Bottom", "Inside", "Outside"].iter().enumerate() {
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut mm[i])
+                        .prefix(format!("{name} cut edge "))
+                        .suffix(" mm")
+                        .range(0.0..=50.0),
+                )
+                .changed();
+        }
     }
+    ui.label("Applied only where an edge is cut. Fold and spine edges always use 0 mm bleed.");
     p.bleed.required = Insets::from_mm(mm[0], mm[1], mm[2], mm[3]);
     changed |= ui
         .checkbox(
@@ -769,9 +798,20 @@ fn marks(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     .fold(0.0, f64::max);
     let m = &mut state.options.production.marks;
     let mut changed = false;
-    changed |= ui.checkbox(&mut m.trim, "Trim marks").changed();
-    changed |= ui.checkbox(&mut m.bleed, "Bleed marks").changed();
-    changed |= ui.checkbox(&mut m.fold, "Fold marks").changed();
+    changed |= ui
+        .checkbox(&mut m.trim, "Trim marks")
+        .on_hover_text("Cut references only; never drawn on fold or spine edges.")
+        .changed();
+    changed |= ui
+        .checkbox(&mut m.bleed, "Bleed boundary marks")
+        .on_hover_text(
+            "Inspection references showing where supplied or synthetic bleed ends. These are not cut lines.",
+        )
+        .changed();
+    changed |= ui
+        .checkbox(&mut m.fold, "Fold marks")
+        .on_hover_text("References for actual planned folds, including the folio spine.")
+        .changed();
     changed |= ui
         .checkbox(&mut m.registration, "Registration marks")
         .changed();
@@ -938,7 +978,7 @@ mod tests {
             })
             .collect();
 
-        let grouped = grouped_preflight_issues(&issues);
+        let grouped = group_preflight_issues(&issues);
 
         assert_eq!(grouped.len(), 1);
         assert_eq!(
@@ -962,6 +1002,6 @@ mod tests {
             },
         ];
 
-        assert_eq!(grouped_preflight_issues(&issues).len(), 2);
+        assert_eq!(group_preflight_issues(&issues).len(), 2);
     }
 }

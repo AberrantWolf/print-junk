@@ -257,6 +257,84 @@ pub struct PreflightIssue {
     pub page: Option<usize>,
     pub message: String,
 }
+
+pub fn group_preflight_issues(issues: &[PreflightIssue]) -> Vec<PreflightIssue> {
+    let mut groups: Vec<(PreflightSeverity, String, Vec<usize>, usize)> = Vec::new();
+    for issue in issues {
+        if let Some((_, _, pages, unscoped_count)) =
+            groups.iter_mut().find(|(severity, message, _, _)| {
+                *severity == issue.severity && *message == issue.message
+            })
+        {
+            if let Some(page) = issue.page {
+                pages.push(page);
+            } else {
+                *unscoped_count += 1;
+            }
+        } else {
+            groups.push((
+                issue.severity,
+                issue.message.clone(),
+                issue.page.into_iter().collect(),
+                usize::from(issue.page.is_none()),
+            ));
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(severity, message, mut pages, unscoped_count)| {
+            pages.sort_unstable();
+            pages.dedup();
+            let scope = if pages.len() > 12 {
+                format!(
+                    "{} pages ({}–{}): ",
+                    pages.len(),
+                    pages[0],
+                    pages[pages.len() - 1]
+                )
+            } else if pages.len() > 1 {
+                format!("Pages {} ({} pages): ", page_ranges(&pages), pages.len())
+            } else if let Some(page) = pages.first() {
+                format!("Page {page}: ")
+            } else if unscoped_count > 1 {
+                format!("{unscoped_count} occurrences: ")
+            } else {
+                String::new()
+            };
+            PreflightIssue {
+                severity,
+                page: None,
+                message: format!("{scope}{message}"),
+            }
+        })
+        .collect()
+}
+
+fn page_ranges(pages: &[usize]) -> String {
+    let mut ranges = Vec::new();
+    let mut start = pages[0];
+    let mut end = start;
+    for &page in &pages[1..] {
+        if page == end + 1 {
+            end = page;
+        } else {
+            ranges.push(format_page_range(start, end));
+            start = page;
+            end = page;
+        }
+    }
+    ranges.push(format_page_range(start, end));
+    ranges.join(", ")
+}
+
+fn format_page_range(start: usize, end: usize) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}–{end}")
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeRole {
     TrimCut,
@@ -908,8 +986,17 @@ fn make_face(
             scale_percent: scale,
             creep,
         });
-        trims.extend(rect_lines(trim));
-        bleeds.extend(rect_lines(bleed));
+        trims.extend(finishing_lines(trim, roles, [true; 4]));
+        bleeds.extend(finishing_lines(
+            bleed,
+            roles,
+            [
+                req.top > Length::ZERO,
+                req.bottom > Length::ZERO,
+                req.left > Length::ZERO,
+                req.right > Length::ZERO,
+            ],
+        ));
     }
     let fold_lines =
         planned_fold_lines(ox, oy, finish, gap, cols, rows, o.binding.uses_signatures());
@@ -1102,12 +1189,27 @@ fn placement_transform(
         (sx * 100.0, sy * 100.0),
     )
 }
-fn rect_lines(r: Rect) -> Vec<(Point, Point)> {
+fn finishing_lines(r: Rect, roles: [EdgeRole; 4], enabled: [bool; 4]) -> Vec<(Point, Point)> {
     let bl = r.min;
     let br = Point::new(r.max.x, r.min.y);
     let tr = r.max;
     let tl = Point::new(r.min.x, r.max.y);
-    vec![(bl, br), (br, tr), (tr, tl), (tl, bl)]
+    let cut =
+        |index| enabled[index] && matches!(roles[index], EdgeRole::TrimCut | EdgeRole::Crossover);
+    let mut lines = Vec::new();
+    if cut(0) {
+        lines.push((tl, tr));
+    }
+    if cut(1) {
+        lines.push((bl, br));
+    }
+    if cut(2) {
+        lines.push((bl, tl));
+    }
+    if cut(3) {
+        lines.push((br, tr));
+    }
+    lines
 }
 fn reserve(o: &ProductionOptions) -> Insets {
     match o.press_margins {
@@ -1215,6 +1317,26 @@ mod tests {
     fn missing_trim_blocks() {
         let p = analyze_imposition(&[doc(false, 0.0)], &ProductionOptions::default()).unwrap();
         assert!(p.has_blocking_errors());
+    }
+
+    #[test]
+    fn large_preflight_groups_do_not_dump_every_page_number() {
+        let issues = (1..=30)
+            .step_by(2)
+            .map(|page| PreflightIssue {
+                severity: PreflightSeverity::Warning,
+                page: Some(page),
+                message: "outside bleed will be repaired".into(),
+            })
+            .collect::<Vec<_>>();
+
+        let grouped = group_preflight_issues(&issues);
+
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(
+            grouped[0].message,
+            "15 pages (1–29): outside bleed will be repaired"
+        );
     }
     #[test]
     fn explicit_trim_with_bleed_passes() {
@@ -1427,6 +1549,8 @@ mod tests {
         let plan = analyze_imposition(&documents, &o).unwrap();
         let page = &plan.printer_pages[0];
         assert_eq!(page.fold_lines.len(), 2);
+        assert_eq!(page.trim_lines.len(), 8);
+        assert_eq!(page.bleed_lines.len(), 8);
         for placement in &page.placements {
             for (index, role) in placement.edge_roles.iter().enumerate() {
                 if matches!(role, EdgeRole::Fold | EdgeRole::Spine) {

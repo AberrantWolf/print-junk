@@ -1,7 +1,8 @@
 use lopdf::Document;
 use pdf_async_runtime::{ImpositionJobOptions, PdfUpdate};
 use pdf_impose::{
-    OutputRole, PlannedOutput, analyze_imposition, load_multiple_pdfs, render_imposition,
+    BleedRepair, OutputRole, PlannedOutput, RasterResolution, analyze_imposition,
+    load_multiple_pdfs, render_imposition,
 };
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -62,6 +63,22 @@ pub async fn handle_load(input_path: PathBuf, update_tx: &mpsc::UnboundedSender<
 
 pub async fn handle_generate_preview(
     options: ImpositionJobOptions,
+    revision: u64,
+    doc_store: &mut ImposeDocStore,
+    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+) {
+    let _ = update_tx.send(PdfUpdate::Progress {
+        operation: "Generating imposition preview".into(),
+        current: 0,
+        total: 1,
+    });
+    handle_generate_preview_inner(options, revision, doc_store, update_tx).await;
+    let _ = update_tx.send(PdfUpdate::ImposePreviewFinished { revision });
+}
+
+async fn handle_generate_preview_inner(
+    options: ImpositionJobOptions,
+    revision: u64,
     doc_store: &mut ImposeDocStore,
     update_tx: &mpsc::UnboundedSender<PdfUpdate>,
 ) {
@@ -111,6 +128,12 @@ pub async fn handle_generate_preview(
     }
     let render_documents = documents.to_vec();
     let mut render_plan = plan.clone();
+    if matches!(
+        render_plan.options.bleed.repair,
+        BleedRepair::RasterMirror | BleedRepair::RasterRepeatEdge
+    ) {
+        render_plan.options.bleed.raster_resolution = RasterResolution(72);
+    }
     render_plan.outputs = vec![PlannedOutput {
         role: OutputRole::Interleaved,
         printer_pages: (0..render_plan.printer_pages.len()).collect(),
@@ -151,6 +174,7 @@ pub async fn handle_generate_preview(
     let _ = update_tx.send(PdfUpdate::ImposePreviewGenerated {
         pdf_bytes,
         page_count,
+        revision,
     });
 }
 

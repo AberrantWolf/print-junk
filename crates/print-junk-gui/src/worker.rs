@@ -55,15 +55,20 @@ async fn process_command(
         PdfCommand::ImposeLoad { input_path } => {
             handlers::impose::handle_load(input_path, update_tx).await;
         }
-        PdfCommand::ImposeGeneratePreview { mut options } => {
+        PdfCommand::ImposeGeneratePreview {
+            mut options,
+            mut revision,
+        } => {
             // Drain any queued preview commands, keeping only the most recent
             while let Ok(next_cmd) = command_rx.try_recv() {
                 if let PdfCommand::ImposeGeneratePreview {
                     options: new_options,
+                    revision: new_revision,
                 } = next_cmd
                 {
                     log::debug!("Discarding queued preview generation, using newer request");
                     options = new_options;
+                    revision = new_revision;
                 } else {
                     // Non-preview command found, need to process it next
                     // Since we can't put it back, process it now before the preview
@@ -80,7 +85,13 @@ async fn process_command(
             }
 
             // Process the most recent preview
-            handlers::impose::handle_generate_preview(options, impose_doc_store, update_tx).await;
+            handlers::impose::handle_generate_preview(
+                options,
+                revision,
+                impose_doc_store,
+                update_tx,
+            )
+            .await;
         }
         PdfCommand::ImposeGenerate {
             options,
