@@ -7,7 +7,7 @@ use pdf_async_runtime::{PdfCommand, PreflightIssue};
 use pdf_impose::{
     BindingType, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis, MarkOffset,
     OutputPlan, PageAlignment, PageArrangement, PageGap, PressMargins, Rotation, ScalingPolicy,
-    group_preflight_issues,
+    group_preflight_issues, summarize_pages,
 };
 use pdf_units::{Insets, Length, Orientation, PaperSize, Size};
 use tokio::sync::mpsc;
@@ -872,54 +872,75 @@ fn statistics(ui: &mut egui::Ui, state: &ImposeState) {
     if let Some(plan) = &state.plan {
         let s = &plan.statistics;
         ui.label(format!(
-            "{} source pages · {} physical sheets · {} printer pages",
-            s.source_pages, s.physical_sheets, s.printer_pages
+            "{} source pages · {} physical sheets · {} printer pages{}",
+            s.source_pages,
+            s.physical_sheets,
+            s.printer_pages,
+            s.signatures
+                .map_or_else(String::new, |count| format!(" · {count} signatures"))
         ));
-        ui.label(format!(
-            "{} blanks · max creep {:.2} mm",
-            s.blank_pages,
-            s.maximum_creep.mm()
-        ));
+        if s.blank_pages > 0 {
+            ui.label(format!("{} blank pages", s.blank_pages));
+        }
+        if s.maximum_creep > Length::ZERO {
+            ui.label(format!("Maximum creep: {:.2} mm", s.maximum_creep.mm()));
+        }
         ui.label(format!(
             "Effective finish: {:.2} × {:.2} mm",
             plan.finish_size.width.mm(),
             plan.finish_size.height.mm()
         ));
         ui.label(format!("Page gap: {:.2} mm", plan.effective_gap.mm()));
-        ui.label(format!(
-            "Media clearance T {:.2} / B {:.2} / L {:.2} / R {:.2} mm",
-            plan.media_clearance.top.mm(),
-            plan.media_clearance.bottom.mm(),
-            plan.media_clearance.left.mm(),
-            plan.media_clearance.right.mm()
-        ));
-        let synthetic_edges = plan
-            .printer_pages
-            .iter()
-            .flat_map(|page| &page.placements)
-            .filter(|placement| placement.source_page.is_some())
-            .flat_map(|placement| placement.synthetic_bleed_edges)
-            .filter(|edge| *edge)
-            .count();
-        let scale = plan
-            .printer_pages
-            .iter()
-            .flat_map(|page| &page.placements)
-            .find(|placement| placement.source_page.is_some())
-            .map_or((100.0, 100.0), |placement| placement.scale_percent);
-        ui.label(format!(
-            "Scale: {:.2}% × {:.2}% · {synthetic_edges} synthetic bleed edges",
-            scale.0, scale.1
-        ));
-        for source in &plan.sources {
+        let clearance = plan.media_clearance;
+        if displayed_length_matches(clearance.top, clearance.bottom)
+            && displayed_length_matches(clearance.left, clearance.right)
+        {
+            if displayed_length_matches(clearance.top, clearance.left) {
+                ui.label(format!("Media clearance: {:.2} mm", clearance.top.mm()));
+            } else {
+                ui.label(format!(
+                    "Media clearance: {:.2} mm horizontal · {:.2} mm vertical",
+                    clearance.left.mm(),
+                    clearance.top.mm()
+                ));
+            }
+        } else {
             ui.label(format!(
-                "Page {} supplied bleed T {:.2} / B {:.2} / I {:.2} / O {:.2} mm ({:?} BleedBox)",
-                source.geometry.page_number,
-                source.available_bleed.top.mm(),
-                source.available_bleed.bottom.mm(),
-                source.available_bleed.left.mm(),
-                source.available_bleed.right.mm(),
-                source.geometry.bleed_box.origin
+                "Media clearance T {:.2} / B {:.2} / L {:.2} / R {:.2} mm",
+                clearance.top.mm(),
+                clearance.bottom.mm(),
+                clearance.left.mm(),
+                clearance.right.mm()
+            ));
+        }
+        if s.scale.minimum == s.scale.maximum {
+            ui.label(format!(
+                "Scale: {:.2}% × {:.2}%",
+                s.scale.minimum.0, s.scale.minimum.1
+            ));
+        } else {
+            ui.label(format!(
+                "Scale range: {:.2}%–{:.2}% × {:.2}%–{:.2}%",
+                s.scale.minimum.0, s.scale.maximum.0, s.scale.minimum.1, s.scale.maximum.1
+            ));
+        }
+        ui.label(format!(
+            "Synthetic bleed: {} pages · {} edges",
+            s.synthetic_bleed_pages, s.synthetic_bleed_edges
+        ));
+        for group in &s.source_bleed {
+            let origin = if group.explicit_bleed_box {
+                "explicit BleedBox"
+            } else {
+                "defaulted BleedBox"
+            };
+            ui.label(format!(
+                "{}: supplied bleed T {:.2} / B {:.2} / L {:.2} / R {:.2} mm ({origin})",
+                summarize_pages(&group.pages, s.source_pages),
+                group.available.top.mm(),
+                group.available.bottom.mm(),
+                group.available.left.mm(),
+                group.available.right.mm()
             ));
         }
         let outputs = match state.options.production.output {
@@ -931,6 +952,11 @@ fn statistics(ui: &mut egui::Ui, state: &ImposeState) {
         ui.label("Add a source PDF to run preflight.");
     }
 }
+
+fn displayed_length_matches(a: Length, b: Length) -> bool {
+    (a.mm() - b.mm()).abs() < 0.005
+}
+
 fn show_preview(
     ui: &mut egui::Ui,
     state: &mut ImposeState,

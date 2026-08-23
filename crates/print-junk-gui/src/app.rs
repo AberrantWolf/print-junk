@@ -557,7 +557,7 @@ impl eframe::App for PrintJunkApp {
                 }
                 PdfUpdate::ImposePlanAnalyzed { plan } => {
                     self.impose_state.preflight_issues.clone_from(&plan.issues);
-                    self.impose_state.plan = Some(plan);
+                    self.impose_state.plan = Some(*plan);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetPreviewGenerated {

@@ -194,7 +194,7 @@ pub enum PdfUpdate {
         options: ImpositionJobOptions,
     },
     ImposePlanAnalyzed {
-        plan: ImpositionPlan,
+        plan: Box<ImpositionPlan>,
     },
     Error {
         message: String,

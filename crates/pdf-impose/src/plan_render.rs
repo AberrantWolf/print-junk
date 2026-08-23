@@ -27,6 +27,9 @@ struct RasterRepairForm {
     pixel_height: f64,
 }
 
+#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
+const RASTER_STITCH_OVERLAP_POINTS: f64 = 2.0;
+
 /// Render exactly the already-validated geometry in `plan`; no layout is recalculated here.
 pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<ImpositionOutput> {
     if plan.has_blocking_errors() {
@@ -78,12 +81,19 @@ pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<
                 };
                 let name = format!("P{index}");
                 xobjects.set(name.as_bytes(), Object::Reference(form));
-                let vector_repair = if plan.options.bleed.repair == BleedRepair::VectorMirror {
-                    BleedRepair::VectorMirror
-                } else {
-                    BleedRepair::None
-                };
-                content.push_str(&placement_commands(&name, placement, vector_repair));
+                // Vector repair is an underlay so the source clip is composited
+                // against reflected artwork rather than white media.
+                if plan.options.bleed.repair == BleedRepair::VectorMirror
+                    && placement.synthetic_bleed_edges.contains(&true)
+                {
+                    content.push_str(&vector_mirror_commands(
+                        &name,
+                        placement,
+                        placement.source_reference_rect,
+                        source_placement_transform(placement),
+                    ));
+                }
+                let mut raster_repair = String::new();
                 if matches!(
                     plan.options.bleed.repair,
                     BleedRepair::RasterMirror | BleedRepair::RasterRepeatEdge
@@ -126,9 +136,14 @@ pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<
                                     raster_form.pixel_height,
                                 )
                             };
-                        content.push_str(&repair_commands);
+                        raster_repair.push_str(&repair_commands);
                     }
                 }
+                content.push_str(&placement_commands(&name, placement));
+                // Raster modes sample a fully interior edge and overlay a narrow
+                // strip at trim, covering pale antialiasing when artwork ends
+                // exactly at the finished-page boundary.
+                content.push_str(&raster_repair);
             }
             content.push_str(&mark_commands(planned, &plan.options.marks));
             let page_id = add_page(
@@ -151,7 +166,7 @@ pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<
     Ok(ImpositionOutput { documents })
 }
 
-fn placement_commands(name: &str, p: &PlannedPlacement, repair: BleedRepair) -> String {
+fn placement_commands(name: &str, p: &PlannedPlacement) -> String {
     let mut out = String::new();
     let clip = p.clip_rect;
     let placed = source_placement_transform(p);
@@ -169,14 +184,6 @@ fn placement_commands(name: &str, p: &PlannedPlacement, repair: BleedRepair) -> 
         p.source_bleed_rect.height().points(),
         name
     );
-    if repair == BleedRepair::VectorMirror && p.synthetic_bleed_edges.contains(&true) {
-        out.push_str(&vector_mirror_commands(
-            name,
-            p,
-            p.source_reference_rect,
-            placed,
-        ));
-    }
     out
 }
 fn source_placement_transform(p: &PlannedPlacement) -> AffineTransform {
@@ -251,6 +258,14 @@ fn create_raster_form(
                 .clamp(1, finish_pixel_height),
         )
     };
+    // Sample one pixel inside the finished page. Artwork that terminates at trim
+    // can leave its boundary pixel blended with white by the source renderer.
+    let maximum_x_start = finish_right.saturating_sub(band_x);
+    let maximum_y_start = finish_bottom.saturating_sub(band_y);
+    let left_sample_x = finish_left.saturating_add(1).min(maximum_x_start);
+    let right_sample_x = maximum_x_start.saturating_sub(1).max(finish_left);
+    let top_sample_y = finish_top.saturating_add(1).min(maximum_y_start);
+    let bottom_sample_y = maximum_y_start.saturating_sub(1).max(finish_top);
 
     let mut resources = Dictionary::new();
     let mut xobjects = Dictionary::new();
@@ -260,7 +275,7 @@ fn create_raster_form(
         let id = add_raster_band(
             output,
             &image,
-            finish_left,
+            left_sample_x,
             finish_top,
             band_x,
             finish_pixel_height,
@@ -279,7 +294,7 @@ fn create_raster_form(
         let id = add_raster_band(
             output,
             &image,
-            finish_right.saturating_sub(band_x),
+            right_sample_x,
             finish_top,
             band_x,
             finish_pixel_height,
@@ -300,7 +315,7 @@ fn create_raster_form(
             output,
             &image,
             finish_left,
-            finish_top,
+            top_sample_y,
             finish_pixel_width,
             band_y,
         )?;
@@ -320,7 +335,7 @@ fn create_raster_form(
             output,
             &image,
             finish_left,
-            finish_bottom.saturating_sub(band_y),
+            bottom_sample_y,
             finish_pixel_width,
             band_y,
         )?;
@@ -332,6 +347,77 @@ fn create_raster_form(
             pixel_height * f64::from(band_y),
             finish.min.x.points(),
             finish.min.y.points()
+        );
+    }
+    // Dedicated corner samples are painted after the edge bands. Reusing only
+    // horizontal and vertical bands for a doubly transformed corner leaves two
+    // independently clipped images meeting at the trim axes, which can expose
+    // renderer stitching lines. Repeat-edge corners become one nearest-corner
+    // pixel; mirror corners retain a small two-dimensional source patch.
+    if left && bottom {
+        let id = add_raster_band(
+            output,
+            &image,
+            left_sample_x,
+            bottom_sample_y,
+            band_x,
+            band_y,
+        )?;
+        xobjects.set("BottomLeft", Object::Reference(id));
+        let _ = writeln!(
+            content,
+            "q {} 0 0 {} {} {} cm /BottomLeft Do Q",
+            pixel_width * f64::from(band_x),
+            pixel_height * f64::from(band_y),
+            finish.min.x.points(),
+            finish.min.y.points()
+        );
+    }
+    if right && bottom {
+        let id = add_raster_band(
+            output,
+            &image,
+            right_sample_x,
+            bottom_sample_y,
+            band_x,
+            band_y,
+        )?;
+        let width = pixel_width * f64::from(band_x);
+        xobjects.set("BottomRight", Object::Reference(id));
+        let _ = writeln!(
+            content,
+            "q {} 0 0 {} {} {} cm /BottomRight Do Q",
+            width,
+            pixel_height * f64::from(band_y),
+            finish.max.x.points() - width,
+            finish.min.y.points()
+        );
+    }
+    if left && top {
+        let id = add_raster_band(output, &image, left_sample_x, top_sample_y, band_x, band_y)?;
+        let height = pixel_height * f64::from(band_y);
+        xobjects.set("TopLeft", Object::Reference(id));
+        let _ = writeln!(
+            content,
+            "q {} 0 0 {} {} {} cm /TopLeft Do Q",
+            pixel_width * f64::from(band_x),
+            height,
+            finish.min.x.points(),
+            finish.max.y.points() - height
+        );
+    }
+    if right && top {
+        let id = add_raster_band(output, &image, right_sample_x, top_sample_y, band_x, band_y)?;
+        let width = pixel_width * f64::from(band_x);
+        let height = pixel_height * f64::from(band_y);
+        xobjects.set("TopRight", Object::Reference(id));
+        let _ = writeln!(
+            content,
+            "q {} 0 0 {} {} {} cm /TopRight Do Q",
+            width,
+            height,
+            finish.max.x.points() - width,
+            finish.max.y.points() - height
         );
     }
     resources.set("XObject", xobjects);
@@ -411,8 +497,12 @@ fn raster_repeat_commands(
     // Exact abutments between independently painted PDF XObjects can otherwise
     // expose a light stitching line in renderers, even though their coordinates
     // meet mathematically.
-    let overlap_x = pixel_x * sx;
-    let overlap_y = pixel_y * sy;
+    // A source raster pixel at production resolution is much smaller than a
+    // preview/display pixel (300 ppi is only 0.24 pt). Keep a device-independent
+    // PDF-space overlap so low-resolution renderers cannot collapse the repair
+    // overlay and expose the source artwork's antialiased boundary.
+    let overlap_x = (pixel_x * sx).max(RASTER_STITCH_OVERLAP_POINTS);
+    let overlap_y = (pixel_y * sy).max(RASTER_STITCH_OVERLAP_POINTS);
     let left_extent = left + overlap_x;
     let right_extent = right + overlap_x;
     let bottom_extent = bottom + overlap_y;
@@ -423,7 +513,7 @@ fn raster_repeat_commands(
             0.0,
             0.0,
             1.0,
-            source.min.x.points() * (1.0 + left_extent / (pixel_x * sx)) + pixel_x,
+            source.min.x.points() * (1.0 + left_extent / (pixel_x * sx)) + overlap_x / sx,
             0.0,
         ),
         AffineTransform::new(
@@ -431,7 +521,7 @@ fn raster_repeat_commands(
             0.0,
             0.0,
             1.0,
-            source.max.x.points() * (1.0 + right_extent / (pixel_x * sx)) - pixel_x,
+            source.max.x.points() * (1.0 + right_extent / (pixel_x * sx)) - overlap_x / sx,
             0.0,
         ),
     ];
@@ -442,7 +532,7 @@ fn raster_repeat_commands(
             0.0,
             -bottom_extent / (pixel_y * sy),
             0.0,
-            source.min.y.points() * (1.0 + bottom_extent / (pixel_y * sy)) + pixel_y,
+            source.min.y.points() * (1.0 + bottom_extent / (pixel_y * sy)) + overlap_y / sy,
         ),
         AffineTransform::new(
             1.0,
@@ -450,7 +540,7 @@ fn raster_repeat_commands(
             0.0,
             -top_extent / (pixel_y * sy),
             0.0,
-            source.max.y.points() * (1.0 + top_extent / (pixel_y * sy)) - pixel_y,
+            source.max.y.points() * (1.0 + top_extent / (pixel_y * sy)) - overlap_y / sy,
         ),
     ];
     let clips = [
@@ -1115,7 +1205,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!((first_clip_width - 3.24).abs() < 0.001);
+        assert!((first_clip_width - 5.0).abs() < 0.001);
     }
 
     #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
@@ -1161,7 +1251,18 @@ mod tests {
                     == Some(b"Image".as_slice())
             })
             .collect::<Vec<_>>();
-        assert!(!images.is_empty());
+        assert_eq!(images.len(), 5, "three cut edges and two cut-edge corners");
+        assert_eq!(
+            images
+                .iter()
+                .filter(|image| {
+                    image.dict.get(b"Width").unwrap().as_i64().unwrap() <= 128
+                        && image.dict.get(b"Height").unwrap().as_i64().unwrap() <= 128
+                })
+                .count(),
+            2,
+            "corner repairs must use dedicated two-dimensional samples"
+        );
         assert!(images.iter().all(
             |image| image.dict.get(b"ColorSpace").unwrap().as_name().unwrap() == b"DeviceRGB"
         ));
@@ -1180,14 +1281,14 @@ mod tests {
         let pages = source.new_object_id();
         let content = source.add_object(Stream::new(
             Dictionary::new(),
-            b"0.1 0.7 0.7 rg 0 0 419.53 595.28 re f".to_vec(),
+            b"0.1 0.7 0.7 rg 10 10 419.53 595.28 re f".to_vec(),
         ));
         let page = source.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages,
-            "MediaBox" => vec![0.into(), 0.into(), 419.53.into(), 595.28.into()],
-            "CropBox" => vec![0.into(), 0.into(), 419.53.into(), 595.28.into()],
-            "TrimBox" => vec![0.into(), 0.into(), 419.53.into(), 595.28.into()],
+            "MediaBox" => vec![0.into(), 0.into(), 439.53.into(), 615.28.into()],
+            "CropBox" => vec![10.into(), 10.into(), 429.53.into(), 605.28.into()],
+            "TrimBox" => vec![10.into(), 10.into(), 429.53.into(), 605.28.into()],
             "Resources" => Dictionary::new(),
             "Contents" => content,
         });
@@ -1277,6 +1378,22 @@ mod tests {
             assert!(
                 pixel[1] > 100 && pixel[2] > 100 && pixel[0] < 150,
                 "unexpected light seam pixel at {offset_mm} mm: {pixel:?}"
+            );
+        }
+        let (preview, _) = junk_libs_platen::render_page_bitmap_from_bytes(&bytes, 0, 1.0).unwrap();
+        let seam_row = ((sheet_height - placement.trim_rect.max.y.points()).round() as u32)
+            .min(preview.height() - 1);
+        let start_x = (placement.trim_rect.min.x + Length::from_mm(5.0))
+            .points()
+            .round() as u32;
+        let end_x = (placement.trim_rect.max.x - Length::from_mm(5.0))
+            .points()
+            .round() as u32;
+        for x in start_x..end_x {
+            let pixel = preview.get_pixel(x.min(preview.width() - 1), seam_row);
+            assert!(
+                pixel[1] > 100 && pixel[2] > 100 && pixel[0] < 150,
+                "low-resolution trim/repair join exposed a light seam at x={x}: {pixel:?}"
             );
         }
         let outside_x = if placement.synthetic_bleed_edges[2] {

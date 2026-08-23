@@ -122,7 +122,9 @@ async fn handle_generate_preview_inner(
             return;
         }
     };
-    let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed { plan: plan.clone() });
+    let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed {
+        plan: Box::new(plan.clone()),
+    });
     if plan.has_blocking_errors() {
         return;
     }
@@ -235,7 +237,9 @@ pub async fn handle_generate(
             return;
         }
     };
-    let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed { plan: plan.clone() });
+    let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed {
+        plan: Box::new(plan.clone()),
+    });
     if plan.has_blocking_errors() {
         return;
     }
@@ -323,7 +327,9 @@ pub async fn handle_calculate_stats(
     let production = options.production.clone();
     match tokio::task::spawn_blocking(move || analyze_imposition(&documents, &production)).await {
         Ok(Ok(plan)) => {
-            let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed { plan });
+            let _ = update_tx.send(PdfUpdate::ImposePlanAnalyzed {
+                plan: Box::new(plan),
+            });
         }
         Ok(Err(e)) => {
             let _ = update_tx.send(PdfUpdate::Error {

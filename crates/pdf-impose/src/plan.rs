@@ -401,6 +401,18 @@ pub struct PlannedOutput {
     pub filename_suffix: &'static str,
 }
 #[derive(Debug, Clone, PartialEq)]
+pub struct PageScaleStatistics {
+    pub minimum: (f64, f64),
+    pub maximum: (f64, f64),
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceBleedStatistics {
+    /// One-based page numbers in the combined source job.
+    pub pages: Vec<usize>,
+    pub available: Insets,
+    pub explicit_bleed_box: bool,
+}
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlanStatistics {
     pub source_pages: usize,
     pub blank_pages: usize,
@@ -408,6 +420,10 @@ pub struct PlanStatistics {
     pub printer_pages: usize,
     pub signatures: Option<usize>,
     pub maximum_creep: Length,
+    pub scale: PageScaleStatistics,
+    pub synthetic_bleed_pages: usize,
+    pub synthetic_bleed_edges: usize,
+    pub source_bleed: Vec<SourceBleedStatistics>,
 }
 #[derive(Debug, Clone)]
 pub struct ImpositionPlan {
@@ -544,14 +560,14 @@ pub fn analyze_imposition(
     }
     let outputs = plan_outputs(options.output, &printer_pages);
     let maximum_creep = total_creep(options);
-    let statistics = PlanStatistics {
-        source_pages: sources.len(),
+    let statistics = plan_statistics(
+        &sources,
+        &printer_pages,
+        &physical_sheets,
         blank_pages,
-        physical_sheets: physical_sheets.len(),
-        printer_pages: printer_pages.len(),
         signatures,
         maximum_creep,
-    };
+    );
     Ok(ImpositionPlan {
         options: options.clone(),
         sources,
@@ -564,6 +580,105 @@ pub fn analyze_imposition(
         issues,
         statistics,
     })
+}
+
+fn plan_statistics(
+    sources: &[PlannedSourcePage],
+    printer_pages: &[PlannedPrinterPage],
+    physical_sheets: &[PlannedPhysicalSheet],
+    blank_pages: usize,
+    signatures: Option<usize>,
+    maximum_creep: Length,
+) -> PlanStatistics {
+    let mut minimum_scale = (f64::INFINITY, f64::INFINITY);
+    let mut maximum_scale = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut synthetic_pages = vec![false; sources.len()];
+    let mut synthetic_bleed_edges = 0;
+    for placement in printer_pages
+        .iter()
+        .flat_map(|printer_page| &printer_page.placements)
+    {
+        let Some(source_page) = placement.source_page else {
+            continue;
+        };
+        minimum_scale.0 = minimum_scale.0.min(placement.scale_percent.0);
+        minimum_scale.1 = minimum_scale.1.min(placement.scale_percent.1);
+        maximum_scale.0 = maximum_scale.0.max(placement.scale_percent.0);
+        maximum_scale.1 = maximum_scale.1.max(placement.scale_percent.1);
+        let repaired_edges = placement
+            .synthetic_bleed_edges
+            .iter()
+            .filter(|enabled| **enabled)
+            .count();
+        synthetic_bleed_edges += repaired_edges;
+        synthetic_pages[source_page] |= repaired_edges > 0;
+    }
+    if !minimum_scale.0.is_finite() {
+        minimum_scale = (100.0, 100.0);
+        maximum_scale = minimum_scale;
+    }
+
+    let mut source_bleed: Vec<SourceBleedStatistics> = Vec::new();
+    for (source_index, source) in sources.iter().enumerate() {
+        if let Some(group) = source_bleed.iter_mut().find(|group| {
+            group.explicit_bleed_box == (source.geometry.bleed_box.origin == BoxOrigin::Explicit)
+                && displayed_insets_match(group.available, source.available_bleed)
+        }) {
+            group.pages.push(source_index + 1);
+        } else {
+            source_bleed.push(SourceBleedStatistics {
+                pages: vec![source_index + 1],
+                available: source.available_bleed,
+                explicit_bleed_box: source.geometry.bleed_box.origin == BoxOrigin::Explicit,
+            });
+        }
+    }
+
+    PlanStatistics {
+        source_pages: sources.len(),
+        blank_pages,
+        physical_sheets: physical_sheets.len(),
+        printer_pages: printer_pages.len(),
+        signatures,
+        maximum_creep,
+        scale: PageScaleStatistics {
+            minimum: minimum_scale,
+            maximum: maximum_scale,
+        },
+        synthetic_bleed_pages: synthetic_pages
+            .into_iter()
+            .filter(|repaired| *repaired)
+            .count(),
+        synthetic_bleed_edges,
+        source_bleed,
+    }
+}
+
+fn displayed_insets_match(a: Insets, b: Insets) -> bool {
+    const DISPLAY_TOLERANCE_MM: f64 = 0.005;
+    (a.top.mm() - b.top.mm()).abs() < DISPLAY_TOLERANCE_MM
+        && (a.bottom.mm() - b.bottom.mm()).abs() < DISPLAY_TOLERANCE_MM
+        && (a.left.mm() - b.left.mm()).abs() < DISPLAY_TOLERANCE_MM
+        && (a.right.mm() - b.right.mm()).abs() < DISPLAY_TOLERANCE_MM
+}
+
+pub fn summarize_pages(pages: &[usize], total_pages: usize) -> String {
+    if pages.is_empty() {
+        "No pages".into()
+    } else if pages.len() == total_pages && pages.iter().copied().eq(1..=total_pages) {
+        format!("All {total_pages} pages")
+    } else if pages.len() > 12 {
+        format!(
+            "{} pages ({}–{})",
+            pages.len(),
+            pages[0],
+            pages[pages.len() - 1]
+        )
+    } else if pages.len() == 1 {
+        format!("Page {}", pages[0])
+    } else {
+        format!("Pages {}", page_ranges(pages))
+    }
 }
 
 fn validate_options(o: &ProductionOptions) -> Result<()> {
@@ -1336,6 +1451,31 @@ mod tests {
         assert_eq!(
             grouped[0].message,
             "15 pages (1–29): outside bleed will be repaired"
+        );
+    }
+
+    #[test]
+    fn statistics_consolidate_identical_source_bleed() {
+        let mut options = ProductionOptions {
+            finish_size: FinishSizeBasis::MediaBoxOverride,
+            ..ProductionOptions::default()
+        };
+        options.bleed.repair = BleedRepair::VectorMirror;
+        options.bleed.accept_insufficient = true;
+        let documents = (0..30).map(|_| doc(false, 0.0)).collect::<Vec<_>>();
+
+        let plan = analyze_imposition(&documents, &options).unwrap();
+
+        assert_eq!(plan.statistics.source_bleed.len(), 1);
+        assert_eq!(
+            plan.statistics.source_bleed[0].pages,
+            (1..=30).collect::<Vec<_>>()
+        );
+        assert_eq!(plan.statistics.synthetic_bleed_pages, 30);
+        assert_eq!(plan.statistics.synthetic_bleed_edges, 90);
+        assert_eq!(
+            summarize_pages(&(1..=30).collect::<Vec<_>>(), 30),
+            "All 30 pages"
         );
     }
     #[test]
