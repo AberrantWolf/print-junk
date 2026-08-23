@@ -8,7 +8,7 @@ use pdf_impose::{
     BindingType, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis, MarkOffset,
     OutputPlan, PageAlignment, PageArrangement, PageGap, PressMargins, Rotation, ScalingPolicy,
 };
-use pdf_units::{Insets, Length, Size};
+use pdf_units::{Insets, Length, Orientation, PaperSize, Size};
 use tokio::sync::mpsc;
 
 pub fn show_impose(
@@ -75,10 +75,82 @@ fn input_and_preflight(
             options: state.options.clone(),
         });
     }
-    for issue in &state.preflight_issues {
-        issue_label(ui, issue);
+    for issue in grouped_preflight_issues(&state.preflight_issues) {
+        issue_label(ui, &issue);
     }
 }
+
+fn grouped_preflight_issues(issues: &[PreflightIssue]) -> Vec<PreflightIssue> {
+    let mut groups: Vec<(pdf_impose::PreflightSeverity, String, Vec<usize>, usize)> = Vec::new();
+    for issue in issues {
+        if let Some((_, _, pages, unscoped_count)) =
+            groups.iter_mut().find(|(severity, message, _, _)| {
+                *severity == issue.severity && *message == issue.message
+            })
+        {
+            if let Some(page) = issue.page {
+                pages.push(page);
+            } else {
+                *unscoped_count += 1;
+            }
+        } else {
+            groups.push((
+                issue.severity,
+                issue.message.clone(),
+                issue.page.into_iter().collect(),
+                usize::from(issue.page.is_none()),
+            ));
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(severity, message, mut pages, unscoped_count)| {
+            pages.sort_unstable();
+            pages.dedup();
+            let scope = if pages.len() > 1 {
+                format!("Pages {} ({} pages): ", page_ranges(&pages), pages.len())
+            } else if let Some(page) = pages.first() {
+                format!("Page {page}: ")
+            } else if unscoped_count > 1 {
+                format!("{unscoped_count} occurrences: ")
+            } else {
+                String::new()
+            };
+            PreflightIssue {
+                severity,
+                page: None,
+                message: format!("{scope}{message}"),
+            }
+        })
+        .collect()
+}
+
+fn page_ranges(pages: &[usize]) -> String {
+    let mut ranges = Vec::new();
+    let mut start = pages[0];
+    let mut end = start;
+    for &page in &pages[1..] {
+        if page == end + 1 {
+            end = page;
+        } else {
+            ranges.push(format_page_range(start, end));
+            start = page;
+            end = page;
+        }
+    }
+    ranges.push(format_page_range(start, end));
+    ranges.join(", ")
+}
+
+fn format_page_range(start: usize, end: usize) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}–{end}")
+    }
+}
+
 fn issue_label(ui: &mut egui::Ui, issue: &PreflightIssue) {
     let color = match issue.severity {
         pdf_impose::PreflightSeverity::Blocking => egui::Color32::RED,
@@ -362,25 +434,12 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
 }
 
 fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
+    let mut changed = press_sheet_controls(
+        ui,
+        &mut state.options.production.press_sheet,
+        &mut state.press_sheet_custom,
+    );
     let p = &mut state.options.production;
-    let mut changed = false;
-    let mut w = p.press_sheet.width.mm();
-    let mut h = p.press_sheet.height.mm();
-    changed |= ui
-        .add(
-            egui::DragValue::new(&mut w)
-                .prefix("Press width ")
-                .suffix(" mm"),
-        )
-        .changed();
-    changed |= ui
-        .add(
-            egui::DragValue::new(&mut h)
-                .prefix("Press height ")
-                .suffix(" mm"),
-        )
-        .changed();
-    p.press_sheet = Size::from_mm(w, h);
     let mut automatic = matches!(p.press_margins, PressMargins::Automatic);
     changed |= ui
         .checkbox(
@@ -464,6 +523,111 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
                 .changed();
         });
     changed
+}
+
+fn press_sheet_controls(ui: &mut egui::Ui, size: &mut Size, custom_mode: &mut bool) -> bool {
+    let (inferred_paper, mut orientation) = infer_press_sheet(*size);
+    if matches!(inferred_paper, PaperSize::Custom { .. }) {
+        *custom_mode = true;
+    }
+    let mut paper = if *custom_mode {
+        PaperSize::Custom {
+            width_mm: size.width.mm() as f32,
+            height_mm: size.height.mm() as f32,
+        }
+    } else {
+        inferred_paper
+    };
+    let original_paper = paper;
+    let original_orientation = orientation;
+    let custom = PaperSize::Custom {
+        width_mm: size.width.mm() as f32,
+        height_mm: size.height.mm() as f32,
+    };
+    egui::ComboBox::from_label("Press sheet")
+        .selected_text(paper_name(paper))
+        .show_ui(ui, |ui| {
+            for (value, label) in crate::ui_components::STANDARD_PAPER_SIZES {
+                ui.selectable_value(&mut paper, value, label);
+            }
+            ui.selectable_value(&mut paper, custom, "Custom");
+        });
+    if paper != original_paper {
+        *custom_mode = matches!(paper, PaperSize::Custom { .. });
+    }
+    let mut changed = paper != original_paper;
+    if matches!(paper, PaperSize::Custom { .. }) {
+        let mut width = size.width.mm();
+        let mut height = size.height.mm();
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut width)
+                    .prefix("Custom width ")
+                    .suffix(" mm")
+                    .range(1.0..=5_000.0),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::DragValue::new(&mut height)
+                    .prefix("Custom height ")
+                    .suffix(" mm")
+                    .range(1.0..=5_000.0),
+            )
+            .changed();
+        *size = Size::from_mm(width, height);
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Orientation");
+            ui.selectable_value(&mut orientation, Orientation::Portrait, "Portrait");
+            ui.selectable_value(&mut orientation, Orientation::Landscape, "Landscape");
+        });
+        if paper != original_paper || orientation != original_orientation {
+            let (width, height) = paper.dimensions_with_orientation(orientation);
+            *size = Size::from_mm(f64::from(width), f64::from(height));
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn infer_press_sheet(size: Size) -> (PaperSize, Orientation) {
+    const TOLERANCE_MM: f64 = 0.05;
+    for (paper, _) in crate::ui_components::STANDARD_PAPER_SIZES {
+        let (portrait_width, portrait_height) = paper.dimensions_mm();
+        for orientation in [Orientation::Portrait, Orientation::Landscape] {
+            let (width, height) = match orientation {
+                Orientation::Portrait => (portrait_width, portrait_height),
+                Orientation::Landscape => (portrait_height, portrait_width),
+            };
+            if (size.width.mm() - f64::from(width)).abs() <= TOLERANCE_MM
+                && (size.height.mm() - f64::from(height)).abs() <= TOLERANCE_MM
+            {
+                return (paper, orientation);
+            }
+        }
+    }
+    (
+        PaperSize::Custom {
+            width_mm: size.width.mm() as f32,
+            height_mm: size.height.mm() as f32,
+        },
+        Orientation::Portrait,
+    )
+}
+
+fn paper_name(paper: PaperSize) -> &'static str {
+    match paper {
+        PaperSize::A3 => "A3",
+        PaperSize::A4 => "A4",
+        PaperSize::A5 => "A5",
+        PaperSize::B4 => "B4",
+        PaperSize::B5 => "B5",
+        PaperSize::Letter => "Letter",
+        PaperSize::Legal => "Legal",
+        PaperSize::Tabloid => "Tabloid",
+        PaperSize::Custom { .. } => "Custom",
+    }
 }
 fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     let p = &mut state.options.production;
@@ -739,4 +903,59 @@ fn show_preview(
             "Add PDF files to begin."
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_sheet_inference_recognizes_a3_orientation() {
+        assert_eq!(
+            infer_press_sheet(Size::from_mm(297.0, 420.0)),
+            (PaperSize::A3, Orientation::Portrait)
+        );
+        assert_eq!(
+            infer_press_sheet(Size::from_mm(420.0, 297.0)),
+            (PaperSize::A3, Orientation::Landscape)
+        );
+    }
+
+    #[test]
+    fn preflight_groups_repeated_page_findings() {
+        let issues: Vec<_> = [1, 2, 3, 5]
+            .into_iter()
+            .map(|page| PreflightIssue {
+                severity: pdf_impose::PreflightSeverity::Blocking,
+                page: Some(page),
+                message: "top bleed is 0.00 mm; 3.00 mm is required".into(),
+            })
+            .collect();
+
+        let grouped = grouped_preflight_issues(&issues);
+
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(
+            grouped[0].message,
+            "Pages 1–3, 5 (4 pages): top bleed is 0.00 mm; 3.00 mm is required"
+        );
+    }
+
+    #[test]
+    fn preflight_keeps_distinct_edge_findings_separate() {
+        let issues = vec![
+            PreflightIssue {
+                severity: pdf_impose::PreflightSeverity::Blocking,
+                page: Some(1),
+                message: "top bleed missing".into(),
+            },
+            PreflightIssue {
+                severity: pdf_impose::PreflightSeverity::Blocking,
+                page: Some(1),
+                message: "bottom bleed missing".into(),
+            },
+        ];
+
+        assert_eq!(grouped_preflight_issues(&issues).len(), 2);
+    }
 }

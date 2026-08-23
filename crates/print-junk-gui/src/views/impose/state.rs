@@ -10,6 +10,7 @@ pub struct ImposeState {
     pub preview_viewer: Option<ViewerState>,
     pub needs_regeneration: bool,
     pub bleed_linked: bool,
+    pub press_sheet_custom: bool,
 }
 
 impl Default for ImposeState {
@@ -22,6 +23,7 @@ impl Default for ImposeState {
             preview_viewer: None,
             needs_regeneration: false,
             bleed_linked: true,
+            press_sheet_custom: false,
         }
     }
 }
