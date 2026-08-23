@@ -250,21 +250,31 @@ fn raster_repeat_commands(
     let top = (b.max.y - t.max.y).points();
     let sx = base.a.abs().max(base.b.abs()).max(f64::EPSILON);
     let sy = base.c.abs().max(base.d.abs()).max(f64::EPSILON);
+    // Extend each repeated edge one source raster pixel into the finished page.
+    // Exact abutments between independently painted PDF XObjects can otherwise
+    // expose a light stitching line in renderers, even though their coordinates
+    // meet mathematically.
+    let overlap_x = pixel * sx;
+    let overlap_y = pixel * sy;
+    let left_extent = left + overlap_x;
+    let right_extent = right + overlap_x;
+    let bottom_extent = bottom + overlap_y;
+    let top_extent = top + overlap_y;
     let x_transforms = [
         AffineTransform::new(
-            -left / (pixel * sx),
+            -left_extent / (pixel * sx),
             0.0,
             0.0,
             1.0,
-            source.min.x.points() * (1.0 + left / (pixel * sx)),
+            source.min.x.points() * (1.0 + left_extent / (pixel * sx)) + pixel,
             0.0,
         ),
         AffineTransform::new(
-            -right / (pixel * sx),
+            -right_extent / (pixel * sx),
             0.0,
             0.0,
             1.0,
-            source.max.x.points() * (1.0 + right / (pixel * sx)),
+            source.max.x.points() * (1.0 + right_extent / (pixel * sx)) - pixel,
             0.0,
         ),
     ];
@@ -273,28 +283,28 @@ fn raster_repeat_commands(
             1.0,
             0.0,
             0.0,
-            -bottom / (pixel * sy),
+            -bottom_extent / (pixel * sy),
             0.0,
-            source.min.y.points() * (1.0 + bottom / (pixel * sy)),
+            source.min.y.points() * (1.0 + bottom_extent / (pixel * sy)) + pixel,
         ),
         AffineTransform::new(
             1.0,
             0.0,
             0.0,
-            -top / (pixel * sy),
+            -top_extent / (pixel * sy),
             0.0,
-            source.max.y.points() * (1.0 + top / (pixel * sy)),
+            source.max.y.points() * (1.0 + top_extent / (pixel * sy)) - pixel,
         ),
     ];
     let clips = [
         Rect::from_points(
             b.min.x.points(),
             t.min.y.points(),
-            t.min.x.points(),
+            (t.min.x + Length::from_points(overlap_x)).points(),
             t.max.y.points(),
         ),
         Rect::from_points(
-            t.max.x.points(),
+            (t.max.x - Length::from_points(overlap_x)).points(),
             t.min.y.points(),
             b.max.x.points(),
             t.max.y.points(),
@@ -303,35 +313,35 @@ fn raster_repeat_commands(
             t.min.x.points(),
             b.min.y.points(),
             t.max.x.points(),
-            t.min.y.points(),
+            (t.min.y + Length::from_points(overlap_y)).points(),
         ),
         Rect::from_points(
             t.min.x.points(),
-            t.max.y.points(),
+            (t.max.y - Length::from_points(overlap_y)).points(),
             t.max.x.points(),
             b.max.y.points(),
         ),
         Rect::from_points(
             b.min.x.points(),
             b.min.y.points(),
-            t.min.x.points(),
-            t.min.y.points(),
+            (t.min.x + Length::from_points(overlap_x)).points(),
+            (t.min.y + Length::from_points(overlap_y)).points(),
         ),
         Rect::from_points(
-            t.max.x.points(),
+            (t.max.x - Length::from_points(overlap_x)).points(),
             b.min.y.points(),
             b.max.x.points(),
-            t.min.y.points(),
+            (t.min.y + Length::from_points(overlap_y)).points(),
         ),
         Rect::from_points(
             b.min.x.points(),
-            t.max.y.points(),
-            t.min.x.points(),
+            (t.max.y - Length::from_points(overlap_y)).points(),
+            (t.min.x + Length::from_points(overlap_x)).points(),
             b.max.y.points(),
         ),
         Rect::from_points(
-            t.max.x.points(),
-            t.max.y.points(),
+            (t.max.x - Length::from_points(overlap_x)).points(),
+            (t.max.y - Length::from_points(overlap_y)).points(),
             b.max.x.points(),
             b.max.y.points(),
         ),
@@ -864,6 +874,16 @@ mod tests {
         );
         assert_eq!(commands.matches(" re W n ").count(), 8);
         assert_eq!(commands.matches("/P0 Do").count(), 8);
+        let first_clip_width: f64 = commands
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((first_clip_width - 3.24).abs() < 0.001);
     }
 
     #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
@@ -914,5 +934,124 @@ mod tests {
             |image| image.dict.get(b"ColorSpace").unwrap().as_name().unwrap() == b"DeviceRGB"
         ));
         assert!(images.iter().all(|image| image.dict.get(b"Filter").is_ok()));
+    }
+
+    #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
+    #[test]
+    fn a5_on_a3_raster_repeat_has_continuous_bleed_and_visible_marks() {
+        let mut source = Document::with_version("1.7");
+        let pages = source.new_object_id();
+        let content = source.add_object(Stream::new(
+            Dictionary::new(),
+            b"0.1 0.7 0.7 rg 0 0 419.53 595.28 re f".to_vec(),
+        ));
+        let page = source.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 419.53.into(), 595.28.into()],
+            "CropBox" => vec![0.into(), 0.into(), 419.53.into(), 595.28.into()],
+            "TrimBox" => vec![0.into(), 0.into(), 419.53.into(), 595.28.into()],
+            "Resources" => Dictionary::new(),
+            "Contents" => content,
+        });
+        source.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page)],
+                "Count" => 1,
+            }),
+        );
+        let catalog = source.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+        source.trailer.set("Root", catalog);
+
+        let mut options = crate::ProductionOptions {
+            press_sheet: pdf_units::Size::from_mm(420.0, 297.0),
+            bleed: crate::BleedOptions {
+                repair: BleedRepair::RasterRepeatEdge,
+                raster_resolution: crate::RasterResolution(300),
+                ..crate::BleedOptions::default()
+            },
+            ..crate::ProductionOptions::default()
+        };
+        options.marks.trim = true;
+        options.marks.bleed = true;
+        options.marks.registration = true;
+        let plan = crate::analyze_imposition(std::slice::from_ref(&source), &options).unwrap();
+        let placement = plan.printer_pages[0]
+            .placements
+            .iter()
+            .find(|placement| placement.source_page.is_some())
+            .unwrap()
+            .clone();
+        let mut rendered = render_imposition(&[source], &plan).unwrap();
+        let raster = rendered.documents[0]
+            .document
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .find(|stream| {
+                stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|value| value.as_name().ok())
+                    == Some(b"Image".as_slice())
+            })
+            .unwrap();
+        let raster_bytes = raster.decompressed_content().unwrap();
+        let raster_width = raster.dict.get(b"Width").unwrap().as_i64().unwrap() as usize;
+        let raster_height = raster.dict.get(b"Height").unwrap().as_i64().unwrap() as usize;
+        assert!(
+            raster_bytes
+                .chunks_exact(3)
+                .any(|pixel| pixel[1] > 100 && pixel[2] > 100 && pixel[0] < 150),
+            "source raster unexpectedly contains no cyan pixels"
+        );
+        let first_interior_pixel = (raster_height / 2 * raster_width + 1) * 3;
+        assert!(
+            raster_bytes[first_interior_pixel + 1] > 100
+                && raster_bytes[first_interior_pixel + 2] > 100,
+            "the first fully interior source pixel should contain artwork"
+        );
+        let mut bytes = Vec::new();
+        rendered.documents[0].document.save_to(&mut bytes).unwrap();
+        let scale = 2.0;
+        let (image, _) = junk_libs_platen::render_page_bitmap_from_bytes(&bytes, 0, scale).unwrap();
+        let sheet_height = options.press_sheet.height.points();
+        let pixel_at = |point: Point| {
+            let x = (point.x.points() * f64::from(scale)).round() as u32;
+            let y = ((sheet_height - point.y.points()) * f64::from(scale)).round() as u32;
+            image.get_pixel(x.min(image.width() - 1), y.min(image.height() - 1))
+        };
+
+        let seam_y = (placement.trim_rect.min.y + placement.trim_rect.max.y) / 2.0;
+        let (seam_x, direction) = if placement.synthetic_bleed_edges[2] {
+            (placement.trim_rect.min.x, 1.0)
+        } else {
+            assert!(placement.synthetic_bleed_edges[3]);
+            (placement.trim_rect.max.x, -1.0)
+        };
+        for offset_mm in [-2.5, -1.0, -0.2, 0.0, 0.2, 1.0] {
+            let pixel = pixel_at(Point::new(
+                seam_x + Length::from_mm(offset_mm * direction),
+                seam_y,
+            ));
+            assert!(
+                pixel[1] > 100 && pixel[2] > 100 && pixel[0] < 150,
+                "unexpected light seam pixel at {offset_mm} mm: {pixel:?}"
+            );
+        }
+
+        let mut dark_mark_pixels = 0;
+        for pixel in image.pixels() {
+            if pixel[0] < 80 && pixel[1] < 80 && pixel[2] < 80 {
+                dark_mark_pixels += 1;
+            }
+        }
+        assert!(
+            dark_mark_pixels > 100,
+            "expected visible black printer marks"
+        );
     }
 }

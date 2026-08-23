@@ -527,6 +527,7 @@ impl eframe::App for PrintJunkApp {
                 } => {
                     log::info!("Preview generated with {page_count} printer pages");
                     self.progress = None;
+                    self.impose_state.needs_regeneration = false;
 
                     // Load the preview bytes into the viewer (no disk round-trip)
                     let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {

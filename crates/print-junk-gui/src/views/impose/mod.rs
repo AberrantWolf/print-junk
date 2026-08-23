@@ -33,9 +33,13 @@ pub fn show_impose(
             let blocked=state.preflight_issues.iter().any(|i|i.severity==pdf_impose::PreflightSeverity::Blocking);
             let ready = state.plan.is_some() && !blocked && !state.options.input_files.is_empty();
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready,egui::Button::new("Generate preview")).clicked(){let _=tx.send(PdfCommand::ImposeGeneratePreview{options:state.options.clone()});}
+                let preview_label = if state.preview_viewer.is_some() && state.needs_regeneration { "Regenerate preview" } else { "Generate preview" };
+                if ui.add_enabled(ready,egui::Button::new(preview_label)).clicked(){let _=tx.send(PdfCommand::ImposeGeneratePreview{options:state.options.clone()});}
                 if ui.add_enabled(ready,egui::Button::new("Generate PDF…")).clicked()&&let Some(path)=rfd::FileDialog::new().add_filter("PDF", &["pdf"]).save_file(){let _=tx.send(PdfCommand::ImposeGenerate{options:state.options.clone(),output_path:path});}
             });
+            if state.preview_viewer.is_some() && state.needs_regeneration {
+                ui.colored_label(egui::Color32::YELLOW,"Preview is out of date. Regenerate it to show the current bleed, marks, sheet, and layout settings.");
+            }
             if blocked { ui.colored_label(egui::Color32::RED,"Generation is disabled until blocking preflight items are corrected or explicitly accepted."); }
         });
     });
@@ -63,12 +67,14 @@ fn input_and_preflight(
                 state.options.input_files.push(path);
             }
         }
+        state.needs_regeneration = true;
         state.plan = None;
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
             options: state.options.clone(),
         });
     }
     if crate::ui_components::FileListEditor::new(&mut state.options.input_files).show(ui) {
+        state.needs_regeneration = true;
         state.plan = None;
         state.preflight_issues.clear();
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
