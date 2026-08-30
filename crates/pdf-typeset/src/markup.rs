@@ -18,7 +18,7 @@ use crate::{AssetResolver, ConversionOptions, ImportStats, MathProfile, Prepared
 /// when emitting literal text. Brackets are included so literal `[`/`]` don't
 /// open or close content blocks (notably inside table cells and links).
 const INLINE_SPECIALS: &[char] = &[
-    '\\', '`', '*', '_', '#', '$', '<', '>', '@', '~', '=', '-', '+', '[', ']',
+    '\\', '`', '*', '_', '^', '#', '$', '<', '>', '@', '~', '=', '-', '+', '[', ']',
 ];
 
 pub(crate) fn prepare_plaintext(text: &str, rules: &[PageBreakRule]) -> PreparedDocument {

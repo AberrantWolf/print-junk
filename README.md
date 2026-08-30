@@ -7,7 +7,7 @@ Collection of PDF processing and generation tools built with Rust.
 - 🔍 **PDF Viewer** — Page navigation with caching and prefetch
 - 🃏 **Flashcard Generator** — Create printable flashcard PDFs from CSV
 - 📐 **PDF Imposition** — Signature, perfect, spiral, and case binding with folio/quarto/octavo arrangements, printer's marks, and more
-- 📝 **Typesetting & Import** — _🧪 Experimental, desktop only._ Fetch an arXiv paper, URL, or local HTML document and typeset it into a formatted PDF (via Typst), then hand it straight to the Impose tab. arXiv imports also pull the e-print source to re-render figures at print resolution.
+- 📝 **Typesetting & Import** — _🧪 Experimental, desktop only._ Import Markdown, HTML/XHTML, EPUB 2/3, URLs, or arXiv papers. Retypeset semantic content with Typst or retain publisher HTML/CSS styling; fixed-layout comic pages are fitted to the selected trim without cropping. Chapter starts can continue, advance, or target recto/verso.
 
 ## 📦 Installation
 
@@ -39,6 +39,9 @@ Both binaries are self-contained — PDF rendering is pure Rust, nothing extra t
 # 🧪 Experimental: typeset an arXiv paper to PDF, then impose it as a booklet
 ./pdft import 2310.12345 -o paper.pdf
 ./pdft impose -i paper.pdf -o booklet.pdf --binding signature --arrangement folio
+
+# Preserve an EPUB's publisher styling (the default for EPUB input)
+./pdft import book.epub -o book.pdf --style publisher
 ```
 
 <details>
@@ -94,9 +97,12 @@ print-junk/
 ├── crates/
 │   ├── 🖥️ print-junk-cli      CLI (binary: pdft)
 │   ├── 🪟 print-junk-gui      Desktop GUI (egui) + WASM web
+│   ├── 📚 pj-document         Shared publication model, assets, diagnostics
+│   ├── 🌐 pj-html             Semantic HTML + offline publisher layout boundary
+│   ├── 📦 pj-epub             Safe EPUB 2/3 package and fixed-layout importer
 │   ├── 📐 pdf-impose          Imposition library
 │   ├── 🃏 pdf-flashcards      Flashcard generation from CSV
-│   ├── 📝 pdf-typeset         Text/HTML → typeset PDF via Typst (desktop)
+│   ├── 📝 pdf-typeset         Publication orchestration → PDF (desktop)
 │   ├── 📥 pdf-import          Fetch arXiv / URL / HTML documents + assets
 │   ├── 📏 pdf-units           Paper sizes, margins, mm/pt conversions
 │   └── ⚡ pdf-async-runtime   Async command/update channels

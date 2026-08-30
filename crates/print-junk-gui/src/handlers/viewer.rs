@@ -212,7 +212,7 @@ pub fn handle_close(
 }
 
 #[cfg(not(feature = "pdf-viewer"))]
-pub async fn handle_viewer_unavailable(update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
+pub fn handle_viewer_unavailable(update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
     let _ = update_tx.send(PdfUpdate::Error {
         message: "PDF viewer not available (pdf-viewer feature disabled)".to_string(),
     });

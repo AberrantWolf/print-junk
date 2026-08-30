@@ -12,10 +12,13 @@ lopdf.workspace = true
 ttf-parser.workspace = true
 csv.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "sync", "rt"] }
+tokio = { workspace = true, features = ["sync", "rt"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3.15"

@@ -3,12 +3,20 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pdf_async_runtime::{
-    InputFormat, PdfUpdate, SectionOverrides, SharedAssets, SharedOutline, TypesetConfig,
-    TypesetInput,
+    InputFormat, PdfUpdate, SectionOverrides, Severity, SharedAssets, SharedOutline, SourceRef,
+    TypesetCommand, TypesetConfig, TypesetInput, TypesetTarget, TypesetUpdate,
 };
 use tokio::sync::mpsc;
+
+static LATEST_PREVIEW: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_GATE: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+static LATEST_FOCUS: AtomicU64 = AtomicU64::new(0);
+static FOCUS_GATE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn count_pdf_pages(bytes: &[u8]) -> usize {
     lopdf::Document::load_mem(bytes).map_or(0, |doc| doc.get_pages().len())
@@ -34,6 +42,240 @@ fn convert(
 
 fn send_error(update_tx: &mpsc::UnboundedSender<PdfUpdate>, message: String) {
     let _ = update_tx.send(PdfUpdate::Error { message });
+}
+
+pub async fn handle_publication(
+    command: TypesetCommand,
+    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+) {
+    match command {
+        TypesetCommand::Import {
+            request_id,
+            source,
+            source_bytes,
+            config,
+            style_mode,
+            experimental_fixed_layout,
+        } => {
+            let task = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let bytes = match source_bytes {
+                    Some(bytes) => bytes,
+                    None => Arc::new(
+                        std::fs::read(&source)
+                            .map_err(|error| format!("Could not read EPUB: {error}"))?,
+                    ),
+                };
+                let imported = pdf_import::import_epub_bytes(
+                    &bytes,
+                    SourceRef::Local {
+                        path: source.clone(),
+                    },
+                )
+                .map_err(|error| format!("EPUB import failed: {error}"))?;
+                let publication = Arc::new(imported.publication);
+                let rendered = pdf_typeset::typeset_publication(&pdf_typeset::TypesetRequest {
+                    revision: request_id,
+                    publication: publication.clone(),
+                    edits: Arc::new(pdf_async_runtime::PublicationEditPlan::default()),
+                    style_mode,
+                    config,
+                    overrides: SectionOverrides::new(),
+                    experimental_fixed_layout,
+                });
+                let (pdf_bytes, page_count, diagnostics, anchors, page_labels) = match rendered {
+                    Ok(output) => (
+                        output.pdf,
+                        output.page_count,
+                        output.diagnostics,
+                        output.anchors,
+                        output.page_labels,
+                    ),
+                    Err(error) => {
+                        let mut diagnostics = publication.diagnostics.clone();
+                        diagnostics.push(pdf_async_runtime::Diagnostic {
+                            severity: Severity::Error,
+                            code: "publication-render-blocked".into(),
+                            message: error.to_string(),
+                            resource: None,
+                            location: None,
+                        });
+                        (Vec::new(), 0, diagnostics, Vec::new(), Vec::new())
+                    }
+                };
+                Ok((
+                    source,
+                    bytes,
+                    publication,
+                    pdf_bytes,
+                    page_count,
+                    diagnostics,
+                    anchors,
+                    page_labels,
+                ))
+            });
+            match task.await {
+                Ok(Ok((
+                    source,
+                    bytes,
+                    publication,
+                    pdf_bytes,
+                    page_count,
+                    diagnostics,
+                    anchors,
+                    page_labels,
+                ))) => {
+                    let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::Imported {
+                        request_id,
+                        source,
+                        source_bytes: bytes,
+                        publication,
+                        style_mode,
+                        diagnostics,
+                        anchors,
+                        page_labels,
+                        pdf_bytes,
+                        page_count,
+                    }));
+                }
+                Ok(Err(message)) => send_error(update_tx, message),
+                Err(error) => send_error(update_tx, format!("EPUB task panicked: {error}")),
+            }
+        }
+        TypesetCommand::Render {
+            request_id,
+            publication,
+            edits,
+            config,
+            style_mode,
+            overrides,
+            experimental_fixed_layout,
+            target,
+        } => {
+            let preview_guard = if matches!(target, TypesetTarget::Preview) {
+                LATEST_PREVIEW.store(request_id, Ordering::Release);
+                let guard = PREVIEW_GATE.lock().await;
+                if LATEST_PREVIEW.load(Ordering::Acquire) != request_id {
+                    return;
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            let task = tokio::task::spawn_blocking(move || {
+                let output = pdf_typeset::typeset_publication(&pdf_typeset::TypesetRequest {
+                    revision: request_id,
+                    publication,
+                    edits,
+                    style_mode,
+                    config,
+                    overrides,
+                    experimental_fixed_layout,
+                });
+                (target, output)
+            });
+            match task.await {
+                Ok((target, Ok(output))) => match target {
+                    TypesetTarget::Preview => {
+                        let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::Rendered {
+                            request_id,
+                            diagnostics: output.diagnostics,
+                            anchors: output.anchors,
+                            page_labels: output.page_labels,
+                            pdf_bytes: output.pdf,
+                            page_count: output.page_count,
+                        }));
+                    }
+                    TypesetTarget::File(path) => match tokio::fs::write(&path, &output.pdf).await {
+                        Ok(()) => {
+                            let _ = update_tx.send(PdfUpdate::TypesetComplete { path });
+                        }
+                        Err(error) => {
+                            send_error(update_tx, format!("Failed to write PDF: {error}"));
+                        }
+                    },
+                    TypesetTarget::Impose => send_pdf_to_impose(output.pdf, update_tx).await,
+                },
+                Ok((TypesetTarget::Preview, Err(error))) => {
+                    let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::Failed {
+                        request_id,
+                        diagnostics: vec![pdf_async_runtime::Diagnostic {
+                            severity: Severity::Error,
+                            code: "publication-render-failed".into(),
+                            message: error.to_string(),
+                            resource: None,
+                            location: None,
+                        }],
+                    }));
+                }
+                Ok((_, Err(error))) => {
+                    send_error(update_tx, format!("Typesetting failed: {error}"));
+                }
+                Err(error) => send_error(update_tx, format!("Typesetting task panicked: {error}")),
+            }
+            drop(preview_guard);
+        }
+        TypesetCommand::RenderFocus {
+            request_id,
+            publication,
+            focus,
+            config,
+            style_mode,
+            experimental_fixed_layout,
+        } => {
+            LATEST_FOCUS.fetch_max(request_id, Ordering::AcqRel);
+            let _guard = FOCUS_GATE.lock().await;
+            if LATEST_FOCUS.load(Ordering::Acquire) != request_id {
+                return;
+            }
+            let rendered_focus = focus.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                pdf_typeset::typeset_publication_focus(
+                    &pdf_typeset::TypesetRequest {
+                        revision: request_id,
+                        publication,
+                        edits: Arc::new(pdf_async_runtime::PublicationEditPlan::default()),
+                        style_mode,
+                        config,
+                        overrides: SectionOverrides::new(),
+                        experimental_fixed_layout,
+                    },
+                    &rendered_focus,
+                    1,
+                )
+            });
+            match task.await {
+                Ok(Ok(output)) if LATEST_FOCUS.load(Ordering::Acquire) == request_id => {
+                    let focus_page = output
+                        .anchors
+                        .iter()
+                        .find(|anchor| anchor.id == focus)
+                        .map_or(0, |anchor| anchor.physical_page.saturating_sub(1));
+                    let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::FocusRendered {
+                        request_id,
+                        focus,
+                        pdf_bytes: output.pdf,
+                        page_count: output.page_count,
+                        focus_page,
+                    }));
+                }
+                Ok(Err(error)) if LATEST_FOCUS.load(Ordering::Acquire) == request_id => {
+                    let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::FocusFailed {
+                        request_id,
+                        focus,
+                        message: error.to_string(),
+                    }));
+                }
+                Err(error) if LATEST_FOCUS.load(Ordering::Acquire) == request_id => {
+                    let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::FocusFailed {
+                        request_id,
+                        focus,
+                        message: format!("Focused proof task panicked: {error}"),
+                    }));
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
 }
 
 pub async fn handle_generate_preview(

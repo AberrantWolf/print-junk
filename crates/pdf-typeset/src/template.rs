@@ -190,11 +190,21 @@ fn heading_rules(s: &mut String, config: &TypesetConfig) {
                 st.align.to_typst()
             );
         }
-        if st.start_new_page {
-            let _ = writeln!(
-                s,
-                "#show heading.where(level: {level}): it => pagebreak(weak: true) + it"
-            );
+        match st.page_start {
+            crate::PageStart::Continue => {}
+            crate::PageStart::Next => {
+                let _ = writeln!(
+                    s,
+                    "#show heading.where(level: {level}): it => pagebreak(weak: true) + it"
+                );
+            }
+            side @ (crate::PageStart::Recto | crate::PageStart::Verso) => {
+                let to = side.typst_side().expect("sided page start");
+                let _ = writeln!(
+                    s,
+                    "#show heading.where(level: {level}): it => pagebreak(weak: true, to: \"{to}\") + it"
+                );
+            }
         }
     }
 }
@@ -344,7 +354,7 @@ mod tests {
             italic: true,
             color: Color::new(200, 0, 0),
             align: HAlign::Center,
-            start_new_page: true,
+            page_start: crate::PageStart::Next,
             ..HeadingStyle::for_level(1)
         };
         let src = build_source(&cfg, "");
@@ -353,6 +363,16 @@ mod tests {
         assert!(src.contains("fill: rgb(200, 0, 0)"));
         assert!(src.contains("#show heading.where(level: 1): set align(center)"));
         assert!(src.contains("#show heading.where(level: 1): it => pagebreak(weak: true) + it"));
+    }
+
+    #[test]
+    fn recto_and_verso_heading_styles_emit_sided_breaks() {
+        let mut cfg = TypesetConfig::default();
+        cfg.heading_styles[0].page_start = crate::PageStart::Recto;
+        cfg.heading_styles[1].page_start = crate::PageStart::Verso;
+        let src = build_source(&cfg, "");
+        assert!(src.contains("heading.where(level: 1): it => pagebreak(weak: true, to: \"odd\")"));
+        assert!(src.contains("heading.where(level: 2): it => pagebreak(weak: true, to: \"even\")"));
     }
 
     #[test]

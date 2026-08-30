@@ -70,6 +70,7 @@ fn show_impose_actions(
     let generating = state.preview_generation.is_some();
     let has_input = !state.options.input_files.is_empty();
     let preview_ready = has_input && !generating;
+    #[cfg(not(target_arch = "wasm32"))]
     let output_ready = state.plan.is_some() && !blocked && has_input && !generating;
     ui.horizontal(|ui| {
         let preview_label = if generating {
@@ -90,6 +91,7 @@ fn show_impose_actions(
                 revision,
             });
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if ui
             .add_enabled(output_ready, egui::Button::new("Generate PDF…"))
             .clicked()
@@ -133,6 +135,7 @@ fn input_and_preflight(
     state: &mut ImposeState,
     tx: &mpsc::UnboundedSender<PdfCommand>,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
     if ui.button("Add source PDFs…").clicked()
         && let Some(paths) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
@@ -580,9 +583,9 @@ fn press_sheet_controls(ui: &mut egui::Ui, size: &mut Size, custom_mode: &mut bo
         height_mm: size.height.mm() as f32,
     };
     egui::ComboBox::from_label("Press sheet")
-        .selected_text(paper_name(paper))
+        .selected_text(paper.name())
         .show_ui(ui, |ui| {
-            for (value, label) in crate::ui_components::STANDARD_PAPER_SIZES {
+            for &(value, label) in crate::ui_components::STANDARD_PAPER_SIZES {
                 ui.selectable_value(&mut paper, value, label);
             }
             ui.selectable_value(&mut paper, custom, "Custom");
@@ -628,7 +631,7 @@ fn press_sheet_controls(ui: &mut egui::Ui, size: &mut Size, custom_mode: &mut bo
 
 fn infer_press_sheet(size: Size) -> (PaperSize, Orientation) {
     const TOLERANCE_MM: f64 = 0.05;
-    for (paper, _) in crate::ui_components::STANDARD_PAPER_SIZES {
+    for &(paper, _) in crate::ui_components::STANDARD_PAPER_SIZES {
         let (portrait_width, portrait_height) = paper.dimensions_mm();
         for orientation in [Orientation::Portrait, Orientation::Landscape] {
             let (width, height) = match orientation {
@@ -651,19 +654,6 @@ fn infer_press_sheet(size: Size) -> (PaperSize, Orientation) {
     )
 }
 
-fn paper_name(paper: PaperSize) -> &'static str {
-    match paper {
-        PaperSize::A3 => "A3",
-        PaperSize::A4 => "A4",
-        PaperSize::A5 => "A5",
-        PaperSize::B4 => "B4",
-        PaperSize::B5 => "B5",
-        PaperSize::Letter => "Letter",
-        PaperSize::Legal => "Legal",
-        PaperSize::Tabloid => "Tabloid",
-        PaperSize::Custom { .. } => "Custom",
-    }
-}
 fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     let p = &mut state.options.production;
     let mut changed = false;
@@ -990,6 +980,18 @@ mod tests {
         assert_eq!(
             infer_press_sheet(Size::from_mm(420.0, 297.0)),
             (PaperSize::A3, Orientation::Landscape)
+        );
+    }
+
+    #[test]
+    fn press_sheet_inference_distinguishes_a3_nobi_from_super_b() {
+        assert_eq!(
+            infer_press_sheet(Size::from_mm(329.0, 483.0)),
+            (PaperSize::A3Nobi, Orientation::Portrait)
+        );
+        assert_eq!(
+            infer_press_sheet(Size::from_mm(482.6, 330.2)),
+            (PaperSize::SuperB, Orientation::Landscape)
         );
     }
 

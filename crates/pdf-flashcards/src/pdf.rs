@@ -18,7 +18,7 @@ pub async fn generate_pdf(
     let bytes = tokio::task::spawn_blocking(move || generate_flashcard_pdf_bytes(&cards, &options))
         .await??;
 
-    tokio::fs::write(&output_path, bytes).await?;
+    crate::async_fs::write(&output_path, bytes).await?;
 
     Ok(())
 }

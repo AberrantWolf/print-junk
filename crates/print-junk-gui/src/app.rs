@@ -1,11 +1,15 @@
 use eframe::egui;
-use pdf_async_runtime::{ImpositionJobOptions, PdfCommand, PdfUpdate};
+#[cfg(not(target_arch = "wasm32"))]
+use pdf_async_runtime::{ImpositionJobOptions, TypesetCommand, TypesetUpdate};
+use pdf_async_runtime::{PdfCommand, PdfUpdate};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 use crate::logger::AppLogger;
-use crate::startup::{Mode, StartupSettings};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::startup::HomeProjectInfo;
+use crate::startup::{HomeAction, Mode, StartupSettings};
 use crate::views::{
     FlashcardState, ImposeState, ViewerState, show_flashcards, show_impose, show_viewer,
 };
@@ -23,6 +27,9 @@ const PROJECT_KEY: &str = "print_junk_project";
 /// (so Save re-saves it and the save dialog defaults to its name).
 #[cfg(not(target_arch = "wasm32"))]
 const CURRENT_PROJECT_KEY: &str = "print_junk_current_project";
+
+#[cfg(not(target_arch = "wasm32"))]
+const PREVIOUS_PROJECT_KEY: &str = "print_junk_previous_project";
 
 /// Save: re-save the open project (or prompt if none). ⌘S / Ctrl+S.
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,6 +80,12 @@ pub struct PrintJunkApp {
     // project identity survives a relaunch.
     #[cfg(not(target_arch = "wasm32"))]
     current_project_path: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    previous_project: Option<crate::project::AppProject>,
+    #[cfg(not(target_arch = "wasm32"))]
+    project_dirty: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_project_fingerprint: Option<u64>,
 
     // Runtime handle (native only)
     #[cfg(not(target_arch = "wasm32"))]
@@ -113,6 +126,9 @@ impl PrintJunkApp {
         let current_project_path = cc
             .storage
             .and_then(|s| eframe::get_value::<PathBuf>(s, CURRENT_PROJECT_KEY));
+        let previous_project = cc
+            .storage
+            .and_then(|s| eframe::get_value::<crate::project::AppProject>(s, PREVIOUS_PROJECT_KEY));
 
         let mut app = Self {
             mode: startup.initial_mode(),
@@ -128,10 +144,16 @@ impl PrintJunkApp {
             impose_state: ImposeState::default(),
             typesetting_state: TypesettingState::default(),
             current_project_path,
+            previous_project,
+            project_dirty: false,
+            saved_project_fingerprint: None,
             _tokio_handle: tokio_handle,
         };
         // Restore the last session's settings and re-load any referenced files.
         app.restore_session(cc.storage);
+        if app.current_project_path.is_some() {
+            app.saved_project_fingerprint = Some(app.project_fingerprint());
+        }
         app
     }
 
@@ -184,12 +206,12 @@ impl PrintJunkApp {
     /// are routed to whichever of these owns the matching document. Add a new
     /// mode's preview here and the rendering/close plumbing picks it up.
     fn preview_viewers_mut(&mut self) -> Vec<&mut Option<ViewerState>> {
-        let mut viewers: Vec<&mut Option<ViewerState>> = vec![
+        let viewers: Vec<&mut Option<ViewerState>> = vec![
             &mut self.flashcard_state.preview_viewer,
             &mut self.impose_state.preview_viewer,
+            #[cfg(not(target_arch = "wasm32"))]
+            &mut self.typesetting_state.preview_viewer,
         ];
-        #[cfg(not(target_arch = "wasm32"))]
-        viewers.push(&mut self.typesetting_state.preview_viewer);
         viewers
     }
 
@@ -207,7 +229,7 @@ impl PrintJunkApp {
     /// referenced files from their stored paths (contents are never persisted).
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_project(&mut self, project: crate::project::AppProject) {
-        let legacy = project.version < crate::project::PROJECT_VERSION;
+        let legacy = project.version < 3;
         // Flashcards: settings + re-load the CSV from its path.
         self.flashcard_state = project.flashcards;
         if legacy {
@@ -238,7 +260,33 @@ impl PrintJunkApp {
         // Typesetting: settings + re-enumerate fonts + re-load the source file.
         self.typesetting_state = project.typesetting;
         self.typesetting_state.available_fonts = pdf_typeset::available_font_families();
-        if let Some(path) = self.typesetting_state.source_path.clone() {
+        if let Some(session) = &self.typesetting_state.publication {
+            self.typesetting_state.importing = true;
+            self.typesetting_state.publication_request_id = self
+                .typesetting_state
+                .publication_request_id
+                .wrapping_add(1);
+            let source_bytes = (!session.source_bytes.is_empty())
+                .then(|| std::sync::Arc::new(session.source_bytes.clone()));
+            let _ = self
+                .command_tx
+                .send(PdfCommand::Typeset(TypesetCommand::Import {
+                    request_id: self.typesetting_state.publication_request_id,
+                    source: session.source.clone(),
+                    source_bytes,
+                    config: self.typesetting_state.config.clone(),
+                    style_mode: session.style_mode,
+                    experimental_fixed_layout: session.experimental_fixed_layout,
+                }));
+        } else if let Some(import) = &self.typesetting_state.import
+            && import.payload.is_empty()
+        {
+            self.typesetting_state.importing = true;
+            let _ = self.command_tx.send(PdfCommand::TypesetImport {
+                source: import.source.clone(),
+                config: self.typesetting_state.config.clone(),
+            });
+        } else if let Some(path) = self.typesetting_state.source_path.clone() {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
                     self.typesetting_state.source_text = text;
@@ -257,6 +305,69 @@ impl PrintJunkApp {
             flashcards: &self.flashcard_state,
             impose: &self.impose_state.options,
             typesetting: &self.typesetting_state,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn project_fingerprint(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        serde_json::to_vec(&self.project_ref())
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn snapshot_project(&self) -> Option<crate::project::AppProject> {
+        serde_json::to_value(self.project_ref())
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn home_project_info(&self) -> Option<HomeProjectInfo> {
+        let summary = crate::project::ProjectSummary::from_project(&self.project_ref());
+        let has_content = !summary.modules.is_empty() || self.current_project_path.is_some();
+        has_content.then(|| HomeProjectInfo {
+            name: self
+                .current_project_path
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .map_or_else(
+                    || "Unsaved project".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+            title: summary.title,
+            path: self.current_project_path.clone(),
+            dirty: self.project_dirty || self.current_project_path.is_none(),
+            modules: summary.modules,
+            badges: summary.source_badges,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_new_project(&mut self, mode: Mode) {
+        self.previous_project = self.snapshot_project();
+        self.flashcard_state = FlashcardState::default();
+        self.impose_state = ImposeState::default();
+        self.typesetting_state = TypesettingState::default();
+        self.viewer_state = None;
+        self.current_project_path = None;
+        self.saved_project_fingerprint = None;
+        self.project_dirty = false;
+        self.mode = mode;
+        self.show_startup = false;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore_previous_project(&mut self) {
+        if let Some(project) = self.previous_project.take() {
+            self.apply_project(project);
+            self.current_project_path = None;
+            self.saved_project_fingerprint = None;
+            self.project_dirty = true;
+            self.show_startup = false;
         }
     }
 
@@ -298,7 +409,17 @@ impl PrintJunkApp {
             Ok(()) => {
                 log::info!("Saved project to {}", path.display());
                 self.current_project_path = Some(path.clone());
-                self.startup.push_recent_project(path);
+                let summary = crate::project::ProjectSummary::from_project(&self.project_ref());
+                self.startup.push_recent_project(
+                    path,
+                    crate::startup::RecentProjectSummary {
+                        title: summary.title,
+                        modules: summary.modules,
+                        badges: summary.source_badges,
+                    },
+                );
+                self.saved_project_fingerprint = Some(self.project_fingerprint());
+                self.project_dirty = false;
             }
             Err(e) => log::error!("Failed to save project: {e}"),
         }
@@ -322,7 +443,17 @@ impl PrintJunkApp {
             Ok(project) => {
                 self.apply_project(project);
                 self.current_project_path = Some(path.clone());
-                self.startup.push_recent_project(path);
+                let summary = crate::project::ProjectSummary::from_project(&self.project_ref());
+                self.startup.push_recent_project(
+                    path,
+                    crate::startup::RecentProjectSummary {
+                        title: summary.title,
+                        modules: summary.modules,
+                        badges: summary.source_badges,
+                    },
+                );
+                self.saved_project_fingerprint = Some(self.project_fingerprint());
+                self.project_dirty = false;
                 log::info!("Project loaded");
             }
             Err(e) => log::error!("Failed to open project: {e}"),
@@ -530,10 +661,12 @@ impl eframe::App for PrintJunkApp {
                     if revision == self.impose_state.preview_revision {
                         self.impose_state.needs_regeneration = false;
                         // Load the preview bytes into the viewer (no disk round-trip)
-                        let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                            pdf_bytes,
-                            page_count,
-                        });
+                        if !pdf_bytes.is_empty() {
+                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
+                                pdf_bytes,
+                                page_count,
+                            });
+                        }
                     } else {
                         log::info!("Discarding preview for superseded imposition settings");
                     }
@@ -559,6 +692,157 @@ impl eframe::App for PrintJunkApp {
                     self.impose_state.preflight_issues.clone_from(&plan.issues);
                     self.impose_state.plan = Some(*plan);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                PdfUpdate::Typeset(update) => match update {
+                    TypesetUpdate::Imported {
+                        request_id,
+                        source,
+                        source_bytes,
+                        publication,
+                        style_mode,
+                        diagnostics,
+                        anchors,
+                        page_labels,
+                        pdf_bytes,
+                        page_count,
+                    } => {
+                        if request_id < self.typesetting_state.publication_request_id {
+                            continue;
+                        }
+                        self.typesetting_state.importing = false;
+                        self.typesetting_state.preview_rendering = false;
+                        self.typesetting_state.preview_rendered_revision = request_id;
+                        self.typesetting_state.import_error = None;
+                        self.typesetting_state.preview_page_count = page_count;
+                        self.typesetting_state.preview_anchors = anchors;
+                        self.typesetting_state.preview_page_labels = page_labels;
+                        self.typesetting_state.import = None;
+                        let experimental_fixed_layout = self
+                            .typesetting_state
+                            .publication
+                            .as_ref()
+                            .filter(|session| session.source == source)
+                            .is_some_and(|session| session.experimental_fixed_layout);
+                        self.typesetting_state.publication =
+                            Some(crate::views::PublicationSession {
+                                source,
+                                style_mode,
+                                experimental_fixed_layout,
+                                overrides: std::collections::HashMap::new(),
+                                diagnostics,
+                                source_bytes: (*source_bytes).clone(),
+                                publication: Some(publication),
+                            });
+                        if let Some(publication) = self
+                            .typesetting_state
+                            .publication
+                            .as_ref()
+                            .and_then(|session| session.publication.as_deref())
+                        {
+                            let reconciled =
+                                self.typesetting_state.edit_plan.reconciled_for(publication);
+                            if reconciled != self.typesetting_state.edit_plan {
+                                self.typesetting_state.edit_plan = reconciled;
+                                self.typesetting_state.needs_regeneration = true;
+                            }
+                            self.typesetting_state.structure_suggestions =
+                                pj_document::analyze_structure(publication);
+                        }
+                        self.progress = None;
+                        self.typesetting_state.last_full_preview_page_count = page_count;
+                        self.typesetting_state.last_full_preview_pdf =
+                            (!pdf_bytes.is_empty()).then(|| pdf_bytes.clone());
+                        if !pdf_bytes.is_empty() {
+                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
+                                pdf_bytes,
+                                page_count,
+                            });
+                        }
+                    }
+                    TypesetUpdate::Rendered {
+                        request_id,
+                        diagnostics,
+                        anchors,
+                        page_labels,
+                        pdf_bytes,
+                        page_count,
+                    } => {
+                        if request_id < self.typesetting_state.publication_request_id {
+                            continue;
+                        }
+                        self.typesetting_state.preview_rendering = false;
+                        self.typesetting_state.preview_rendered_revision = request_id;
+                        if let Some(session) = self.typesetting_state.publication.as_mut() {
+                            session.diagnostics = diagnostics;
+                        }
+                        self.typesetting_state.preview_page_count = page_count;
+                        self.typesetting_state.preview_anchors = anchors;
+                        self.typesetting_state.preview_page_labels = page_labels;
+                        self.progress = None;
+                        self.typesetting_state.last_full_preview_page_count = page_count;
+                        self.typesetting_state.last_full_preview_pdf = Some(pdf_bytes.clone());
+                        if self.typesetting_state.focused_preview.is_none() {
+                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
+                                pdf_bytes,
+                                page_count,
+                            });
+                        }
+                    }
+                    TypesetUpdate::Failed {
+                        request_id,
+                        diagnostics,
+                    } => {
+                        if request_id < self.typesetting_state.publication_request_id {
+                            continue;
+                        }
+                        self.typesetting_state.preview_rendering = false;
+                        if let Some(session) = self.typesetting_state.publication.as_mut() {
+                            session.diagnostics = diagnostics;
+                        }
+                        self.progress = None;
+                    }
+                    TypesetUpdate::FocusRendered {
+                        request_id,
+                        focus,
+                        pdf_bytes,
+                        page_count,
+                        focus_page,
+                    } => {
+                        if request_id != self.typesetting_state.focus_preview_request_id {
+                            continue;
+                        }
+                        self.typesetting_state.focus_preview_rendering = false;
+                        self.typesetting_state.focus_preview_error = None;
+                        if let Some(preview) = self.typesetting_state.focused_preview.as_mut()
+                            && preview.focus == focus
+                        {
+                            preview.page_count = page_count;
+                            self.typesetting_state.pending_preview_page = Some(focus_page);
+                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
+                                pdf_bytes,
+                                page_count,
+                            });
+                        }
+                    }
+                    TypesetUpdate::FocusFailed {
+                        request_id,
+                        focus,
+                        message,
+                    } => {
+                        if request_id != self.typesetting_state.focus_preview_request_id {
+                            continue;
+                        }
+                        self.typesetting_state.focus_preview_rendering = false;
+                        if self
+                            .typesetting_state
+                            .focused_preview
+                            .as_ref()
+                            .is_some_and(|preview| preview.focus == focus)
+                        {
+                            self.typesetting_state.focus_preview_error = Some(message);
+                        }
+                    }
+                },
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetPreviewGenerated {
                     pdf_bytes,
@@ -591,6 +875,7 @@ impl eframe::App for PrintJunkApp {
                     self.typesetting_state.importing = false;
                     self.typesetting_state.import_error = None;
                     self.typesetting_state.preview_page_count = page_count;
+                    self.typesetting_state.publication = None;
                     // Mirror the worker's title defaulting (the preview was compiled
                     // with it), so the Document section shows the effective title and
                     // later recompiles agree with what's on screen.
@@ -688,6 +973,12 @@ impl eframe::App for PrintJunkApp {
                 }
                 PdfUpdate::ViewerLoaded { doc_id, page_count } => {
                     let is_standalone_viewer = matches!(self.mode, Mode::Viewer);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let pending_typeset_page = if matches!(self.mode, Mode::Typesetting) {
+                        self.typesetting_state.pending_preview_page.take()
+                    } else {
+                        None
+                    };
                     // Cloned up front so we can hand it to a new ViewerState without
                     // a second borrow of `self` while `viewer_ref` is held.
                     let command_tx = self.command_tx.clone();
@@ -726,6 +1017,13 @@ impl eframe::App for PrintJunkApp {
                         let _ = self
                             .command_tx
                             .send(PdfCommand::ViewerClose { doc_id: old_id });
+                    }
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(page_index) = pending_typeset_page
+                        && let Some(viewer) = viewer_ref.as_mut()
+                    {
+                        viewer.navigate_to_page(page_index);
                     }
 
                     log::info!("Loaded PDF with {page_count} pages");
@@ -842,7 +1140,7 @@ impl eframe::App for PrintJunkApp {
                 ui.menu_button("☰", |ui| {
                     // Every item carries a leading emoji so the labels line up in
                     // a column (equal-width icon gutter), not ragged at the left.
-                    if ui.button("🏠 Show Startup Selector").clicked() {
+                    if ui.button("🏠 Home").clicked() {
                         self.show_startup = true;
                         ui.close();
                     }
@@ -883,7 +1181,11 @@ impl eframe::App for PrintJunkApp {
                     }
                 });
                 ui.separator();
-                crate::views::tab_bar::show_tabs(ui, &mut self.mode);
+                if self.show_startup {
+                    ui.label(egui::RichText::new("HOME").monospace().strong());
+                } else {
+                    crate::views::tab_bar::show_tabs(ui, &mut self.mode);
+                }
             });
         });
 
@@ -909,6 +1211,12 @@ impl eframe::App for PrintJunkApp {
                     && ui.link(&latest).clicked()
                 {
                     self.log_viewer_open = true;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.previous_project.is_some()
+                    && ui.button("Restore previous session").clicked()
+                {
+                    self.restore_previous_project();
                 }
             });
         });
@@ -982,27 +1290,75 @@ impl eframe::App for PrintJunkApp {
                     });
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| match self.mode {
-            Mode::Viewer => show_viewer(ui, &mut self.viewer_state, &self.command_tx),
-            Mode::Flashcards => show_flashcards(ui, &mut self.flashcard_state, &self.command_tx),
-            Mode::Impose => show_impose(ui, &mut self.impose_state, &self.command_tx),
-            Mode::Typesetting => {
+        #[cfg(not(target_arch = "wasm32"))]
+        let home_info = self.home_project_info();
+        let mut home_action = None;
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            if self.show_startup {
                 #[cfg(not(target_arch = "wasm32"))]
-                show_typesetting(ui, &mut self.typesetting_state, &self.command_tx);
+                {
+                    home_action = crate::startup::show_home(
+                        ui,
+                        &mut self.startup,
+                        home_info.as_ref(),
+                        self.previous_project.is_some(),
+                    );
+                }
                 #[cfg(target_arch = "wasm32")]
-                ui.centered_and_justified(|ui| {
-                    ui.label("Typesetting is only available in the desktop app.");
-                });
+                {
+                    home_action = crate::startup::show_home(ui, &mut self.startup, None, false);
+                }
+                return;
+            }
+            match self.mode {
+                Mode::Viewer => show_viewer(ui, &mut self.viewer_state, &self.command_tx),
+                Mode::Flashcards => {
+                    show_flashcards(ui, &mut self.flashcard_state, &self.command_tx);
+                }
+                Mode::Impose => show_impose(ui, &mut self.impose_state, &self.command_tx),
+                Mode::Typesetting => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    show_typesetting(ui, &mut self.typesetting_state, &self.command_tx);
+                    #[cfg(target_arch = "wasm32")]
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Typesetting is only available in the desktop app.");
+                    });
+                }
             }
         });
 
-        if self.show_startup {
-            crate::startup::show_startup_modal(
-                &ctx,
-                &mut self.mode,
-                &mut self.startup,
-                &mut self.show_startup,
-            );
+        if let Some(action) = home_action {
+            match action {
+                HomeAction::Continue => self.show_startup = false,
+                HomeAction::New(mode) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.start_new_project(mode);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.mode = mode;
+                        self.show_startup = false;
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                HomeAction::OpenProject => self.open_project_dialog(),
+                #[cfg(not(target_arch = "wasm32"))]
+                HomeAction::OpenRecent(path) => {
+                    self.open_project_path(path);
+                    self.show_startup = false;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                HomeAction::RestorePrevious => self.restore_previous_project(),
+                #[cfg(target_arch = "wasm32")]
+                HomeAction::OpenProject | HomeAction::RestorePrevious => {}
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fingerprint = self.project_fingerprint();
+            self.project_dirty = self
+                .saved_project_fingerprint
+                .is_none_or(|saved| saved != fingerprint);
         }
     }
 
@@ -1016,6 +1372,10 @@ impl eframe::App for PrintJunkApp {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = &self.current_project_path {
             eframe::set_value(storage, CURRENT_PROJECT_KEY, path);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(project) = &self.previous_project {
+            eframe::set_value(storage, PREVIOUS_PROJECT_KEY, project);
         }
     }
 }

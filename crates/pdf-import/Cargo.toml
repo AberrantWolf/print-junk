@@ -9,7 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pdf-typeset = { path = "../pdf-typeset" }
+pj-document = { path = "../pj-document" }
+pj-epub = { path = "../pj-epub" }
 ureq = "3.3"
 url = "2.5"
 regex = "1"

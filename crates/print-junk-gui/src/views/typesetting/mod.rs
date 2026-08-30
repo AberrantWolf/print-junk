@@ -3,10 +3,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use pdf_async_runtime::{
-    ArchiveStatus, AssetReport, PdfCommand, SectionOverrides, SharedAssets, SharedOutline,
+    ArchiveStatus, AssetReport, Diagnostic, PdfCommand, Publication, PublicationEditPlan,
+    SectionOverrides, SharedAssets, SharedOutline, StyleMode, TypesetCommand, TypesetTarget,
 };
 use pdf_typeset::{
     BreakPosition, Color, HAlign, ImportStats, InputFormat, PageBreakRule, TableBorder,
@@ -15,7 +17,7 @@ use pdf_typeset::{
 use pdf_units::Orientation;
 use tokio::sync::mpsc;
 
-mod outline;
+mod structure;
 
 use super::ViewerState;
 use crate::ui_components::{
@@ -23,10 +25,26 @@ use crate::ui_components::{
     section, section_heading,
 };
 
-/// A document imported from a URL / arXiv id / file. The raw HTML and the assets
-/// fetched during conversion are persisted (so restore is offline and re-applies
-/// importer improvements); the converted Typst artifact is cached in-memory only,
-/// for cheap recompiles on settings changes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TypesettingWorkspace {
+    #[default]
+    Source,
+    Structure,
+    Style,
+    Output,
+}
+
+#[derive(Debug, Clone)]
+pub struct FocusedPreview {
+    pub focus: pj_document::StructureId,
+    pub title: String,
+    pub page_count: usize,
+}
+
+/// A document imported from a URL / arXiv id / file. Raw content is retained in
+/// memory and embedded by explicit portable project saves, but is deliberately
+/// omitted from eframe's automatic settings persistence.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ImportSession {
@@ -34,14 +52,14 @@ pub struct ImportSession {
     pub source: String,
     /// The fetched raw payload (HTML or Markdown per [`ImportSession::kind`]),
     /// re-converted on restore.
-    #[serde(alias = "html")]
+    #[serde(alias = "html", skip_serializing)]
     pub payload: String,
     /// Which importer the payload feeds. Defaults to HTML so pre-`kind` saves
     /// (all of which were URL/arXiv HTML imports) restore correctly.
     #[serde(default = "default_import_kind")]
     pub kind: InputFormat,
     /// Assets fetched during conversion, keyed by `<img src>` (base64 in the save).
-    #[serde(with = "asset_base64")]
+    #[serde(deserialize_with = "asset_base64::deserialize", skip_serializing)]
     pub raw_assets: Vec<(String, Vec<u8>)>,
     /// Per-section hide / page-break overrides, keyed by stable section id —
     /// persisted, and re-applied after the offline re-conversion on restore.
@@ -77,20 +95,28 @@ pub struct ConvertedImport {
     pub conversion: pdf_async_runtime::ConversionOptions,
 }
 
-/// Serde for `raw_assets`: each asset's bytes are base64-encoded so the embedded
-/// cache stays compact text in both the `.pjproj` (JSON) and eframe auto-storage.
+/// Source-neutral publication session used by EPUB now and future importers.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PublicationSession {
+    pub source: String,
+    pub style_mode: StyleMode,
+    pub experimental_fixed_layout: bool,
+    pub overrides: SectionOverrides,
+    pub diagnostics: Vec<Diagnostic>,
+    /// Original package bytes, embedded by explicit v4 saves only.
+    #[serde(skip_serializing)]
+    pub source_bytes: Vec<u8>,
+    #[serde(skip)]
+    pub publication: Option<Arc<Publication>>,
+}
+
+/// Legacy v3 JSON projects stored assets as base64. Serialization remains for
+/// migration compatibility; v4 archives store bytes as deduplicated blobs.
 mod asset_base64 {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
-
-    pub fn serialize<S: Serializer>(assets: &[(String, Vec<u8>)], s: S) -> Result<S::Ok, S::Error> {
-        let encoded: Vec<(&str, String)> = assets
-            .iter()
-            .map(|(name, bytes)| (name.as_str(), STANDARD.encode(bytes)))
-            .collect();
-        encoded.serialize(s)
-    }
+    use serde::{Deserialize as _, Deserializer};
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
@@ -117,11 +143,21 @@ pub struct TypesettingState {
     pub source_text: String,
     pub format: InputFormat,
     pub config: TypesetConfig,
+    /// Explicit `.pjproj` saves embed imports by default; auto-restore never does.
+    pub include_imported_sources: bool,
+    /// Non-destructive structure changes shared by every source and renderer.
+    pub edit_plan: PublicationEditPlan,
+    /// Freely switchable task workspace; this is UI state, not document order.
+    pub workspace: TypesettingWorkspace,
+    pub preview_visible: bool,
+    pub structure_inspector_open: bool,
 
     /// An imported document, when the source is a fetched URL/arXiv/HTML rather
     /// than the editable text above. Persisted (raw HTML + assets) so it restores
     /// offline.
     pub import: Option<ImportSession>,
+    /// Shared publication pipeline session (currently EPUB).
+    pub publication: Option<PublicationSession>,
     /// The URL / arXiv id / path typed into the import field (not persisted).
     #[serde(skip)]
     pub import_input: String,
@@ -146,6 +182,44 @@ pub struct TypesettingState {
     pub needs_regeneration: bool,
     #[serde(skip)]
     pub preview_page_count: usize,
+    #[serde(skip)]
+    pub publication_request_id: u64,
+    #[serde(skip)]
+    pub structure_suggestions: Vec<pj_document::StructureSuggestion>,
+    #[serde(skip)]
+    pub selected_structure: Option<pj_document::StructureId>,
+    #[serde(skip)]
+    pub edit_undo: Vec<PublicationEditPlan>,
+    #[serde(skip)]
+    pub edit_redo: Vec<PublicationEditPlan>,
+    #[serde(skip)]
+    pub(crate) preview_fingerprint: u64,
+    #[serde(skip)]
+    pub(crate) preview_due: Option<Instant>,
+    #[serde(skip)]
+    pub preview_rendering: bool,
+    #[serde(skip)]
+    pub preview_rendered_revision: u64,
+    #[serde(skip)]
+    pub preview_anchors: Vec<pj_document::AnchorPlacement>,
+    #[serde(skip)]
+    pub preview_page_labels: Vec<pj_document::PageLabel>,
+    #[serde(skip)]
+    pub focus_preview_request_id: u64,
+    #[serde(skip)]
+    pub focus_preview_rendering: bool,
+    #[serde(skip)]
+    pub focused_preview: Option<FocusedPreview>,
+    #[serde(skip)]
+    pub focus_preview_error: Option<String>,
+    #[serde(skip)]
+    pub last_full_preview_pdf: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub last_full_preview_page_count: usize,
+    #[serde(skip)]
+    pub pending_preview_page: Option<usize>,
+    #[serde(skip)]
+    pub whole_book_preview_page: usize,
 }
 
 impl Default for TypesettingState {
@@ -155,7 +229,13 @@ impl Default for TypesettingState {
             source_text: String::new(),
             format: InputFormat::Markdown,
             config: TypesetConfig::default(),
+            include_imported_sources: true,
+            edit_plan: PublicationEditPlan::default(),
+            workspace: TypesettingWorkspace::Source,
+            preview_visible: true,
+            structure_inspector_open: false,
             import: None,
+            publication: None,
             import_input: String::new(),
             importing: false,
             import_error: None,
@@ -164,6 +244,25 @@ impl Default for TypesettingState {
             preview_viewer: None,
             needs_regeneration: false,
             preview_page_count: 0,
+            publication_request_id: 0,
+            structure_suggestions: Vec::new(),
+            selected_structure: None,
+            edit_undo: Vec::new(),
+            edit_redo: Vec::new(),
+            preview_fingerprint: 0,
+            preview_due: None,
+            preview_rendering: false,
+            preview_rendered_revision: 0,
+            preview_anchors: Vec::new(),
+            preview_page_labels: Vec::new(),
+            focus_preview_request_id: 0,
+            focus_preview_rendering: false,
+            focused_preview: None,
+            focus_preview_error: None,
+            last_full_preview_pdf: None,
+            last_full_preview_page_count: 0,
+            pending_preview_page: None,
+            whole_book_preview_page: 0,
         }
     }
 }
@@ -180,10 +279,19 @@ impl TypesettingState {
     /// the Cmd+O shortcut.
     pub fn open_file_dialog(&mut self, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
         if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Editable text", &["txt", "text"])
+            .pick_file()
+        {
+            self.load_source_file(path, command_tx);
+        }
+    }
+
+    pub fn import_file_dialog(&mut self, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
+        if let Some(path) = rfd::FileDialog::new()
             .add_filter(
-                "Text documents",
+                "Documents",
                 &[
-                    "md", "markdown", "mdown", "mkd", "txt", "text", "html", "htm", "xhtml",
+                    "md", "markdown", "mdown", "mkd", "html", "htm", "xhtml", "epub",
                 ],
             )
             .pick_file()
@@ -205,7 +313,23 @@ impl TypesettingState {
             .extension()
             .and_then(|e| e.to_str())
             .and_then(InputFormat::from_extension);
+        self.prepare_for_new_source();
         match fmt {
+            Some(InputFormat::Epub) => {
+                self.source_text.clear();
+                self.source_path = Some(path.clone());
+                self.import = None;
+                self.importing = true;
+                self.import_error = None;
+                let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Import {
+                    request_id: self.publication_request_id,
+                    source: path.to_string_lossy().into_owned(),
+                    source_bytes: None,
+                    config: self.config.clone(),
+                    style_mode: StyleMode::Publisher,
+                    experimental_fixed_layout: false,
+                }));
+            }
             Some(InputFormat::Markdown | InputFormat::Html) => {
                 // Route through the import pipeline. Clearing the editable buffer
                 // stops `maybe_regenerate` from firing a stale text preview while
@@ -225,6 +349,7 @@ impl TypesettingState {
                         self.format = f;
                     }
                     self.import = None;
+                    self.publication = None;
                     self.source_text = text;
                     self.source_path = Some(path);
                     self.needs_regeneration = true;
@@ -233,6 +358,38 @@ impl TypesettingState {
             },
         }
     }
+
+    /// Reset document-specific state before replacing the current source.
+    /// Layout-only rerenders deliberately do not call this, so they retain the
+    /// reader's page and anchor; a genuinely new document starts at its cover.
+    fn prepare_for_new_source(&mut self) {
+        // Advance both lanes before clearing their state. Results already in
+        // flight now carry older revisions and cannot revive the prior source.
+        self.publication_request_id = self.publication_request_id.wrapping_add(1);
+        self.focus_preview_request_id = self.focus_preview_request_id.wrapping_add(1);
+        self.publication = None;
+        self.import = None;
+        self.source_text.clear();
+        self.source_path = None;
+        self.edit_plan = PublicationEditPlan::default();
+        self.structure_suggestions.clear();
+        self.selected_structure = None;
+        self.edit_undo.clear();
+        self.edit_redo.clear();
+        self.focused_preview = None;
+        self.focus_preview_rendering = false;
+        self.focus_preview_error = None;
+        self.last_full_preview_pdf = None;
+        self.last_full_preview_page_count = 0;
+        self.preview_page_count = 0;
+        self.preview_rendering = false;
+        self.preview_due = None;
+        self.needs_regeneration = false;
+        self.whole_book_preview_page = 0;
+        self.pending_preview_page = Some(0);
+        self.preview_anchors.clear();
+        self.preview_page_labels.clear();
+    }
 }
 
 pub fn show_typesetting(
@@ -240,49 +397,362 @@ pub fn show_typesetting(
     state: &mut TypesettingState,
     command_tx: &mpsc::UnboundedSender<PdfCommand>,
 ) {
-    egui::Panel::left("typesetting_controls")
-        .min_size(320.0)
-        .show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Typesetting");
-                ui.add_space(2.0);
+    show_job_ticket(ui, state);
+    show_workspace_tabs(ui, state);
+    ui.separator();
 
-                source_section(ui, state, command_tx);
-                page_section(ui, state);
-                margins_section(ui, state);
+    let available_width = ui.available_width();
+    let narrow = available_width < 800.0;
+    let wide = available_width >= 1280.0;
+    if narrow {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut state.preview_visible, false, "Workspace");
+            ui.selectable_value(&mut state.preview_visible, true, "Preview");
+        });
+        ui.separator();
+        if state.preview_visible {
+            show_typeset_preview(ui, state, command_tx);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("typesetting-workspace-narrow-scroll")
+                .show(ui, |ui| {
+                    show_active_workspace(ui, state, command_tx, true, true);
+                });
+        }
+    } else {
+        egui::Panel::left("typesetting_workspace")
+            .resizable(true)
+            .default_size(370.0)
+            .min_size(300.0)
+            .max_size(540.0)
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("typesetting-workspace-scroll")
+                    .show(ui, |ui| {
+                        show_active_workspace(
+                            ui,
+                            state,
+                            command_tx,
+                            ui.available_width() < 380.0,
+                            !wide,
+                        );
+                    });
+            });
+        if wide
+            && state.workspace == TypesettingWorkspace::Structure
+            && state.structure_inspector_open
+            && structure::has_inspectable_selection(state)
+        {
+            egui::Panel::right("typesetting_structure_inspector")
+                .resizable(true)
+                .default_size(280.0)
+                .min_size(220.0)
+                .max_size(420.0)
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("typesetting-structure-inspector-scroll")
+                        .show(ui, |ui| {
+                            structure::show_inspector(ui, state, command_tx);
+                        });
+                });
+        }
+        show_typeset_preview(ui, state, command_tx);
+    }
+
+    maybe_regenerate(ui.ctx(), state, command_tx);
+}
+
+fn show_job_ticket(ui: &mut egui::Ui, state: &mut TypesettingState) {
+    let publication = state
+        .publication
+        .as_ref()
+        .and_then(|session| session.publication.as_deref());
+    let title = publication
+        .and_then(|publication| publication.metadata.title.as_deref())
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| {
+            (!state.config.doc_title.trim().is_empty()).then_some(state.config.doc_title.as_str())
+        })
+        .or_else(|| {
+            state
+                .source_path
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .and_then(|name| name.to_str())
+        })
+        .unwrap_or("Untitled publication");
+    let warning_count = state.publication.as_ref().map_or(0, |session| {
+        session
+            .diagnostics
+            .iter()
+            .filter(|item| item.severity == pj_document::Severity::Warning)
+            .count()
+    });
+    let error_count = state.publication.as_ref().map_or(0, |session| {
+        session
+            .diagnostics
+            .iter()
+            .filter(|item| item.severity == pj_document::Severity::Error)
+            .count()
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.heading(title);
+        if let Some(publication) = publication {
+            let layout = if publication.is_mixed_layout() {
+                "Mixed layout"
+            } else if publication
+                .reading_order
+                .iter()
+                .any(|item| item.layout == pj_document::LayoutIntent::Fixed)
+            {
+                "Fixed layout"
+            } else {
+                "Reflowable"
+            };
+            ui.label(egui::RichText::new(layout).monospace().weak());
+            ui.label(
+                egui::RichText::new(format!("{} spine item(s)", publication.reading_order.len()))
+                    .monospace()
+                    .weak(),
+            );
+        }
+        let preview_state = if error_count > 0 {
+            "Blocked"
+        } else if state.preview_rendering {
+            "Updating…"
+        } else if state.needs_regeneration {
+            "Out of date"
+        } else {
+            "Current"
+        };
+        ui.label(egui::RichText::new(preview_state).strong());
+        if state.preview_page_count > 0 {
+            ui.label(format!("{} pages", state.preview_page_count));
+        }
+        if warning_count > 0 {
+            ui.label(format!("{warning_count} warning(s)"));
+        }
+    });
+    if let Some(session) = state.publication.as_mut() {
+        let retypeset_available = session.publication.as_ref().is_none_or(|publication| {
+            publication
+                .reading_order
+                .iter()
+                .all(|item| item.layout == pj_document::LayoutIntent::Reflowable)
+        });
+        if !retypeset_available && session.style_mode == StyleMode::Retypeset {
+            session.style_mode = StyleMode::Publisher;
+            state.needs_regeneration = true;
+        }
+        let before = session.style_mode;
+        if retypeset_available {
+            egui::ComboBox::from_id_salt("typesetting-style-mode")
+                .selected_text(match session.style_mode {
+                    StyleMode::Publisher => "Publisher styling",
+                    StyleMode::Retypeset => "Retypeset",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut session.style_mode,
+                        StyleMode::Publisher,
+                        "Publisher styling",
+                    );
+                    ui.selectable_value(&mut session.style_mode, StyleMode::Retypeset, "Retypeset");
+                });
+        } else {
+            ui.label("Publisher styling").on_hover_text(
+                "This publication contains fixed-layout content. Retypeset is unavailable because fixed pages must not be silently converted into flowing text.",
+            );
+        }
+        if before != session.style_mode {
+            state.needs_regeneration = true;
+        }
+    }
+}
+
+fn show_workspace_tabs(ui: &mut egui::Ui, state: &mut TypesettingState) {
+    ui.horizontal(|ui| {
+        for (workspace, label) in [
+            (TypesettingWorkspace::Source, "Source"),
+            (TypesettingWorkspace::Structure, "Structure"),
+            (TypesettingWorkspace::Style, "Style"),
+            (TypesettingWorkspace::Output, "Output"),
+        ] {
+            ui.selectable_value(&mut state.workspace, workspace, label);
+        }
+    });
+}
+
+fn show_active_workspace(
+    ui: &mut egui::Ui,
+    state: &mut TypesettingState,
+    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    compact: bool,
+    inline_inspector: bool,
+) {
+    match state.workspace {
+        TypesettingWorkspace::Source => {
+            ui.heading("Source");
+            source_section(ui, state, command_tx);
+        }
+        TypesettingWorkspace::Structure => {
+            structure::show(ui, state, command_tx, compact, inline_inspector);
+        }
+        TypesettingWorkspace::Style => {
+            ui.heading("Style");
+            page_section(ui, state);
+            margins_section(ui, state);
+            let publisher = state
+                .publication
+                .as_ref()
+                .is_some_and(|session| session.style_mode == StyleMode::Publisher);
+            if publisher {
+                ui.label(egui::RichText::new("Publisher styling preserves the source typography. Print Junk controls trim, margins, and page placement.").small().weak());
+            } else {
                 fonts_section(ui, state);
                 headings_section(ui, state);
                 spacing_section(ui, state);
                 tables_section(ui, state);
                 page_breaks_section(ui, state);
                 document_section(ui, state);
-                actions_section(ui, state, command_tx);
+            }
+        }
+        TypesettingWorkspace::Output => {
+            ui.heading("Output");
+            output_summary(ui, state);
+            actions_section(ui, state, command_tx);
+        }
+    }
+}
 
-                // Regenerate the preview once per frame, AFTER every section has
-                // had a chance to flag a change. This must run last — if it ran
-                // earlier, changes made by later sections (fonts, margins, …)
-                // would be missed until some future frame.
-                maybe_regenerate(state, command_tx);
-            });
-        });
+fn output_summary(ui: &mut egui::Ui, state: &TypesettingState) {
+    let (page_width_mm, page_height_mm) = state
+        .config
+        .page_size
+        .dimensions_with_orientation(state.config.orientation);
+    ui.label(format!(
+        "Preview: {} physical page(s)",
+        state.preview_page_count
+    ));
+    ui.label(format!(
+        "Trim: {:.1} × {:.1} mm · inner/outer margins {:.1}/{:.1} mm",
+        page_width_mm, page_height_mm, state.config.margin_inner_mm, state.config.margin_outer_mm,
+    ));
+    let recto_starts = state
+        .edit_plan
+        .operations
+        .iter()
+        .filter(|edit| {
+            matches!(
+                edit,
+                pj_document::PublicationEdit::SetPageStart {
+                    value: Some(pj_document::PageStart::Recto),
+                    ..
+                }
+            )
+        })
+        .count();
+    if recto_starts > 0 {
+        ui.label(format!("{recto_starts} explicit recto chapter start(s)"));
+    }
+    if let Some(session) = &state.publication {
+        if session.diagnostics.is_empty() {
+            ui.label("Preflight: no issues reported");
+        }
+        for diagnostic in &session.diagnostics {
+            let prefix = match diagnostic.severity {
+                pj_document::Severity::Info => "Info",
+                pj_document::Severity::Warning => "Warning",
+                pj_document::Severity::Error => "Blocked",
+            };
+            ui.label(format!("{prefix}: {}", diagnostic.message));
+        }
+    }
+}
 
-    // The document outline rail (imported documents only) sits between the
-    // controls and the preview. Shown after `maybe_regenerate` ran for this
-    // frame, so its toggles surface on the next frame's regenerate pass.
-    outline::show_outline_rail(ui, state);
-
+fn show_typeset_preview(
+    ui: &mut egui::Ui,
+    state: &mut TypesettingState,
+    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+) {
     let page_count = state.preview_page_count;
-    let has_content = !state.source_text.trim().is_empty() || state.import.is_some();
-    let overlay = (page_count > 0).then(|| format!("Preview: {page_count} page(s)"));
+    let has_content = !state.source_text.trim().is_empty()
+        || state.import.is_some()
+        || state.publication.is_some();
+    if let Some(focus) = &state.focused_preview {
+        let status = if state.focus_preview_rendering {
+            "rendering…".to_owned()
+        } else {
+            format!("{} local page(s)", focus.page_count)
+        };
+        let title = focus.title.clone();
+        let focus_id = focus.focus.0.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("SOURCE PROOF · {title} · {status}"))
+                    .monospace()
+                    .strong(),
+            )
+            .on_hover_text(format!(
+                "Local proof for {focus_id}; page numbers are not final book folios"
+            ));
+            if ui
+                .add_enabled(
+                    state.last_full_preview_pdf.is_some(),
+                    egui::Button::new("Return to whole book"),
+                )
+                .clicked()
+            {
+                restore_whole_book_preview(state, command_tx, state.whole_book_preview_page);
+            }
+        });
+    }
+    let overlay = state.focused_preview.as_ref().map_or_else(
+        || {
+            (page_count > 0).then(|| {
+                if state.preview_rendering {
+                    format!("Book proof: {page_count} page(s) · updating…")
+                } else {
+                    format!("Book proof: {page_count} page(s)")
+                }
+            })
+        },
+        |focus| {
+            (focus.page_count > 0)
+                .then(|| format!("Source-local proof: {} page(s)", focus.page_count))
+        },
+    );
     super::preview::show_preview_pane(ui, &mut state.preview_viewer, command_tx, overlay, |ui| {
         if has_content {
-            ui.heading("Ready to Typeset");
-            ui.label("Adjust settings to update the preview");
+            ui.heading("Preparing preview");
+            ui.label("The last valid proof stays visible while updates render");
         } else {
-            ui.heading("No Document");
-            ui.label("Open a file, or import from a URL / arXiv id");
+            ui.heading("No document");
+            ui.label("Open editable text or import a document in Source");
         }
     });
+}
+
+fn restore_whole_book_preview(
+    state: &mut TypesettingState,
+    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    page_index: usize,
+) -> bool {
+    let Some(pdf_bytes) = state.last_full_preview_pdf.clone() else {
+        return false;
+    };
+    // Leaving a local proof is a revision transition. Any local render already
+    // in flight must not be allowed to replace the restored book afterward.
+    state.focus_preview_request_id = state.focus_preview_request_id.wrapping_add(1);
+    state.focused_preview = None;
+    state.focus_preview_rendering = false;
+    state.focus_preview_error = None;
+    state.pending_preview_page = Some(page_index);
+    let _ = command_tx.send(PdfCommand::ViewerLoadBytes {
+        pdf_bytes,
+        page_count: state.last_full_preview_page_count,
+    });
+    true
 }
 
 // =============================================================================
@@ -296,10 +766,21 @@ fn source_section(
 ) {
     section(ui, "ts_source_sec", "Source", true, |ui| {
         import_row(ui, state, command_tx);
-        if state.import.is_some() {
+        if state.publication.is_some() {
+            publication_source(ui, state, command_tx);
+        } else if state.import.is_some() {
             imported_source(ui, state, command_tx);
         } else {
             editable_source(ui, state, command_tx);
+        }
+        if state.import.is_some() || state.publication.is_some() {
+            ui.checkbox(
+                &mut state.include_imported_sources,
+                "Include imported sources and assets in project files",
+            )
+            .on_hover_text(
+                "Explicit .pjproj saves are portable by default. Automatic app restore stores references only.",
+            );
         }
     });
 }
@@ -323,13 +804,33 @@ fn import_row(
         go = (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && ready)
             || (ui.add_enabled(ready, egui::Button::new("Import")).clicked());
     });
+    if ui
+        .button("Import document…")
+        .on_hover_text("Import Markdown, HTML/XHTML, or EPUB; required assets are included in explicit project files by default")
+        .clicked()
+    {
+        state.import_file_dialog(command_tx);
+    }
     if go {
+        state.prepare_for_new_source();
         state.importing = true;
         state.import_error = None;
-        let _ = command_tx.send(PdfCommand::TypesetImport {
-            source: state.import_input.trim().to_string(),
-            config: state.config.clone(),
-        });
+        let source = state.import_input.trim().to_string();
+        if source.to_ascii_lowercase().ends_with(".epub") {
+            let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Import {
+                request_id: state.publication_request_id,
+                source,
+                source_bytes: None,
+                config: state.config.clone(),
+                style_mode: StyleMode::Publisher,
+                experimental_fixed_layout: false,
+            }));
+        } else {
+            let _ = command_tx.send(PdfCommand::TypesetImport {
+                source,
+                config: state.config.clone(),
+            });
+        }
     }
     if state.importing {
         ui.horizontal(|ui| {
@@ -339,6 +840,111 @@ fn import_row(
     }
     if let Some(err) = &state.import_error {
         ui.colored_label(egui::Color32::from_rgb(200, 60, 60), err);
+    }
+}
+
+fn publication_source(
+    ui: &mut egui::Ui,
+    state: &mut TypesettingState,
+    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+) {
+    let Some(session) = state.publication.as_mut() else {
+        return;
+    };
+    ui.add_space(4.0);
+    if let Some(publication) = &session.publication {
+        if let Some(title) = &publication.metadata.title {
+            ui.label(egui::RichText::new(title).strong());
+        }
+        let fixed = publication
+            .reading_order
+            .iter()
+            .filter(|item| item.layout == pdf_async_runtime::PublicationLayoutIntent::Fixed)
+            .count();
+        let layout = if fixed == 0 {
+            "reflowable"
+        } else if fixed == publication.reading_order.len() {
+            "fixed layout"
+        } else {
+            "mixed layout"
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{} spine item(s), {layout}",
+                publication.reading_order.len()
+            ))
+            .small()
+            .weak(),
+        );
+        let image_count = publication
+            .assets
+            .iter()
+            .filter(|asset| {
+                asset
+                    .media_type
+                    .as_deref()
+                    .is_some_and(|media_type| media_type.starts_with("image/"))
+            })
+            .count();
+        ui.label(
+            egui::RichText::new(format!(
+                "{} packaged asset(s), {image_count} image(s)",
+                publication.assets.len()
+            ))
+            .small()
+            .weak(),
+        );
+    } else {
+        ui.label(egui::RichText::new("Publication unavailable; reload the source").small());
+    }
+
+    ui.label(
+        egui::RichText::new("Rendering mode is controlled by the job ticket above.")
+            .small()
+            .weak(),
+    );
+    if ui
+        .checkbox(
+            &mut session.experimental_fixed_layout,
+            "Render complex fixed layout experimentally",
+        )
+        .on_hover_text(
+            "Uses the HTML layout engine after preflight; browser-level fidelity is not guaranteed",
+        )
+        .changed()
+    {
+        state.needs_regeneration = true;
+    }
+    for diagnostic in &session.diagnostics {
+        ui.colored_label(
+            egui::Color32::from_rgb(220, 170, 80),
+            egui::RichText::new(format!("{}: {}", diagnostic.code, diagnostic.message)).small(),
+        );
+    }
+
+    let source = session.source.clone();
+    let style_mode = session.style_mode;
+    let experimental_fixed_layout = session.experimental_fixed_layout;
+    let mut reload = false;
+    let mut clear = false;
+    ui.horizontal(|ui| {
+        reload = ui.button("⟳ Reload").clicked();
+        clear = ui.button("✖ Clear import").clicked();
+    });
+    if reload {
+        state.importing = true;
+        state.publication_request_id = state.publication_request_id.wrapping_add(1);
+        let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Import {
+            request_id: state.publication_request_id,
+            source,
+            source_bytes: None,
+            config: state.config.clone(),
+            style_mode,
+            experimental_fixed_layout,
+        }));
+    } else if clear {
+        state.publication = None;
+        state.preview_page_count = 0;
     }
 }
 
@@ -506,7 +1112,7 @@ fn editable_source(
             .and_then(|p| p.file_name())
             .map_or_else(|| "(untitled)".to_string(), |n| n.to_string_lossy().into());
         ui.label(name);
-        if ui.button("Open...").clicked() {
+        if ui.button("Open editable text…").clicked() {
             state.open_file_dialog(command_tx);
         }
     });
@@ -538,8 +1144,55 @@ fn editable_source(
 /// Send a fresh preview request if any setting changed this frame. Call once,
 /// after all sections, so no section's change is missed. Routes to the import
 /// recompile/reconvert path when a document is imported, else the text path.
-fn maybe_regenerate(state: &mut TypesettingState, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
-    if let Some(import) = &mut state.import {
+fn maybe_regenerate(
+    ctx: &egui::Context,
+    state: &mut TypesettingState,
+    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&state.config)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    state.source_text.hash(&mut hasher);
+    state.edit_plan.revision.hash(&mut hasher);
+    if let Some(session) = &state.publication {
+        session.style_mode.hash(&mut hasher);
+        session.experimental_fixed_layout.hash(&mut hasher);
+    }
+    let fingerprint = hasher.finish();
+    if fingerprint != state.preview_fingerprint {
+        state.preview_fingerprint = fingerprint;
+        state.needs_regeneration = true;
+        state.preview_due = Some(Instant::now() + Duration::from_millis(200));
+    }
+    if let Some(due) = state.preview_due {
+        let now = Instant::now();
+        if now < due {
+            ctx.request_repaint_after(due.duration_since(now));
+            return;
+        }
+        state.preview_due = None;
+    }
+    if state.needs_regeneration
+        && let Some(session) = &state.publication
+        && let Some(publication) = &session.publication
+    {
+        state.needs_regeneration = false;
+        state.publication_request_id = state.publication_request_id.wrapping_add(1);
+        state.preview_rendering = true;
+        let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Render {
+            request_id: state.publication_request_id,
+            publication: publication.clone(),
+            edits: Arc::new(state.edit_plan.clone()),
+            config: state.config.clone(),
+            style_mode: session.style_mode,
+            overrides: session.overrides.clone(),
+            experimental_fixed_layout: session.experimental_fixed_layout,
+            target: TypesetTarget::Preview,
+        }));
+    } else if let Some(import) = &mut state.import {
         match &import.converted {
             // Conversion options changed: rebuild from the cached raw source and
             // assets. Layout-only settings keep the cheap compile path.
@@ -602,7 +1255,7 @@ fn page_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
     section(ui, "ts_page_sec", "Page", true, |ui| {
         form(ui, "ts_page", |ui| {
             changed |= form_row(ui, "Page size", |ui| {
-                enum_combo(ui, "ts_paper", &mut c.page_size, &STANDARD_PAPER_SIZES)
+                enum_combo(ui, "ts_paper", &mut c.page_size, STANDARD_PAPER_SIZES)
             });
             changed |= form_row(ui, "Orientation", |ui| {
                 enum_combo(ui, "ts_orientation", &mut c.orientation, &orientations)
@@ -735,11 +1388,17 @@ fn headings_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
             changed |= form_row(ui, "Space below", |ui| {
                 num_field(ui, &mut st.space_below_mm, 0.0..=40.0, " mm")
             });
+            let starts = [
+                (pdf_typeset::PageStart::Continue, "Continue"),
+                (pdf_typeset::PageStart::Next, "Next page"),
+                (pdf_typeset::PageStart::Recto, "Recto"),
+                (pdf_typeset::PageStart::Verso, "Verso"),
+            ];
             changed |= form_row_info(
                 ui,
-                "New page",
-                "Start this heading on a new page (e.g. chapters)",
-                |ui| ui.checkbox(&mut st.start_new_page, "").changed(),
+                "Page start",
+                "Choose a physical leaf side for chapter openers",
+                |ui| enum_combo(ui, "ts_heading_page_start", &mut st.page_start, &starts),
             );
         });
     });
@@ -1025,52 +1684,103 @@ fn actions_section(
         .as_ref()
         .map(|i| i.overrides.clone())
         .unwrap_or_default();
-    let has_output = converted.is_some() || !state.source_text.trim().is_empty();
+    let publication = state
+        .publication
+        .as_ref()
+        .and_then(|session| session.publication.clone());
+    let has_output =
+        publication.is_some() || converted.is_some() || !state.source_text.trim().is_empty();
+    let blocked = state.publication.as_ref().is_some_and(|session| {
+        session
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == pj_document::Severity::Error)
+    });
+    let can_output = has_output && !blocked;
+
+    if blocked {
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 75, 70),
+            "Resolve blocking preflight errors before producing output.",
+        );
+    }
 
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(has_output, egui::Button::new("💾 Save PDF…"))
+            .add_enabled(can_output, egui::Button::new("💾 Save PDF…"))
             .clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("PDF", &["pdf"])
                 .set_file_name("typeset.pdf")
                 .save_file()
         {
-            let _ = command_tx.send(match &converted {
-                Some(conv) => PdfCommand::TypesetGenerateImported {
-                    body: conv.body.clone(),
-                    assets: conv.assets.clone(),
-                    outline: conv.outline.clone(),
-                    overrides: overrides.clone(),
-                    config: state.config.clone(),
-                    output_path: path,
-                },
-                None => PdfCommand::TypesetGenerate {
-                    input: state.to_input(),
-                    config: state.config.clone(),
-                    output_path: path,
-                },
-            });
+            if let Some(publication) = &publication {
+                if let Some(session) = &state.publication {
+                    state.publication_request_id = state.publication_request_id.wrapping_add(1);
+                    let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Render {
+                        request_id: state.publication_request_id,
+                        publication: publication.clone(),
+                        edits: Arc::new(state.edit_plan.clone()),
+                        config: state.config.clone(),
+                        style_mode: session.style_mode,
+                        overrides: session.overrides.clone(),
+                        experimental_fixed_layout: session.experimental_fixed_layout,
+                        target: TypesetTarget::File(path),
+                    }));
+                }
+            } else {
+                let _ = command_tx.send(match &converted {
+                    Some(conv) => PdfCommand::TypesetGenerateImported {
+                        body: conv.body.clone(),
+                        assets: conv.assets.clone(),
+                        outline: conv.outline.clone(),
+                        overrides: overrides.clone(),
+                        config: state.config.clone(),
+                        output_path: path,
+                    },
+                    None => PdfCommand::TypesetGenerate {
+                        input: state.to_input(),
+                        config: state.config.clone(),
+                        output_path: path,
+                    },
+                });
+            }
         }
 
         if ui
-            .add_enabled(has_output, egui::Button::new("📑 Send to Impose"))
+            .add_enabled(can_output, egui::Button::new("📑 Send to Impose"))
             .on_hover_text("Typeset and load the result into the imposition mode")
             .clicked()
         {
-            let _ = command_tx.send(match &converted {
-                Some(conv) => PdfCommand::TypesetSendImportedToImpose {
-                    body: conv.body.clone(),
-                    assets: conv.assets.clone(),
-                    outline: conv.outline.clone(),
-                    overrides: overrides.clone(),
-                    config: state.config.clone(),
-                },
-                None => PdfCommand::TypesetSendToImpose {
-                    input: state.to_input(),
-                    config: state.config.clone(),
-                },
-            });
+            if let Some(publication) = &publication {
+                if let Some(session) = &state.publication {
+                    state.publication_request_id = state.publication_request_id.wrapping_add(1);
+                    let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Render {
+                        request_id: state.publication_request_id,
+                        publication: publication.clone(),
+                        edits: Arc::new(state.edit_plan.clone()),
+                        config: state.config.clone(),
+                        style_mode: session.style_mode,
+                        overrides: session.overrides.clone(),
+                        experimental_fixed_layout: session.experimental_fixed_layout,
+                        target: TypesetTarget::Impose,
+                    }));
+                }
+            } else {
+                let _ = command_tx.send(match &converted {
+                    Some(conv) => PdfCommand::TypesetSendImportedToImpose {
+                        body: conv.body.clone(),
+                        assets: conv.assets.clone(),
+                        outline: conv.outline.clone(),
+                        overrides: overrides.clone(),
+                        config: state.config.clone(),
+                    },
+                    None => PdfCommand::TypesetSendToImpose {
+                        input: state.to_input(),
+                        config: state.config.clone(),
+                    },
+                });
+            }
         }
     });
 }
@@ -1080,7 +1790,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn import_session_round_trips_assets_as_base64() {
+    fn import_session_auto_persistence_omits_payload_and_assets() {
         let session = ImportSession {
             source: "arXiv:1706.03762".into(),
             payload: "<p>hi</p>".into(),
@@ -1102,8 +1812,8 @@ mod tests {
             reconvert_requested: true,
         };
         let json = serde_json::to_string(&session).unwrap();
-        // Asset bytes are base64 text, not a numeric array; transient fields skipped.
-        assert!(json.contains("AAEC/w=="), "assets should be base64: {json}");
+        assert!(!json.contains("<p>hi</p>"), "payload is transient: {json}");
+        assert!(!json.contains("AAEC/w=="), "assets are transient: {json}");
         assert!(
             !json.contains("converted"),
             "converted is transient: {json}"
@@ -1111,7 +1821,8 @@ mod tests {
 
         let back: ImportSession = serde_json::from_str(&json).unwrap();
         assert_eq!(back.source, session.source);
-        assert_eq!(back.raw_assets, session.raw_assets);
+        assert!(back.raw_assets.is_empty());
+        assert!(back.payload.is_empty());
         assert!(back.converted.is_none());
         assert!(!back.reconvert_requested);
     }
@@ -1135,6 +1846,76 @@ mod tests {
         let mut conversion = base;
         conversion.smart_punctuation = !conversion.smart_punctuation;
         assert!(conversion_changed(&converted, &conversion));
+    }
+
+    #[test]
+    fn replacing_the_source_starts_its_preview_at_the_cover() {
+        let mut state = TypesettingState {
+            publication_request_id: 7,
+            focus_preview_request_id: 4,
+            publication: Some(PublicationSession {
+                source: "old.epub".into(),
+                style_mode: StyleMode::Publisher,
+                experimental_fixed_layout: false,
+                overrides: SectionOverrides::new(),
+                diagnostics: Vec::new(),
+                source_bytes: vec![1, 2, 3],
+                publication: Some(Arc::new(pj_document::Publication::default())),
+            }),
+            whole_book_preview_page: 10,
+            selected_structure: Some(pj_document::StructureId::new("old-section")),
+            preview_page_labels: vec![pj_document::PageLabel {
+                physical_page: 11,
+                label: "11".into(),
+            }],
+            ..TypesettingState::default()
+        };
+
+        state.prepare_for_new_source();
+
+        assert_eq!(state.pending_preview_page, Some(0));
+        assert_eq!(state.whole_book_preview_page, 0);
+        assert_eq!(state.publication_request_id, 8);
+        assert_eq!(state.focus_preview_request_id, 5);
+        assert!(state.publication.is_none());
+        assert!(state.selected_structure.is_none());
+        assert!(state.preview_page_labels.is_empty());
+    }
+
+    #[test]
+    fn restoring_the_book_invalidates_local_proofs_and_loads_the_current_book() {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let mut state = TypesettingState {
+            focus_preview_request_id: 12,
+            focused_preview: Some(FocusedPreview {
+                focus: pj_document::StructureId::new("adventure-iv"),
+                title: "Adventure IV".into(),
+                page_count: 3,
+            }),
+            focus_preview_rendering: true,
+            focus_preview_error: Some("stale failure".into()),
+            last_full_preview_pdf: Some(vec![1, 2, 3]),
+            last_full_preview_page_count: 240,
+            ..TypesettingState::default()
+        };
+
+        assert!(restore_whole_book_preview(&mut state, &command_tx, 17));
+
+        assert_eq!(state.focus_preview_request_id, 13);
+        assert!(state.focused_preview.is_none());
+        assert!(!state.focus_preview_rendering);
+        assert!(state.focus_preview_error.is_none());
+        assert_eq!(state.pending_preview_page, Some(17));
+        match command_rx.try_recv().unwrap() {
+            PdfCommand::ViewerLoadBytes {
+                pdf_bytes,
+                page_count,
+            } => {
+                assert_eq!(pdf_bytes, vec![1, 2, 3]);
+                assert_eq!(page_count, 240);
+            }
+            command => panic!("unexpected command: {command:?}"),
+        }
     }
 
     /// A save written before `payload`/`kind` existed (the field was `html`, with

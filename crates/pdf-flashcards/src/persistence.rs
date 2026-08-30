@@ -28,7 +28,7 @@ pub struct FlashcardDeck {
 async fn write_json<T: serde::Serialize>(value: &T, path: impl AsRef<Path>) -> Result<()> {
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| FlashcardError::Config(format!("Failed to serialize: {e}")))?;
-    tokio::fs::write(path, json).await?;
+    crate::async_fs::write(path, json).await?;
     Ok(())
 }
 
@@ -61,7 +61,7 @@ pub enum LoadedFile {
 /// A deck is tried first: its JSON object has `options` and `cards` keys that a
 /// flat layout file lacks, so the two shapes are unambiguous.
 pub async fn load_flashcard_file(path: impl AsRef<Path>) -> Result<LoadedFile> {
-    let bytes = tokio::fs::read(path).await?;
+    let bytes = crate::async_fs::read(path).await?;
 
     if let Ok(deck) = serde_json::from_slice::<FlashcardDeck>(&bytes) {
         return Ok(LoadedFile::Deck(deck));
@@ -142,7 +142,7 @@ mod tests {
             "row_spacing_mm": 5, "column_spacing_mm": 5,
             "font_size_pt": 18
         }"#;
-        tokio::fs::write(&path, legacy).await.unwrap();
+        crate::async_fs::write(&path, legacy).await.unwrap();
 
         match load_flashcard_file(&path).await.unwrap() {
             LoadedFile::Layout(o) => {

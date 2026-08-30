@@ -331,14 +331,10 @@ mod tests {
     /// larger than `LaTeXML`'s preview-resolution rendering would be.
     #[test]
     fn upgrades_xn_to_print_resolution_png() {
-        let pdf = pdf_typeset::typeset(
-            &pdf_typeset::TypesetInput {
-                text: "Figure".to_string(),
-                format: pdf_typeset::InputFormat::Plaintext,
-            },
-            &pdf_typeset::TypesetConfig::default(),
-        )
-        .expect("a small PDF figure");
+        // Keep acquisition independent of the output backend, including in
+        // tests. This checked-in PDF is sufficient to exercise the shared
+        // platen rasterizer without restoring the former dependency cycle.
+        let pdf = include_bytes!("../../../samples/40-pages.pdf").to_vec();
 
         let mut files = HashMap::new();
         files.insert(

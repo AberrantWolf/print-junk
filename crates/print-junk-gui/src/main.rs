@@ -103,26 +103,28 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-// WASM entry point
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::*;
+fn main() {
+    use wasm_bindgen::JsCast as _;
 
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen(start)]
-pub async fn wasm_main() {
     console_error_panic_hook::set_once();
-
-    let web_options = eframe::WebOptions::default();
-    eframe::WebRunner::new()
-        .start(
-            "print_junk_canvas",
-            web_options,
-            Box::new(|cc| {
-                setup_fonts(&cc.egui_ctx);
-                theme::apply(&cc.egui_ctx);
-                Ok(Box::new(app::PrintJunkApp::new(cc)))
-            }),
-        )
-        .await
-        .expect("Failed to start eframe");
+    wasm_bindgen_futures::spawn_local(async {
+        let canvas = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.get_element_by_id("print_junk_canvas"))
+            .and_then(|element| element.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+            .expect("print_junk_canvas is missing or is not a canvas");
+        eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|cc| {
+                    setup_fonts(&cc.egui_ctx);
+                    theme::apply(&cc.egui_ctx);
+                    Ok(Box::new(app::PrintJunkApp::new(cc)))
+                }),
+            )
+            .await
+            .expect("Failed to start eframe");
+    });
 }

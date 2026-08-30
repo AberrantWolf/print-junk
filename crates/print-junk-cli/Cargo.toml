@@ -16,6 +16,7 @@ pdf-impose = { path = "../pdf-impose", features = ["raster-bleed"] }
 pdf-units = { path = "../pdf-units" }
 pdf-typeset = { path = "../pdf-typeset" }
 pdf-import = { path = "../pdf-import" }
+pj-html = { path = "../pj-html" }
 clap.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+pj-document = { path = "../pj-document" }
+pj-html = { path = "../pj-html", features = ["publisher"] }
 pdf-units = { path = "../pdf-units" }
 pdf-geometry = { path = "../pdf-geometry" }
 lopdf.workspace = true
@@ -34,3 +36,5 @@ ratex-types = "0.1.11"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
+base64 = "0.22"
+image.workspace = true

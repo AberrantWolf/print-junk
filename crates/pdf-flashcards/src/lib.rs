@@ -16,3 +16,4 @@ pub use persistence::{FlashcardDeck, LoadedFile, load_flashcard_file};
 pub use summary::FlashcardSummary;
 pub use table::{ColumnRole, CsvTable};
 pub use types::{Flashcard, FlashcardError, FlashcardWarning, Result};
+mod async_fs;

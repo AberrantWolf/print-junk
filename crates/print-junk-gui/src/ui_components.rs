@@ -147,16 +147,7 @@ pub fn num_field<T: egui::emath::Numeric>(
 }
 
 /// The standard named paper sizes offered in pickers (excludes `Custom`).
-pub const STANDARD_PAPER_SIZES: [(PaperSize, &str); 8] = [
-    (PaperSize::Letter, "Letter"),
-    (PaperSize::Legal, "Legal"),
-    (PaperSize::Tabloid, "Tabloid"),
-    (PaperSize::A3, "A3"),
-    (PaperSize::A4, "A4"),
-    (PaperSize::A5, "A5"),
-    (PaperSize::B4, "B4"),
-    (PaperSize::B5, "B5"),
-];
+pub const STANDARD_PAPER_SIZES: &[(PaperSize, &str)] = PaperSize::STANDARD;
 
 /// Control-only enum dropdown (no label), filling the available width — for use
 /// as the control inside a [`form_row`].
@@ -201,6 +192,7 @@ where
 }
 
 /// Enum selector using `ComboBox`
+#[cfg(not(target_arch = "wasm32"))]
 pub fn enum_selector<T>(
     ui: &mut egui::Ui,
     id: &str,

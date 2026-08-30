@@ -198,6 +198,7 @@ impl FlashcardState {
         self.duplex = options.duplex;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn normalize_legacy_measurements(&mut self) {
         for value in [
             &mut self.margin_top,
@@ -309,6 +310,7 @@ fn show_input_section(
     ui.label("CSV File:");
     ui.horizontal(|ui| {
         ui.text_edit_singleline(&mut state.csv_path);
+        #[cfg(not(target_arch = "wasm32"))]
         if ui.button("Browse...").clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("CSV", &["csv"])
@@ -436,7 +438,7 @@ fn show_paper_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
     let mut changed = false;
     form(ui, "fc_page", |ui| {
         changed |= form_row(ui, "Paper", |ui| {
-            enum_combo(ui, "fc_paper", &mut state.paper_size, &STANDARD_PAPER_SIZES)
+            enum_combo(ui, "fc_paper", &mut state.paper_size, STANDARD_PAPER_SIZES)
         });
         form_row(ui, "Units", |ui| {
             enum_combo(
@@ -666,6 +668,8 @@ fn show_actions_section(
     state: &mut FlashcardState,
     command_tx: &mpsc::UnboundedSender<PdfCommand>,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = ui;
     let can_generate = !state.cards.is_empty();
 
     #[cfg(not(target_arch = "wasm32"))]

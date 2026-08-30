@@ -388,22 +388,42 @@ impl Orientation {
 // Paper Sizes
 // =============================================================================
 
-/// Standard paper sizes
+/// Named paper sizes used for document trim and press sheets.
 ///
 /// All dimensions are stored in portrait orientation (width < height).
 /// Use `dimensions_with_orientation` to get landscape dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum PaperSize {
+    /// ISO A2 (420mm × 594mm)
+    A2,
+    /// Japanese A3 oversize / A3+ (329mm × 483mm)
+    A3Nobi,
     /// ISO A3 (297mm × 420mm)
     A3,
     /// ISO A4 (210mm × 297mm)
     A4,
     /// ISO A5 (148mm × 210mm)
     A5,
+    /// ISO A6 (105mm × 148mm)
+    A6,
+    /// Supplementary raw format A2 (450mm × 640mm)
+    Sra2,
+    /// Supplementary raw format A3 (320mm × 450mm)
+    Sra3,
+    /// Supplementary raw format A4 (225mm × 320mm)
+    Sra4,
+    /// ISO B3 (353mm × 500mm)
+    B3,
     /// ISO B4 (250mm × 353mm)
     B4,
     /// ISO B5 (176mm × 250mm)
     B5,
+    /// Japanese Industrial Standard B3 (364mm × 515mm)
+    JisB3,
+    /// Japanese Industrial Standard B4 (257mm × 364mm)
+    JisB4,
+    /// Japanese Industrial Standard B5 (182mm × 257mm)
+    JisB5,
     /// US Letter (8.5" × 11")
     #[default]
     Letter,
@@ -411,22 +431,66 @@ pub enum PaperSize {
     Legal,
     /// US Tabloid (11" × 17")
     Tabloid,
+    /// North American 12" × 18" press sheet
+    TwelveByEighteen,
+    /// North American Super B / 13" × 19" photo sheet
+    SuperB,
     /// Custom dimensions in millimeters
     Custom { width_mm: f32, height_mm: f32 },
 }
 
 impl PaperSize {
+    /// All named sizes offered by shared GUI paper pickers.
+    ///
+    /// Keep physically distinct formats separate even when their marketing
+    /// names overlap. In particular, Japanese A3ノビ is 329 × 483mm while
+    /// North American Super B is exactly 13 × 19 inches.
+    pub const STANDARD: &'static [(Self, &'static str)] = &[
+        (Self::A2, "A2"),
+        (Self::A3Nobi, "A3ノビ / A3+"),
+        (Self::A3, "A3"),
+        (Self::A4, "A4"),
+        (Self::A5, "A5"),
+        (Self::A6, "A6"),
+        (Self::Sra2, "SRA2"),
+        (Self::Sra3, "SRA3"),
+        (Self::Sra4, "SRA4"),
+        (Self::B3, "B3 (ISO)"),
+        (Self::B4, "B4 (ISO)"),
+        (Self::B5, "B5 (ISO)"),
+        (Self::JisB3, "B3 (JIS)"),
+        (Self::JisB4, "B4 (JIS)"),
+        (Self::JisB5, "B5 (JIS)"),
+        (Self::Letter, "Letter"),
+        (Self::Legal, "Legal"),
+        (Self::Tabloid, "Tabloid / 11 × 17 in"),
+        (Self::TwelveByEighteen, "12 × 18 in"),
+        (Self::SuperB, "Super B / 13 × 19 in"),
+    ];
+
     /// Get base dimensions in millimeters (always portrait: width < height for standard sizes)
     pub fn dimensions_mm(self) -> (f32, f32) {
         match self {
+            PaperSize::A2 => (420.0, 594.0),
+            PaperSize::A3Nobi => (329.0, 483.0),
             PaperSize::A3 => (297.0, 420.0),
             PaperSize::A4 => (210.0, 297.0),
             PaperSize::A5 => (148.0, 210.0),
+            PaperSize::A6 => (105.0, 148.0),
+            PaperSize::Sra2 => (450.0, 640.0),
+            PaperSize::Sra3 => (320.0, 450.0),
+            PaperSize::Sra4 => (225.0, 320.0),
+            PaperSize::B3 => (353.0, 500.0),
             PaperSize::B4 => (250.0, 353.0),
             PaperSize::B5 => (176.0, 250.0),
+            PaperSize::JisB3 => (364.0, 515.0),
+            PaperSize::JisB4 => (257.0, 364.0),
+            PaperSize::JisB5 => (182.0, 257.0),
             PaperSize::Letter => (215.9, 279.4),
             PaperSize::Legal => (215.9, 355.6),
             PaperSize::Tabloid => (279.4, 431.8),
+            PaperSize::TwelveByEighteen => (304.8, 457.2),
+            PaperSize::SuperB => (330.2, 482.6),
             PaperSize::Custom {
                 width_mm,
                 height_mm,
@@ -460,16 +524,7 @@ impl PaperSize {
     /// Used when loading a saved layout to restore the paper-size selection.
     pub fn from_dimensions_mm(width_mm: f32, height_mm: f32) -> Self {
         const TOLERANCE_MM: f32 = 0.5;
-        for paper in [
-            Self::A3,
-            Self::A4,
-            Self::A5,
-            Self::B4,
-            Self::B5,
-            Self::Letter,
-            Self::Legal,
-            Self::Tabloid,
-        ] {
+        for &(paper, _) in Self::STANDARD {
             let (w, h) = paper.dimensions_mm();
             if (w - width_mm).abs() < TOLERANCE_MM && (h - height_mm).abs() < TOLERANCE_MM {
                 return paper;
@@ -479,6 +534,51 @@ impl PaperSize {
             width_mm,
             height_mm,
         }
+    }
+
+    /// Human-facing name used consistently by every paper picker.
+    pub fn name(self) -> &'static str {
+        Self::STANDARD
+            .iter()
+            .find_map(|(paper, name)| (*paper == self).then_some(*name))
+            .unwrap_or("Custom")
+    }
+
+    #[cfg(feature = "serde")]
+    fn wire_name(self) -> Option<&'static str> {
+        match self {
+            Self::A2 => Some("A2"),
+            Self::A3Nobi => Some("A3Nobi"),
+            Self::A3 => Some("A3"),
+            Self::A4 => Some("A4"),
+            Self::A5 => Some("A5"),
+            Self::A6 => Some("A6"),
+            Self::Sra2 => Some("SRA2"),
+            Self::Sra3 => Some("SRA3"),
+            Self::Sra4 => Some("SRA4"),
+            Self::B3 => Some("B3"),
+            Self::B4 => Some("B4"),
+            Self::B5 => Some("B5"),
+            Self::JisB3 => Some("JISB3"),
+            Self::JisB4 => Some("JISB4"),
+            Self::JisB5 => Some("JISB5"),
+            Self::Letter => Some("Letter"),
+            Self::Legal => Some("Legal"),
+            Self::Tabloid => Some("Tabloid"),
+            Self::TwelveByEighteen => Some("12x18"),
+            Self::SuperB => Some("SuperB"),
+            Self::Custom { .. } => None,
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    fn from_wire_name(value: &str) -> Option<Self> {
+        Self::STANDARD.iter().find_map(|(paper, _)| {
+            paper
+                .wire_name()
+                .is_some_and(|candidate| candidate == value)
+                .then_some(*paper)
+        })
     }
 }
 
@@ -493,14 +593,6 @@ impl serde::Serialize for PaperSize {
     {
         use serde::ser::SerializeStruct;
         match self {
-            PaperSize::A3 => serializer.serialize_str("A3"),
-            PaperSize::A4 => serializer.serialize_str("A4"),
-            PaperSize::A5 => serializer.serialize_str("A5"),
-            PaperSize::B4 => serializer.serialize_str("B4"),
-            PaperSize::B5 => serializer.serialize_str("B5"),
-            PaperSize::Letter => serializer.serialize_str("Letter"),
-            PaperSize::Legal => serializer.serialize_str("Legal"),
-            PaperSize::Tabloid => serializer.serialize_str("Tabloid"),
             PaperSize::Custom {
                 width_mm,
                 height_mm,
@@ -510,6 +602,11 @@ impl serde::Serialize for PaperSize {
                 s.serialize_field("height_mm", height_mm)?;
                 s.end()
             }
+            standard => serializer.serialize_str(
+                standard
+                    .wire_name()
+                    .expect("every non-custom paper size has a wire name"),
+            ),
         }
     }
 }
@@ -536,22 +633,16 @@ impl<'de> serde::Deserialize<'de> for PaperSize {
             where
                 E: de::Error,
             {
-                match value {
-                    "A3" => Ok(PaperSize::A3),
-                    "A4" => Ok(PaperSize::A4),
-                    "A5" => Ok(PaperSize::A5),
-                    "B4" => Ok(PaperSize::B4),
-                    "B5" => Ok(PaperSize::B5),
-                    "Letter" => Ok(PaperSize::Letter),
-                    "Legal" => Ok(PaperSize::Legal),
-                    "Tabloid" => Ok(PaperSize::Tabloid),
-                    _ => Err(de::Error::unknown_variant(
+                PaperSize::from_wire_name(value).ok_or_else(|| {
+                    de::Error::unknown_variant(
                         value,
                         &[
-                            "A3", "A4", "A5", "B4", "B5", "Letter", "Legal", "Tabloid", "Custom",
+                            "A2", "A3Nobi", "A3", "A4", "A5", "A6", "SRA2", "SRA3", "SRA4", "B3",
+                            "B4", "B5", "JISB3", "JISB4", "JISB5", "Letter", "Legal", "Tabloid",
+                            "12x18", "SuperB", "Custom",
                         ],
-                    )),
-                }
+                    )
+                })
             }
 
             fn visit_map<M>(self, mut map: M) -> std::result::Result<PaperSize, M::Error>
@@ -601,8 +692,12 @@ mod tests {
 
     #[test]
     fn paper_dimensions_are_portrait() {
+        assert_eq!(PaperSize::A3Nobi.dimensions_mm(), (329.0, 483.0));
+        assert_eq!(PaperSize::Sra3.dimensions_mm(), (320.0, 450.0));
         assert_eq!(PaperSize::A5.dimensions_mm(), (148.0, 210.0));
         assert_eq!(PaperSize::A4.dimensions_mm(), (210.0, 297.0));
+        assert_eq!(PaperSize::JisB4.dimensions_mm(), (257.0, 364.0));
+        assert_eq!(PaperSize::SuperB.dimensions_mm(), (330.2, 482.6));
         // Landscape swaps the axes.
         assert_eq!(
             PaperSize::A5.dimensions_with_orientation(Orientation::Landscape),
@@ -627,5 +722,19 @@ mod tests {
         let json = serde_json::to_string(&custom).unwrap();
         assert_eq!(json, r#"{"width_mm":156.0,"height_mm":234.0}"#);
         assert_eq!(serde_json::from_str::<PaperSize>(&json).unwrap(), custom);
+
+        for &(paper, _) in PaperSize::STANDARD {
+            let encoded = serde_json::to_string(&paper).unwrap();
+            assert_eq!(serde_json::from_str::<PaperSize>(&encoded).unwrap(), paper);
+        }
+    }
+
+    #[test]
+    fn named_sizes_reverse_map_without_conflating_similar_formats() {
+        for &(paper, _) in PaperSize::STANDARD {
+            let (width, height) = paper.dimensions_mm();
+            assert_eq!(PaperSize::from_dimensions_mm(width, height), paper);
+        }
+        assert_ne!(PaperSize::A3Nobi, PaperSize::SuperB);
     }
 }

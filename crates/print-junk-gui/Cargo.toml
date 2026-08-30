@@ -34,7 +34,10 @@ junk-libs-egui-docview = { git = "https://github.com/AberrantWolf/junk-libs" }
 junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", optional = true }
 pdf-typeset = { path = "../pdf-typeset" }
 pdf-import = { path = "../pdf-import" }
+pj-document = { path = "../pj-document" }
 base64 = "0.22"
+sha2.workspace = true
+zip.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 
 [features]
@@ -46,11 +49,20 @@ hires-import = ["pdf-import/hires"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"
+wasm-bindgen = "0.2"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement"] }
 tokio = { workspace = true, features = ["sync"] }
+# lopdf's rand-backed identifiers use getrandom 0.4; select its browser/WASM
+# backend explicitly for the web GUI target.
+getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [build-dependencies]
 image = { workspace = true }
 icns = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"

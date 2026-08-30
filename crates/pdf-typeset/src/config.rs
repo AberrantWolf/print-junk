@@ -1,31 +1,9 @@
 //! Public configuration surface for typesetting.
 
 use pdf_units::{Orientation, PaperSize};
+pub use pj_document::InputFormat;
+pub use pj_document::PageStart;
 use serde::{Deserialize, Serialize};
-
-/// Source document format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum InputFormat {
-    /// `CommonMark` / `GitHub`-flavored Markdown.
-    #[default]
-    Markdown,
-    /// Raw text; blank lines separate paragraphs.
-    Plaintext,
-    /// HTML markup.
-    Html,
-}
-
-impl InputFormat {
-    /// Best-guess format from a file extension (case-insensitive).
-    pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.to_ascii_lowercase().as_str() {
-            "md" | "markdown" | "mdown" | "mkd" => Some(Self::Markdown),
-            "txt" | "text" => Some(Self::Plaintext),
-            "html" | "htm" | "xhtml" => Some(Self::Html),
-            _ => None,
-        }
-    }
-}
 
 /// The text to typeset, plus its format.
 #[derive(Debug, Clone)]
@@ -145,8 +123,9 @@ pub struct HeadingStyle {
     pub space_above_mm: f32,
     /// Space after the heading block, in millimeters.
     pub space_below_mm: f32,
-    /// Begin this heading on a fresh page (chapter opener).
-    pub start_new_page: bool,
+    /// Physical page on which this heading begins.
+    #[serde(default, alias = "start_new_page")]
+    pub page_start: PageStart,
 }
 
 impl HeadingStyle {
@@ -163,7 +142,7 @@ impl HeadingStyle {
             align: HAlign::Left,
             space_above_mm: if level <= 2 { 6.0 } else { 4.0 },
             space_below_mm: 3.0,
-            start_new_page: false,
+            page_start: PageStart::Continue,
         }
     }
 }

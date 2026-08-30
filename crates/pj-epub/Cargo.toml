@@ -1,0 +1,20 @@
+[package]
+name = "pj-epub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+pj-document = { path = "../pj-document" }
+pj-html = { path = "../pj-html" }
+regex = "1"
+roxmltree.workspace = true
+scraper = "0.27"
+sha1.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+imagesize = "0.14"
+
+[lints]
+workspace = true

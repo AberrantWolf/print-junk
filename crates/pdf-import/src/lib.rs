@@ -17,7 +17,7 @@ mod archive;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use pdf_typeset::{AssetResolver, InputFormat};
+use pj_document::{AssetResolver, InputFormat};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -123,6 +123,15 @@ pub fn fetch(source: &str) -> Result<Imported, ImportError> {
     // treated as HTML.
     let path = Path::new(source);
     if path.exists() {
+        if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("epub"))
+        {
+            return Err(ImportError::Invalid(
+                "EPUB is binary; use fetch_epub or fetch_publication".into(),
+            ));
+        }
         let payload = std::fs::read_to_string(path)?;
         let dir = path
             .parent()
@@ -173,6 +182,33 @@ pub fn fetch(source: &str) -> Result<Imported, ImportError> {
         Some(source.to_string()),
         Base::Url(base),
     ))
+}
+
+/// Acquire and parse a local EPUB publication.
+pub fn fetch_epub(source: &str) -> Result<pj_epub::EpubPublication, ImportError> {
+    let path = Path::new(source.trim());
+    if !path.exists() {
+        return Err(ImportError::Invalid(format!(
+            "EPUB file does not exist: {source}"
+        )));
+    }
+    let bytes = std::fs::read(path)?;
+    pj_epub::import_epub(
+        &bytes,
+        pj_document::SourceRef::Local {
+            path: path.to_string_lossy().into_owned(),
+        },
+    )
+    .map_err(|error| ImportError::Invalid(error.to_string()))
+}
+
+/// Parse already-acquired EPUB bytes. Portable projects use this path so an
+/// embedded source can reopen offline without first being extracted to disk.
+pub fn import_epub_bytes(
+    bytes: &[u8],
+    source: pj_document::SourceRef,
+) -> Result<pj_epub::EpubPublication, ImportError> {
+    pj_epub::import_epub(bytes, source).map_err(|error| ImportError::Invalid(error.to_string()))
 }
 
 impl Imported {
@@ -279,7 +315,7 @@ impl AssetResolver for Imported {
 #[cfg(test)]
 mod tests {
     use super::{arxiv_id, fetch};
-    use pdf_typeset::InputFormat;
+    use pj_document::InputFormat;
 
     #[test]
     fn recognizes_arxiv_forms() {

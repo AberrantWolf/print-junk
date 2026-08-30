@@ -14,7 +14,7 @@ pub async fn load_table_from_csv(
     let path = path.as_ref().to_owned();
 
     log::info!("Loading flashcard table from {}", path.display());
-    let contents = tokio::fs::read_to_string(&path).await?;
+    let contents = crate::async_fs::read_to_string(&path).await?;
 
     let (table, warnings) =
         tokio::task::spawn_blocking(move || parse_table(&contents, b',', has_headers)).await?;

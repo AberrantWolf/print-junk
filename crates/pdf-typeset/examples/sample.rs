@@ -66,7 +66,7 @@ fn main() {
         ..TypesetConfig::default()
     };
     config.heading_styles[0].color = Color::new(40, 70, 130);
-    config.heading_styles[0].start_new_page = true;
+    config.heading_styles[0].page_start = pdf_typeset::PageStart::Next;
 
     match typeset(&input, &config) {
         Ok(pdf) => {

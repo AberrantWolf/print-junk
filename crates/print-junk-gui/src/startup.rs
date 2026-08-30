@@ -1,8 +1,9 @@
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Which feature tab is currently active.
-#[derive(Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
     Viewer,
@@ -34,6 +35,26 @@ pub enum StartupBehavior {
     UseLast,
 }
 
+#[derive(Debug, Clone)]
+pub struct HomeProjectInfo {
+    pub name: String,
+    pub title: Option<String>,
+    pub path: Option<std::path::PathBuf>,
+    pub dirty: bool,
+    pub modules: Vec<String>,
+    pub badges: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HomeAction {
+    Continue,
+    New(Mode),
+    OpenProject,
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenRecent(std::path::PathBuf),
+    RestorePrevious,
+}
+
 /// Persisted startup preferences (stored via eframe; works on desktop and web).
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,14 +66,27 @@ pub struct StartupSettings {
     pub last_mode: Mode,
     /// Recently opened/saved project files, most-recent first.
     pub recent_projects: Vec<std::path::PathBuf>,
+    pub recent_summaries: BTreeMap<std::path::PathBuf, RecentProjectSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentProjectSummary {
+    pub title: Option<String>,
+    pub modules: Vec<String>,
+    pub badges: Vec<String>,
 }
 
 impl StartupSettings {
     /// Record a project path as most-recently used (deduped, capped).
-    pub fn push_recent_project(&mut self, path: std::path::PathBuf) {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn push_recent_project(&mut self, path: std::path::PathBuf, summary: RecentProjectSummary) {
         self.recent_projects.retain(|p| p != &path);
+        self.recent_summaries.insert(path.clone(), summary);
         self.recent_projects.insert(0, path);
         self.recent_projects.truncate(8);
+        self.recent_summaries
+            .retain(|path, _| self.recent_projects.contains(path));
     }
 }
 
@@ -71,66 +105,206 @@ impl StartupSettings {
     }
 }
 
-fn square_button(ui: &mut egui::Ui, emoji: &str, label: &str) -> bool {
-    let text = egui::RichText::new(format!("{emoji}\n\n{label}")).size(20.0);
-    ui.add_sized([120.0, 120.0], egui::Button::new(text))
+fn project_button(ui: &mut egui::Ui, emoji: &str, label: &str) -> bool {
+    let text = egui::RichText::new(format!("{emoji}\n{label}")).size(18.0);
+    ui.add_sized([ui.available_width(), 82.0], egui::Button::new(text))
         .clicked()
 }
 
-/// Render the startup selector modal. Clicking a big button enters that tab and
-/// closes the modal; the radio sets future startup behavior. If "Always use
-/// this" is selected, the clicked tab becomes the remembered default.
-pub fn show_startup_modal(
-    ctx: &egui::Context,
-    mode: &mut Mode,
+/// Responsive Home surface. Actions are returned to the app so resetting or
+/// restoring a project remains one centralized operation.
+pub fn show_home(
+    ui: &mut egui::Ui,
     settings: &mut StartupSettings,
-    show: &mut bool,
-) {
-    let response = egui::Modal::new(egui::Id::new("startup_selector")).show(ctx, |ui| {
-        ui.set_width(420.0);
+    current: Option<&HomeProjectInfo>,
+    has_previous: bool,
+) -> Option<HomeAction> {
+    let mut action = None;
+    let available = ui.available_size();
+    let horizontal_gutter = if available.x < 360.0 { 8.0 } else { 16.0 };
+    let card_width = (available.x - horizontal_gutter * 2.0).clamp(0.0, 760.0);
+    let inner_margin: i8 = if card_width < 420.0 { 16 } else { 28 };
+    // The visual mass varies with recents, but this keeps the primary panel
+    // optically centered on roomy screens without wasting narrow-window space.
+    let top_space = ((available.y - 700.0) / 2.0).max(16.0);
+    ui.add_space(top_space);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - card_width) / 2.0).max(0.0));
+            egui::Frame::new()
+                .fill(ui.visuals().window_fill)
+                .stroke(ui.visuals().window_stroke)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(inner_margin, 24))
+                .show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width((card_width - f32::from(inner_margin) * 2.0).max(1.0));
+                        ui.heading("Print Junk");
+                        ui.label("Prepare documents for printing, binding, and the pressroom.");
+                        ui.add_space(16.0);
 
-        ui.vertical_centered(|ui| {
-            ui.heading("What do you want to do?");
-        });
-        ui.add_space(12.0);
-
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                for (m, emoji, label) in Mode::ALL {
-                    if square_button(ui, emoji, label) {
-                        *mode = m;
-                        if settings.behavior == StartupBehavior::AlwaysUse {
-                            settings.default_mode = m;
+                        if let Some(project) = current {
+                            let section_width = ui.available_width();
+                            egui::Frame::group(ui.style())
+                                .inner_margin(14.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width((section_width - 28.0).max(0.0));
+                                    ui.label(
+                                        egui::RichText::new("CONTINUE WORKING")
+                                            .monospace()
+                                            .strong(),
+                                    );
+                                    ui.heading(&project.name);
+                                    if let Some(title) = &project.title
+                                        && title != &project.name
+                                    {
+                                        ui.label(title);
+                                    }
+                                    if let Some(path) = &project.path {
+                                        let availability = if path.exists() {
+                                            "available"
+                                        } else {
+                                            "source unavailable"
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {availability}",
+                                                path.display()
+                                            ))
+                                            .small()
+                                            .weak(),
+                                        );
+                                        if let Some(modified) = modified_label(path) {
+                                            ui.label(egui::RichText::new(modified).small().weak());
+                                        }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("Automatic reference-only session")
+                                                .small()
+                                                .weak(),
+                                        );
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        for module in &project.modules {
+                                            ui.label(
+                                                egui::RichText::new(module).monospace().strong(),
+                                            );
+                                        }
+                                        for badge in &project.badges {
+                                            ui.label(egui::RichText::new(badge).monospace().weak());
+                                        }
+                                        if project.dirty {
+                                            ui.label(
+                                                egui::RichText::new("Unsaved changes").strong(),
+                                            );
+                                        }
+                                    });
+                                    if ui.button("Continue project").clicked() {
+                                        action = Some(HomeAction::Continue);
+                                    }
+                                });
+                            ui.add_space(18.0);
                         }
-                        *show = false;
-                    }
-                }
-            });
+
+                        ui.heading("Start something new");
+                        let cards = [
+                            (Mode::Viewer, "📄", "View a PDF"),
+                            (Mode::Flashcards, "🃏", "Make flashcards"),
+                            (Mode::Impose, "📑", "Impose a book"),
+                            (Mode::Typesetting, "📝", "Typeset a document"),
+                        ];
+                        if ui.available_width() < 480.0 {
+                            for (mode, icon, label) in cards {
+                                if project_button(ui, icon, label) {
+                                    action = Some(HomeAction::New(mode));
+                                }
+                            }
+                        } else {
+                            ui.columns(2, |columns| {
+                                for (index, (mode, icon, label)) in cards.into_iter().enumerate() {
+                                    if project_button(&mut columns[index % 2], icon, label) {
+                                        action = Some(HomeAction::New(mode));
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open project…").clicked() {
+                                action = Some(HomeAction::OpenProject);
+                            }
+                            if has_previous && ui.button("Restore previous session").clicked() {
+                                action = Some(HomeAction::RestorePrevious);
+                            }
+                        });
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if !settings.recent_projects.is_empty() {
+                            ui.add_space(16.0);
+                            ui.heading("Recent projects");
+                            for path in settings.recent_projects.clone() {
+                                let name = path.file_name().map_or_else(
+                                    || path.display().to_string(),
+                                    |name| name.to_string_lossy().into_owned(),
+                                );
+                                let suffix = if path.exists() { "" } else { " · unavailable" };
+                                if ui.button(format!("{name}{suffix}")).clicked() {
+                                    action = Some(HomeAction::OpenRecent(path.clone()));
+                                }
+                                if let Some(summary) = settings.recent_summaries.get(&path) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(title) = &summary.title {
+                                            ui.label(egui::RichText::new(title).small());
+                                        }
+                                        for label in summary.modules.iter().chain(&summary.badges) {
+                                            ui.label(
+                                                egui::RichText::new(label)
+                                                    .small()
+                                                    .monospace()
+                                                    .weak(),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        }
+
+                        ui.add_space(18.0);
+                        ui.separator();
+                        ui.label("On startup:");
+                        ui.radio_value(
+                            &mut settings.behavior,
+                            StartupBehavior::AlwaysAsk,
+                            "Show Home",
+                        );
+                        ui.radio_value(
+                            &mut settings.behavior,
+                            StartupBehavior::UseLast,
+                            "Continue the last session",
+                        );
+                        ui.radio_value(
+                            &mut settings.behavior,
+                            StartupBehavior::AlwaysUse,
+                            "Open the last-used module",
+                        );
+                    });
+                });
         });
-
-        ui.add_space(12.0);
-        ui.separator();
-
-        ui.label("On startup:");
-        ui.radio_value(
-            &mut settings.behavior,
-            StartupBehavior::AlwaysAsk,
-            "Always ask",
-        );
-        ui.radio_value(
-            &mut settings.behavior,
-            StartupBehavior::AlwaysUse,
-            "Always use this",
-        );
-        ui.radio_value(
-            &mut settings.behavior,
-            StartupBehavior::UseLast,
-            "Use last open",
-        );
     });
+    action
+}
 
-    // Allow dismissing via backdrop click or Escape.
-    if response.should_close() {
-        *show = false;
-    }
+fn modified_label(path: &std::path::Path) -> Option<String> {
+    let elapsed = path.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+    let seconds = elapsed.as_secs();
+    let relative = if seconds < 60 {
+        "just now".to_owned()
+    } else if seconds < 60 * 60 {
+        format!("{} min ago", seconds / 60)
+    } else if seconds < 24 * 60 * 60 {
+        format!("{} h ago", seconds / (60 * 60))
+    } else {
+        format!("{} d ago", seconds / (24 * 60 * 60))
+    };
+    Some(format!("Last modified {relative}"))
 }

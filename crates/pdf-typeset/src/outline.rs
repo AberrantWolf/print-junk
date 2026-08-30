@@ -10,7 +10,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
+use crate::PageStart;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Override key for the content before the first heading (authors, abstract
 /// preamble, …). It has no [`OutlineEntry`]; only `hidden` applies.
@@ -60,13 +61,42 @@ pub struct OutlineEntry {
 }
 
 /// Per-section presentation overrides, keyed by [`OutlineEntry::id`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct SectionOverride {
     /// Drop the section (heading + content + subsections) from the output.
     pub hidden: bool,
-    /// Start the section on a new page (`pagebreak(weak: true)`).
-    pub break_before: bool,
+    /// `None` inherits the heading-level setting; `Some(Continue)` explicitly
+    /// suppresses it for this section.
+    pub page_start: Option<PageStart>,
+}
+
+impl<'de> Deserialize<'de> for SectionOverride {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Stored {
+            hidden: bool,
+            page_start: Option<PageStart>,
+            break_before: Option<bool>,
+        }
+        let stored = Stored::deserialize(deserializer)?;
+        Ok(Self {
+            hidden: stored.hidden,
+            page_start: stored.page_start.or_else(|| {
+                stored.break_before.map(|value| {
+                    if value {
+                        PageStart::Next
+                    } else {
+                        PageStart::Continue
+                    }
+                })
+            }),
+        })
+    }
 }
 
 impl SectionOverride {
@@ -113,8 +143,17 @@ pub fn assemble_body<'a, S: std::hash::BuildHasher>(
             let end = section_end(outline, i, body.len());
             hidden_text.push_str(&body[cursor..end]);
             cursor = end;
-        } else if ov.break_before {
-            out.push_str("#pagebreak(weak: true)\n");
+        } else if let Some(start) = ov.page_start {
+            match start {
+                PageStart::Continue => {}
+                PageStart::Next => out.push_str("#pagebreak(weak: true)\n"),
+                PageStart::Recto => {
+                    out.push_str("#pagebreak(weak: true, to: \"odd\")\n");
+                }
+                PageStart::Verso => {
+                    out.push_str("#pagebreak(weak: true, to: \"even\")\n");
+                }
+            }
         }
     }
     out.push_str(&body[cursor..]);
@@ -208,7 +247,7 @@ mod tests {
     fn hidden() -> SectionOverride {
         SectionOverride {
             hidden: true,
-            break_before: false,
+            page_start: None,
         }
     }
 
@@ -259,7 +298,7 @@ mod tests {
             "S2".to_string(),
             SectionOverride {
                 hidden: false,
-                break_before: true,
+                page_start: Some(PageStart::Next),
             },
         )]);
         let out = assemble_body(BODY, &outline(), &overrides);
@@ -267,6 +306,26 @@ mod tests {
             out.contains("#pagebreak(weak: true)\n= Methods"),
             "break lands immediately before the heading: {out}"
         );
+    }
+
+    #[test]
+    fn sided_overrides_emit_recto_and_verso_breaks() {
+        for (start, side) in [(PageStart::Recto, "odd"), (PageStart::Verso, "even")] {
+            let overrides = HashMap::from([(
+                "S2".to_string(),
+                SectionOverride {
+                    hidden: false,
+                    page_start: Some(start),
+                },
+            )]);
+            let out = assemble_body(BODY, &outline(), &overrides);
+            assert!(
+                out.contains(&format!(
+                    "#pagebreak(weak: true, to: \"{side}\")\n= Methods"
+                )),
+                "{out}"
+            );
+        }
     }
 
     #[test]

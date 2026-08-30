@@ -5,7 +5,7 @@ use lopdf::Document;
 use crate::Result;
 
 pub async fn load_pdf(path: impl AsRef<Path>) -> Result<Document> {
-    let bytes = tokio::fs::read(path).await?;
+    let bytes = crate::async_fs::read(path).await?;
     Ok(tokio::task::spawn_blocking(move || Document::load_mem(&bytes)).await??)
 }
 
@@ -14,7 +14,7 @@ pub async fn load_multiple_pdfs(paths: &[impl AsRef<Path>]) -> Result<Vec<Docume
     for (index, path) in paths.iter().enumerate() {
         let path = path.as_ref().to_owned();
         tasks.spawn(async move {
-            let bytes = tokio::fs::read(path).await?;
+            let bytes = crate::async_fs::read(path).await?;
             let document =
                 tokio::task::spawn_blocking(move || Document::load_mem(&bytes)).await??;
             Ok::<_, crate::ImposeError>((index, document))
@@ -39,6 +39,6 @@ pub async fn save_pdf(mut document: Document, path: impl AsRef<Path>) -> Result<
         Ok::<_, crate::ImposeError>(bytes)
     })
     .await??;
-    tokio::fs::write(path, bytes).await?;
+    crate::async_fs::write(path, bytes).await?;
     Ok(())
 }

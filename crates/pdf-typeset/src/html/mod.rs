@@ -15,9 +15,12 @@
 //! times, `- •` bullets), so every such marker is stripped here and the
 //! regenerated form is the only one that survives.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use pj_document::AssetResolver;
+#[cfg(test)]
+use pj_document::{CapturingResolver, MapResolver, NoAssets};
 use scraper::node::Node;
 use scraper::{ElementRef, Html, Selector};
 
@@ -27,72 +30,6 @@ use crate::math::MathRenderer;
 use crate::outline::{OutlineEntry, SECTION_MARK, strip_markers};
 use crate::typst_table::{Align, Cell, Table as TypstTable};
 use crate::{ImportStats, MathProfile, PreparedDocument};
-
-/// Resolves a referenced asset (an `<img src>`) to its bytes. Implemented by the
-/// acquisition layer (HTTP/file); `None` skips the asset.
-pub trait AssetResolver {
-    fn fetch(&self, src: &str) -> Option<Vec<u8>>;
-}
-
-/// A resolver that fetches nothing — useful for tests and text-only imports.
-pub struct NoAssets;
-impl AssetResolver for NoAssets {
-    fn fetch(&self, _src: &str) -> Option<Vec<u8>> {
-        None
-    }
-}
-
-/// Wraps another resolver and records every `(src, bytes)` it successfully
-/// yields, so a one-time import's fetched assets can be cached and replayed
-/// offline later (see [`MapResolver`]).
-pub struct CapturingResolver<'r> {
-    inner: &'r dyn AssetResolver,
-    captured: std::cell::RefCell<HashMap<String, Vec<u8>>>,
-}
-
-impl<'r> CapturingResolver<'r> {
-    pub fn new(inner: &'r dyn AssetResolver) -> Self {
-        Self {
-            inner,
-            captured: std::cell::RefCell::new(HashMap::new()),
-        }
-    }
-
-    /// The assets fetched during the wrapped import, keyed by their `<img src>`.
-    pub fn into_assets(self) -> Vec<(String, Vec<u8>)> {
-        self.captured.into_inner().into_iter().collect()
-    }
-}
-
-impl AssetResolver for CapturingResolver<'_> {
-    fn fetch(&self, src: &str) -> Option<Vec<u8>> {
-        let bytes = self.inner.fetch(src)?;
-        self.captured
-            .borrow_mut()
-            .insert(src.to_string(), bytes.clone());
-        Some(bytes)
-    }
-}
-
-/// Serves assets from an in-memory map — the offline replay of a previously
-/// [`CapturingResolver`]-captured import (e.g. on project restore).
-pub struct MapResolver {
-    assets: HashMap<String, Vec<u8>>,
-}
-
-impl MapResolver {
-    pub fn new(assets: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
-        Self {
-            assets: assets.into_iter().collect(),
-        }
-    }
-}
-
-impl AssetResolver for MapResolver {
-    fn fetch(&self, src: &str) -> Option<Vec<u8>> {
-        self.assets.get(src).cloned()
-    }
-}
 
 /// Import an HTML document into `Typst` markup plus its assets.
 ///

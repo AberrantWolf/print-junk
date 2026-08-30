@@ -28,7 +28,7 @@ impl Default for ImpositionJobOptions {
 #[cfg(feature = "serde")]
 impl ImpositionJobOptions {
     pub async fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let bytes = tokio::fs::read(path).await?;
+        let bytes = crate::async_fs::read(path).await?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| ImposeError::Config(format!("failed to parse configuration: {e}")))?;
         let version = value.get("version").and_then(serde_json::Value::as_u64);
@@ -44,7 +44,7 @@ impl ImpositionJobOptions {
     pub async fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| ImposeError::Config(format!("failed to serialize configuration: {e}")))?;
-        tokio::fs::write(path, bytes).await?;
+        crate::async_fs::write(path, bytes).await?;
         Ok(())
     }
 }

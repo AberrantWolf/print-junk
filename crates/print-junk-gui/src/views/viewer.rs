@@ -129,6 +129,16 @@ impl ViewerState {
         self.doc.page_count
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn current_page_index(&self) -> usize {
+        self.current_page
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn navigate_to_page(&mut self, page_index: usize) {
+        self.current_page = page_index.min(self.doc.page_count.saturating_sub(1));
+    }
+
     /// Store a freshly rendered page from the worker. `width`/`height` are the
     /// raster size; `size_pts` is the page's native point size (or `(0, 0)` for a
     /// cache hit, in which case the previously known size is kept). Only the
@@ -163,7 +173,17 @@ impl ViewerState {
         let old = self.doc.doc_id;
         self.doc.doc_id = new_doc_id;
         self.doc.page_count = new_page_count;
-        self.doc.slot = None;
+        // Keep the previous page bitmap as a visual proof until the replacement
+        // document's requested page arrives. The slot is UI-owned, so closing the
+        // old worker document cannot invalidate it.
+        if self
+            .doc
+            .slot
+            .as_ref()
+            .is_some_and(|(page, _)| *page >= new_page_count)
+        {
+            self.doc.slot = None;
+        }
         self.doc.page_sizes = vec![None; new_page_count];
         self.view.reset();
         self.current_page = self.current_page.min(new_page_count.saturating_sub(1));

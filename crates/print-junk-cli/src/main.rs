@@ -42,6 +42,10 @@ enum Commands {
         paper: PaperArg,
         #[arg(long,value_parser=positive_f32)]
         margin_mm: Option<f32>,
+        #[arg(long, value_enum)]
+        style: Option<StyleArg>,
+        #[arg(long)]
+        experimental_fixed_layout: bool,
     },
     Impose(Box<ImposeArgs>),
 }
@@ -145,6 +149,21 @@ struct ImposeArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum StyleArg {
+    Retypeset,
+    Publisher,
+}
+
+impl From<StyleArg> for pdf_typeset::StyleMode {
+    fn from(value: StyleArg) -> Self {
+        match value {
+            StyleArg::Retypeset => Self::Retypeset,
+            StyleArg::Publisher => Self::Publisher,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum BindingArg {
     SaddleStitch,
     SewnCase,
@@ -161,14 +180,29 @@ enum ArrangementArg {
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum PaperArg {
+    A2,
+    #[value(name = "a3-nobi", alias = "a3-plus", alias = "a3+")]
+    A3Nobi,
     A3,
     A4,
     A5,
+    A6,
+    Sra2,
+    Sra3,
+    Sra4,
+    B3,
     B4,
     B5,
+    JisB3,
+    JisB4,
+    JisB5,
     Letter,
     Legal,
     Tabloid,
+    #[value(name = "12x18")]
+    TwelveByEighteen,
+    #[value(name = "super-b", alias = "13x19")]
+    SuperB,
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum OrientationArg {
@@ -284,8 +318,9 @@ async fn main() -> Result<()> {
             output,
             paper,
             margin_mm,
+            style,
+            experimental_fixed_layout,
         } => {
-            let imported = pdf_import::fetch(&source)?;
             let mut config = pdf_typeset::TypesetConfig {
                 page_size: paper.into(),
                 ..Default::default()
@@ -296,23 +331,83 @@ async fn main() -> Result<()> {
                 config.margin_inner_mm = margin;
                 config.margin_outer_mm = margin;
             }
-            let document = pdf_typeset::prepare(
-                &pdf_typeset::TypesetInput {
-                    text: imported.payload.clone(),
-                    format: imported.kind,
-                },
-                &imported,
-                &pdf_typeset::ConversionOptions::from_config(&config),
-            );
-            config.doc_title = document.title.clone().unwrap_or_default();
-            config.generate_toc = true;
-            let pdf = pdf_typeset::compile_prepared(&document, &config)?;
+            let is_epub = Path::new(&source)
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("epub"));
+            let pdf = if is_epub {
+                let epub = pdf_import::fetch_epub(&source)?;
+                config.doc_title = epub.publication.metadata.title.clone().unwrap_or_default();
+                config.generate_toc = true;
+                let request = pdf_typeset::TypesetRequest {
+                    revision: 0,
+                    publication: std::sync::Arc::new(epub.publication),
+                    edits: std::sync::Arc::new(pdf_typeset::PublicationEditPlan::default()),
+                    style_mode: style.map_or(pdf_typeset::StyleMode::Publisher, Into::into),
+                    config,
+                    overrides: std::collections::HashMap::new(),
+                    experimental_fixed_layout,
+                };
+                let result = pdf_typeset::typeset_publication(&request)?;
+                print_typeset_diagnostics(&result.diagnostics);
+                result.pdf
+            } else {
+                let imported = pdf_import::fetch(&source)?;
+                if style.is_some_and(|value| matches!(value, StyleArg::Publisher))
+                    && imported.kind == pdf_typeset::InputFormat::Html
+                {
+                    let (publication, _) = pj_html::import_html(
+                        &imported.payload,
+                        imported.source_url.as_deref().unwrap_or(&source),
+                        pj_html::HtmlProfile::Generic,
+                        &imported,
+                    );
+                    config.doc_title = publication.metadata.title.clone().unwrap_or_default();
+                    let request = pdf_typeset::TypesetRequest {
+                        revision: 0,
+                        publication: std::sync::Arc::new(publication),
+                        edits: std::sync::Arc::new(pdf_typeset::PublicationEditPlan::default()),
+                        style_mode: pdf_typeset::StyleMode::Publisher,
+                        config,
+                        overrides: std::collections::HashMap::new(),
+                        experimental_fixed_layout,
+                    };
+                    let result = pdf_typeset::typeset_publication(&request)?;
+                    print_typeset_diagnostics(&result.diagnostics);
+                    result.pdf
+                } else {
+                    let document = pdf_typeset::prepare(
+                        &pdf_typeset::TypesetInput {
+                            text: imported.payload.clone(),
+                            format: imported.kind,
+                        },
+                        &imported,
+                        &pdf_typeset::ConversionOptions::from_config(&config),
+                    );
+                    config.doc_title = document.title.clone().unwrap_or_default();
+                    config.generate_toc = true;
+                    pdf_typeset::compile_prepared(&document, &config)?
+                }
+            };
             std::fs::write(&output, &pdf)?;
             println!("Imported {source} → {}", output.display());
         }
         Commands::Impose(args) => run_impose(*args).await?,
     }
     Ok(())
+}
+
+fn print_typeset_diagnostics(diagnostics: &[pdf_typeset::Diagnostic]) {
+    for diagnostic in diagnostics {
+        let resource = diagnostic
+            .resource
+            .as_deref()
+            .map_or(String::new(), |value| format!(" [{value}]"));
+        eprintln!(
+            "{:?} {}{}: {}",
+            diagnostic.severity, diagnostic.code, resource, diagnostic.message
+        );
+    }
 }
 
 async fn run_impose(a: ImposeArgs) -> Result<()> {
@@ -515,14 +610,26 @@ impl From<ArrangementArg> for PageArrangement {
 impl From<PaperArg> for PaperSize {
     fn from(v: PaperArg) -> Self {
         match v {
+            PaperArg::A2 => Self::A2,
+            PaperArg::A3Nobi => Self::A3Nobi,
             PaperArg::A3 => Self::A3,
             PaperArg::A4 => Self::A4,
             PaperArg::A5 => Self::A5,
+            PaperArg::A6 => Self::A6,
+            PaperArg::Sra2 => Self::Sra2,
+            PaperArg::Sra3 => Self::Sra3,
+            PaperArg::Sra4 => Self::Sra4,
+            PaperArg::B3 => Self::B3,
             PaperArg::B4 => Self::B4,
             PaperArg::B5 => Self::B5,
+            PaperArg::JisB3 => Self::JisB3,
+            PaperArg::JisB4 => Self::JisB4,
+            PaperArg::JisB5 => Self::JisB5,
             PaperArg::Letter => Self::Letter,
             PaperArg::Legal => Self::Legal,
             PaperArg::Tabloid => Self::Tabloid,
+            PaperArg::TwelveByEighteen => Self::TwelveByEighteen,
+            PaperArg::SuperB => Self::SuperB,
         }
     }
 }

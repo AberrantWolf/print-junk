@@ -36,6 +36,47 @@ async fn process_command(
     update_tx: &mpsc::UnboundedSender<PdfUpdate>,
 ) {
     match cmd {
+        #[cfg(not(target_arch = "wasm32"))]
+        PdfCommand::Typeset(mut command) => {
+            if matches!(
+                command,
+                pdf_async_runtime::TypesetCommand::Render {
+                    target: pdf_async_runtime::TypesetTarget::Preview,
+                    ..
+                }
+            ) {
+                while let Ok(next) = command_rx.try_recv() {
+                    match next {
+                        PdfCommand::Typeset(next_command)
+                            if matches!(
+                                next_command,
+                                pdf_async_runtime::TypesetCommand::Render {
+                                    target: pdf_async_runtime::TypesetTarget::Preview,
+                                    ..
+                                }
+                            ) =>
+                        {
+                            command = next_command;
+                        }
+                        other => {
+                            Box::pin(process_command(
+                                other,
+                                impose_doc_store,
+                                #[cfg(feature = "pdf-viewer")]
+                                viewer_state,
+                                command_rx,
+                                update_tx,
+                            ))
+                            .await;
+                        }
+                    }
+                }
+            }
+            let typeset_updates = update_tx.clone();
+            tokio::spawn(async move {
+                handlers::typesetting::handle_publication(command, &typeset_updates).await;
+            });
+        }
         PdfCommand::FlashcardsLoadCsv {
             input_path,
             has_headers,
@@ -196,7 +237,7 @@ async fn process_command(
         | PdfCommand::ViewerRenderPage { .. }
         | PdfCommand::ViewerPrefetchPages { .. }
         | PdfCommand::ViewerClose { .. } => {
-            handlers::viewer::handle_viewer_unavailable(update_tx).await;
+            handlers::viewer::handle_viewer_unavailable(update_tx);
         }
         #[cfg(not(target_arch = "wasm32"))]
         PdfCommand::TypesetGeneratePreview {

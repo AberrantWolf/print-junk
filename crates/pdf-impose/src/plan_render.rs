@@ -93,7 +93,10 @@ pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<
                         source_placement_transform(placement),
                     ));
                 }
+                #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
                 let mut raster_repair = String::new();
+                #[cfg(not(all(feature = "raster-bleed", not(target_arch = "wasm32"))))]
+                let raster_repair = String::new();
                 if matches!(
                     plan.options.bleed.repair,
                     BleedRepair::RasterMirror | BleedRepair::RasterRepeatEdge
