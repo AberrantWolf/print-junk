@@ -1,0 +1,8 @@
+# Evaluation environments only, never application runtime dependencies.
+-r requirements.txt
+weasyprint==69.0
+pyfulgur==0.40.0
+lxml==6.0.2
+pdfplumber==0.11.9
+psutil==7.2.2
+pyinstaller==6.22.2

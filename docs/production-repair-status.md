@@ -134,7 +134,17 @@ run**; no push or workflow dispatch was authorized. Runner labels were checked
 against [GitHub's runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 Compilation is not evidence that the deferred browser-filesystem workflows work.
 
-## Renderer evaluation — initial recommendation only
+## Renderer evaluation — recommendation, replacement still unapproved
+
+Follow-up evaluation now recommends a bundled WeasyPrint worker after comparing
+18 source documents from nine local unencrypted EPUBs and eight synthetic cases.
+An actual macOS ARM bundled-runtime prototype runs locally. Native MathML,
+oversized figures, whole-book completeness and signed cross-platform packaging
+remain gates; the application backend is unchanged. See the updated
+`docs/renderer-evaluation.md` and anonymous `decision-2026-08-31.json` metrics.
+
+The following table preserves the **initial** synthetic baseline, not the later
+font-controlled comparison:
 
 See `docs/renderer-evaluation.md` and
 `tools/renderer-evaluation/baseline-2026-08-31.json`. Initial synthetic findings:
