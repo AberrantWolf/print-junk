@@ -9,12 +9,11 @@ use pj_document::{
 
 use super::TypesettingState;
 use pdf_async_runtime::{PdfCommand, TypesetCommand};
-use tokio::sync::mpsc;
 
 pub(super) fn show(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
     compact: bool,
     inline_inspector: bool,
 ) {
@@ -210,7 +209,7 @@ pub(super) fn show(
 pub(super) fn show_inspector(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     ui.heading("Inspector");
     let Some(publication) = state
@@ -472,7 +471,7 @@ fn inspector(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
     publication: &pj_document::Publication,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     ui.label(egui::RichText::new("Selection").strong());
     let Some(id) = state.selected_structure.clone() else {
@@ -572,9 +571,9 @@ fn request_focused_preview(
     state: &mut TypesettingState,
     focus: &StructureId,
     title: String,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
-    let Some((publication, style_mode, config, experimental_fixed_layout)) =
+    let Some((publication, style_mode, config, experimental_fixed_layout, overrides)) =
         state.publication.as_ref().and_then(|session| {
             session.publication.as_ref().map(|publication| {
                 (
@@ -582,6 +581,7 @@ fn request_focused_preview(
                     session.style_mode,
                     state.config.clone(),
                     session.experimental_fixed_layout,
+                    session.overrides.clone(),
                 )
             })
         })
@@ -604,7 +604,14 @@ fn request_focused_preview(
     });
     let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::RenderFocus {
         request_id: state.focus_preview_request_id,
+        accepted_fallbacks: state
+            .publication
+            .as_ref()
+            .map(|session| session.accepted_fallbacks.clone())
+            .unwrap_or_default(),
         publication,
+        edits: std::sync::Arc::new(state.edit_plan.clone()),
+        overrides,
         focus: focus.clone(),
         config,
         style_mode,
@@ -616,7 +623,7 @@ fn navigate_to_structure(
     state: &mut TypesettingState,
     focus: &StructureId,
     title: String,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     let page_index = final_page_for_structure(&state.preview_anchors, focus);
     let Some(page_index) = page_index else {
@@ -728,15 +735,17 @@ mod tests {
 
     #[test]
     fn changing_local_proofs_does_not_overwrite_the_saved_book_position() {
-        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (command_tx, _command_rx) = pdf_async_runtime::command_channel();
         let mut state = TypesettingState {
             publication: Some(super::super::PublicationSession {
+                accepted_fallbacks: Vec::new(),
+                fallback_findings: Vec::new(),
                 source: "book.epub".into(),
                 style_mode: pj_document::StyleMode::Publisher,
                 experimental_fixed_layout: false,
                 overrides: pdf_async_runtime::SectionOverrides::new(),
                 diagnostics: Vec::new(),
-                source_bytes: Vec::new(),
+                source_bytes: Arc::new(Vec::new()),
                 publication: Some(Arc::new(pj_document::Publication::default())),
             }),
             focused_preview: Some(super::super::FocusedPreview {

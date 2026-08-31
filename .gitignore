@@ -57,7 +57,15 @@ no_llvm_build
 /src/ci/citool/target
 /src/tools/x/target
 # Created by `x vendor`
-/vendor
+/vendor/*
+!/vendor/fulgur/
+/vendor/fulgur/*
+!/vendor/fulgur/Cargo.toml
+!/vendor/fulgur/README.md
+!/vendor/fulgur/PRINT_JUNK_PATCH.md
+!/vendor/fulgur/LICENSE-MIT
+!/vendor/fulgur/src/
+!/vendor/fulgur/tests/
 # Created by default with `src/ci/docker/run.sh`
 /obj/
 # Created by nix dev shell / .envrc

@@ -1413,19 +1413,6 @@ dependencies = [
 
 [[package]]
 name = "cssparser"
-version = "0.36.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae61cf9c0abb83bd659dab65b7e4e38d8236824c85f0f804f173567bda257d2"
-dependencies = [
- "cssparser-macros 0.6.1",
- "dtoa-short",
- "itoa",
- "phf 0.13.1",
- "smallvec",
-]
-
-[[package]]
-name = "cssparser"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c9cdaae01d5ed7882b04d795e7f752f46ff52d2fa3b50a20d28c464510bba98"
@@ -2200,6 +2187,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "font-types"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e64eb721ca85a34323425f4041adc5d82704d3782d5f8f03793bc012419dce23"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "fontconfig-parser"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2289,27 +2285,28 @@ checksum = "795cbfc56d419a7ce47ccbb7504dd9a5b7c484c083c356e797de08bd988d9629"
 
 [[package]]
 name = "fulgur"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e11826262d1310006ca8c0a106997a686fca43563729ffc6809f948efff99fe4"
+version = "0.40.0"
 dependencies = [
  "blitz-dom",
  "blitz-html",
  "blitz-traits",
- "cssparser 0.36.0",
+ "cssparser 0.37.0",
  "getrandom 0.4.2",
+ "image",
  "krilla 0.7.0",
  "krilla-svg 0.7.0",
  "log",
- "lopdf",
+ "lopdf 0.42.0",
  "minijinja",
  "parley",
  "serde",
  "serde_json",
- "skrifa 0.40.0",
+ "skrifa 0.44.0",
  "stylo",
  "taffy",
  "thiserror 2.0.18",
+ "unicode-properties",
+ "unicode-segmentation",
  "usvg",
  "woff2-patched",
 ]
@@ -3842,6 +3839,34 @@ dependencies = [
  "aes",
  "bitflags 2.13.0",
  "cbc",
+ "ecb",
+ "encoding_rs",
+ "flate2",
+ "getrandom 0.4.2",
+ "indexmap",
+ "itoa",
+ "log",
+ "md-5",
+ "nom",
+ "nom_locate",
+ "rand 0.10.1",
+ "rangemap",
+ "sha2",
+ "stringprep",
+ "thiserror 2.0.18",
+ "ttf-parser",
+ "weezl",
+]
+
+[[package]]
+name = "lopdf"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25aab26d99567469098e64a02f42679f8965c6401263eefa31d8f2dcc37a221c"
+dependencies = [
+ "aes",
+ "bitflags 2.13.0",
+ "cbc",
  "chrono",
  "ecb",
  "encoding_rs",
@@ -3853,7 +3878,6 @@ dependencies = [
  "log",
  "md-5",
  "nom",
- "nom_locate",
  "rand 0.10.1",
  "rangemap",
  "rayon",
@@ -3979,9 +4003,9 @@ checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
 name = "minijinja"
-version = "2.19.0"
+version = "2.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "805bfd7352166bae857ee569628b52bcd85a1cecf7810861ebceb1686b72b75d"
+checksum = "cb3d648e68cea56d9858d535ee28f9538404e2dd8cb08ed0bd05dca379477f39"
 dependencies = [
  "memo-map",
  "serde",
@@ -4683,7 +4707,7 @@ version = "0.5.0"
 dependencies = [
  "csv",
  "log",
- "lopdf",
+ "lopdf 0.40.0",
  "pdf-units",
  "serde",
  "serde_json",
@@ -4698,9 +4722,12 @@ name = "pdf-geometry"
 version = "0.5.0"
 dependencies = [
  "approx",
- "lopdf",
+ "flate2",
+ "lopdf 0.40.0",
  "pdf-units",
+ "sha2",
  "thiserror 2.0.18",
+ "weezl",
 ]
 
 [[package]]
@@ -4711,6 +4738,7 @@ dependencies = [
  "image",
  "junk-libs-platen",
  "log",
+ "lopdf 0.40.0",
  "pj-document",
  "pj-epub",
  "regex",
@@ -4728,9 +4756,10 @@ dependencies = [
  "image",
  "junk-libs-platen",
  "log",
- "lopdf",
+ "lopdf 0.40.0",
  "pdf-geometry",
  "pdf-units",
+ "pj-storage",
  "serde",
  "serde_json",
  "tempfile",
@@ -4746,7 +4775,7 @@ dependencies = [
  "fontdb",
  "image",
  "log",
- "lopdf",
+ "lopdf 0.40.0",
  "pdf-geometry",
  "pdf-units",
  "pj-document",
@@ -4758,6 +4787,7 @@ dependencies = [
  "ratex-types",
  "scraper",
  "serde",
+ "serde_json",
  "tex2typst-rs",
  "thiserror 2.0.18",
  "tokio",
@@ -4968,6 +4998,7 @@ name = "pj-document"
 version = "0.5.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sha2",
 ]
 
@@ -4994,13 +5025,40 @@ dependencies = [
  "fulgur",
  "html5ever 0.39.0",
  "imagesize 0.14.0",
- "lopdf",
+ "lopdf 0.40.0",
  "pdf-geometry",
  "pj-document",
  "quick-xml 0.42.0",
  "scraper",
  "serde",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "pj-project"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "pdf-flashcards",
+ "pdf-import",
+ "pdf-impose",
+ "pdf-typeset",
+ "pdf-units",
+ "pj-document",
+ "pj-storage",
+ "ron",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
+name = "pj-storage"
+version = "0.5.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -5169,6 +5227,7 @@ dependencies = [
  "pdf-impose",
  "pdf-typeset",
  "pdf-units",
+ "pj-document",
  "pj-html",
  "tokio",
 ]
@@ -5189,7 +5248,7 @@ dependencies = [
  "junk-libs-egui-docview",
  "junk-libs-platen",
  "log",
- "lopdf",
+ "lopdf 0.40.0",
  "pdf-async-runtime",
  "pdf-flashcards",
  "pdf-import",
@@ -5197,17 +5256,17 @@ dependencies = [
  "pdf-typeset",
  "pdf-units",
  "pj-document",
+ "pj-project",
+ "pj-storage",
  "rfd",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
  "winresource",
- "zip",
 ]
 
 [[package]]
@@ -5641,6 +5700,17 @@ checksum = "c4ed38b89c2c77ff968c524145ad65fb010f38af5c7a224b53b81d47ac2daa81"
 dependencies = [
  "bytemuck",
  "font-types 0.11.3",
+]
+
+[[package]]
+name = "read-fonts"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
+dependencies = [
+ "bytemuck",
+ "font-types 0.12.4",
+ "once_cell",
 ]
 
 [[package]]
@@ -6299,6 +6369,16 @@ checksum = "0c34617370ae968efb7161bb2beb517d9084659aae19e24b89e3db25b46e4564"
 dependencies = [
  "bytemuck",
  "read-fonts 0.39.2",
+]
+
+[[package]]
+name = "skrifa"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
+dependencies = [
+ "bytemuck",
+ "read-fonts 0.41.0",
 ]
 
 [[package]]

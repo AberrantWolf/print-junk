@@ -1,0 +1,653 @@
+{
+  "platform": "macOS ARM64",
+  "date": "2026-08-31",
+  "note": "Initial synthetic comparison, not a fair optimized runtime benchmark or full production qualification. Fulgur patched was a Rust debug build; upstream was a Python wheel. Fresh subprocesses were used for both runs.",
+  "results": [
+    {
+      "backend": "fulgur-patched",
+      "child_peak_rss_platform_units": 57917440,
+      "results": [
+        {
+          "fixture": "nested",
+          "run": 0,
+          "seconds": 1.4204443751368672,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 22314,
+          "missing": [
+            "TOKEN0188",
+            "TOKEN0189",
+            "TOKEN0190",
+            "TOKEN0191",
+            "TOKEN0292",
+            "TOKEN0293",
+            "TOKEN0294",
+            "TOKEN0295",
+            "TOKEN0296",
+            "TOKEN0297",
+            "TOKEN0298",
+            "TOKEN0299"
+          ],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 2968
+        },
+        {
+          "fixture": "nested",
+          "run": 1,
+          "seconds": 0.1493753339163959,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 22314,
+          "missing": [
+            "TOKEN0188",
+            "TOKEN0189",
+            "TOKEN0190",
+            "TOKEN0191",
+            "TOKEN0292",
+            "TOKEN0293",
+            "TOKEN0294",
+            "TOKEN0295",
+            "TOKEN0296",
+            "TOKEN0297",
+            "TOKEN0298",
+            "TOKEN0299"
+          ],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 2968
+        },
+        {
+          "fixture": "production",
+          "run": 0,
+          "seconds": 0.19193229102529585,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 26095,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 103
+        },
+        {
+          "fixture": "production",
+          "run": 1,
+          "seconds": 0.19425070914439857,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 26095,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 103
+        },
+        {
+          "fixture": "unicode",
+          "run": 0,
+          "seconds": 0.14270354178734124,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 35143,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 66
+        },
+        {
+          "fixture": "unicode",
+          "run": 1,
+          "seconds": 0.127413084032014,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 35143,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 66
+        }
+      ]
+    },
+    {
+      "backend": "fulgur-upstream",
+      "child_peak_rss_platform_units": 52379648,
+      "results": [
+        {
+          "fixture": "nested",
+          "run": 0,
+          "seconds": 0.10713366698473692,
+          "exit": 0,
+          "pages": 2,
+          "bytes": 21785,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 3090
+        },
+        {
+          "fixture": "nested",
+          "run": 1,
+          "seconds": 0.03968354198150337,
+          "exit": 0,
+          "pages": 2,
+          "bytes": 21785,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 3090
+        },
+        {
+          "fixture": "production",
+          "run": 0,
+          "seconds": 0.05566558404825628,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 26109,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 103
+        },
+        {
+          "fixture": "production",
+          "run": 1,
+          "seconds": 0.050976541824638844,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 26109,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ],
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 103
+        },
+        {
+          "fixture": "unicode",
+          "run": 0,
+          "seconds": 0.04726229212246835,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 35151,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 66
+        },
+        {
+          "fixture": "unicode",
+          "run": 1,
+          "seconds": 0.0469265419524163,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 35151,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15747,
+              510.23624
+            ]
+          ],
+          "extracted_characters": 66
+        }
+      ]
+    },
+    {
+      "backend": "weasyprint",
+      "child_peak_rss_platform_units": 148176896,
+      "results": [
+        {
+          "fixture": "nested",
+          "run": 0,
+          "seconds": 2.7042883750982583,
+          "exit": 0,
+          "pages": 4,
+          "bytes": 14896,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ]
+          ],
+          "extracted_characters": 3016
+        },
+        {
+          "fixture": "nested",
+          "run": 1,
+          "seconds": 1.4081318329554051,
+          "exit": 0,
+          "pages": 4,
+          "bytes": 14896,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ]
+          ],
+          "extracted_characters": 3016
+        },
+        {
+          "fixture": "production",
+          "run": 0,
+          "seconds": 1.4938818749506027,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 15631,
+          "missing": [
+            "NASA"
+          ],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ]
+          ],
+          "extracted_characters": 103
+        },
+        {
+          "fixture": "production",
+          "run": 1,
+          "seconds": 1.3780764171388,
+          "exit": 0,
+          "pages": 3,
+          "bytes": 15631,
+          "missing": [
+            "NASA"
+          ],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ],
+            [
+              340.15748,
+              510.23622
+            ]
+          ],
+          "extracted_characters": 103
+        },
+        {
+          "fixture": "unicode",
+          "run": 0,
+          "seconds": 1.1225740420632064,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 30372,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15748,
+              510.23622
+            ]
+          ],
+          "extracted_characters": 66
+        },
+        {
+          "fixture": "unicode",
+          "run": 1,
+          "seconds": 1.197996250120923,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 30372,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": true,
+          "page_sizes_pt": [
+            [
+              340.15748,
+              510.23622
+            ]
+          ],
+          "extracted_characters": 66
+        }
+      ]
+    },
+    {
+      "backend": "chromium-pagedjs",
+      "child_peak_rss_platform_units": 228638720,
+      "results": [
+        {
+          "fixture": "nested",
+          "run": 0,
+          "seconds": 5.915513457963243,
+          "exit": 0,
+          "pages": 4,
+          "bytes": 24687,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": false,
+          "page_sizes_pt": [
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ]
+          ],
+          "extracted_characters": 3016
+        },
+        {
+          "fixture": "nested",
+          "run": 1,
+          "seconds": 1.3184964579995722,
+          "exit": 0,
+          "pages": 4,
+          "bytes": 24687,
+          "missing": [],
+          "duplicates": [],
+          "exact_size": false,
+          "page_sizes_pt": [
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ]
+          ],
+          "extracted_characters": 3016
+        },
+        {
+          "fixture": "production",
+          "run": 0,
+          "seconds": 0.9911696668714285,
+          "exit": 0,
+          "pages": 5,
+          "bytes": 41208,
+          "missing": [
+            "NASA"
+          ],
+          "duplicates": [],
+          "exact_size": false,
+          "page_sizes_pt": [
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ]
+          ],
+          "extracted_characters": 105
+        },
+        {
+          "fixture": "production",
+          "run": 1,
+          "seconds": 0.95206533302553,
+          "exit": 0,
+          "pages": 5,
+          "bytes": 41208,
+          "missing": [
+            "NASA"
+          ],
+          "duplicates": [],
+          "exact_size": false,
+          "page_sizes_pt": [
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ],
+            [
+              340.07999,
+              510
+            ]
+          ],
+          "extracted_characters": 105
+        },
+        {
+          "fixture": "unicode",
+          "run": 0,
+          "seconds": 1.0274177498649806,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 53381,
+          "missing": [
+            "日本語"
+          ],
+          "duplicates": [],
+          "exact_size": false,
+          "page_sizes_pt": [
+            [
+              340.07999,
+              510
+            ]
+          ],
+          "extracted_characters": 69
+        },
+        {
+          "fixture": "unicode",
+          "run": 1,
+          "seconds": 0.9401029159780592,
+          "exit": 0,
+          "pages": 1,
+          "bytes": 53381,
+          "missing": [
+            "日本語"
+          ],
+          "duplicates": [],
+          "exact_size": false,
+          "page_sizes_pt": [
+            [
+              340.07999,
+              510
+            ]
+          ],
+          "extracted_characters": 69
+        }
+      ]
+    }
+  ]
+}

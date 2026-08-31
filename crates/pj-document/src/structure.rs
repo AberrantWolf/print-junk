@@ -14,6 +14,26 @@ impl StructureId {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
+
+    pub fn reading_item(source_id: &str) -> Self {
+        Self(format!("item/{}", escape_id(source_id)))
+    }
+
+    pub fn section(source_id: &str, local_id: &str) -> Self {
+        Self(format!(
+            "section/{}/{}",
+            escape_id(source_id),
+            escape_id(local_id)
+        ))
+    }
+
+    pub fn generated(local_id: &str) -> Self {
+        Self(format!("generated/{}", escape_id(local_id)))
+    }
+}
+
+fn escape_id(value: &str) -> String {
+    value.replace('%', "%25").replace('/', "%2F")
 }
 
 impl fmt::Display for StructureId {
@@ -52,6 +72,136 @@ pub struct StructureNode {
     pub title: String,
     pub source: Option<String>,
     pub page_start: Option<PageStart>,
+}
+
+/// Source-backed index used by every publication renderer. Section IDs are
+/// qualified by their owning reading-order item, so identical heading IDs in
+/// separate EPUB files cannot alias one another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionIndex {
+    pub nodes: Vec<StructureNode>,
+    pub ranges: BTreeMap<StructureId, SectionSourceRange>,
+    aliases: BTreeMap<String, Option<StructureId>>,
+    parents: BTreeMap<StructureId, StructureId>,
+}
+
+/// Half-open range in the owning source item's depth-first logical blocks.
+/// Containers preserve their formatting; heading levels are read from the
+/// original source, never from edited display levels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionSourceRange {
+    pub item_index: usize,
+    pub blocks: std::ops::Range<usize>,
+}
+
+impl SectionIndex {
+    pub fn build(publication: &Publication) -> Self {
+        let nodes = publication_structure(publication);
+        let mut aliases = BTreeMap::<String, Option<StructureId>>::new();
+        let mut parents = BTreeMap::new();
+        let mut ranges = BTreeMap::new();
+        for (item_index, item) in publication.reading_order.iter().enumerate() {
+            let blocks = source_blocks(&item.blocks);
+            ranges.insert(
+                StructureId::reading_item(&item.id),
+                SectionSourceRange {
+                    item_index,
+                    blocks: 0..blocks.len(),
+                },
+            );
+            for (start, block) in blocks.iter().enumerate() {
+                let Block::Heading { id, level, .. } = block else {
+                    continue;
+                };
+                let end = blocks
+                    .iter()
+                    .enumerate()
+                    .skip(start + 1)
+                    .find_map(|(position, block)| match block {
+                        Block::Heading { level: next, .. } if next <= level => Some(position),
+                        _ => None,
+                    })
+                    .unwrap_or(blocks.len());
+                ranges.insert(
+                    StructureId::section(&item.id, id),
+                    SectionSourceRange {
+                        item_index,
+                        blocks: start..end,
+                    },
+                );
+            }
+        }
+        for node in &nodes {
+            if let Some(parent) = &node.parent {
+                parents.insert(node.id.clone(), parent.clone());
+            }
+            let raw = node
+                .source
+                .as_deref()
+                .filter(|_| node.kind == StructureKind::ReadingOrderItem)
+                .and_then(|_| node.id.0.strip_prefix("item/"))
+                .or_else(|| node.id.0.rsplit('/').next())
+                .unwrap_or(&node.id.0)
+                .replace("%2F", "/")
+                .replace("%25", "%");
+            aliases
+                .entry(raw)
+                .and_modify(|entry| *entry = None)
+                .or_insert_with(|| Some(node.id.clone()));
+            aliases
+                .entry(node.id.0.clone())
+                .or_insert_with(|| Some(node.id.clone()));
+        }
+        Self {
+            nodes,
+            ranges,
+            aliases,
+            parents,
+        }
+    }
+
+    /// Resolve a stored legacy bare ID only when it has exactly one owner.
+    pub fn resolve(&self, id: &StructureId) -> Option<StructureId> {
+        self.aliases.get(&id.0).and_then(Clone::clone)
+    }
+
+    pub fn ancestors(&self, id: &StructureId) -> impl Iterator<Item = StructureId> + '_ {
+        let mut next = self.parents.get(id).cloned();
+        let mut visited = BTreeSet::from([id.clone()]);
+        std::iter::from_fn(move || {
+            let current = next.take()?;
+            if !visited.insert(current.clone()) {
+                return None;
+            }
+            next = self.parents.get(&current).cloned();
+            Some(current)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolutionFinding {
+    pub edit_index: usize,
+    pub code: String,
+    pub message: String,
+}
+
+/// Immutable result of resolving structural edits once. Format-specific
+/// adapters consume this publication; they do not reinterpret hierarchy.
+#[derive(Debug, Clone)]
+pub struct ResolvedPublicationEdits {
+    pub source_fingerprint: String,
+    pub publication: Publication,
+    pub index: SectionIndex,
+    pub findings: Vec<ResolutionFinding>,
+    /// Stored operations that could not be mapped safely are preserved for
+    /// project migration/review instead of being silently discarded.
+    pub unresolved: Vec<PublicationEdit>,
+    /// Original source item ID -> local heading ID -> resolved annotation.
+    /// HTML adapters apply these annotations without deriving a second tree.
+    pub sections: BTreeMap<String, BTreeMap<String, crate::ResolvedSection>>,
+    pub edits: PublicationEditPlan,
+    pub inclusion: BTreeMap<StructureId, bool>,
 }
 
 /// Inclusive range in publication order.
@@ -234,57 +384,17 @@ impl PublicationEditPlan {
     /// show a checked chapter inside a removed source file while the renderer
     /// silently starts at the next arbitrary file boundary.
     pub fn reconciled_for(&self, publication: &Publication) -> Self {
-        let nodes = publication_structure(publication);
-        let parents: BTreeMap<_, _> = nodes
-            .iter()
-            .filter_map(|node| node.parent.clone().map(|parent| (node.id.clone(), parent)))
-            .collect();
-        let mut reconciled = Self {
-            revision: self.revision,
-            operations: Vec::with_capacity(self.operations.len()),
-        };
-        for operation in &self.operations {
-            reconciled.operations.push(operation.clone());
-            let PublicationEdit::SetIncluded {
-                target,
-                included: true,
-            } = operation
-            else {
-                continue;
-            };
-            let mut ancestor = parents.get(target);
-            while let Some(parent) = ancestor {
-                reconciled.operations.push(PublicationEdit::SetIncluded {
-                    target: parent.clone(),
-                    included: true,
-                });
-                ancestor = parents.get(parent);
-            }
+        let resolved = crate::resolve_publication_edits(publication, self);
+        if resolved.findings.is_empty() {
+            resolved.edits
+        } else {
+            self.clone()
         }
-        reconciled.compact();
-        reconciled.revision = self.revision;
-        reconciled
     }
 
-    /// Effective checkbox state for every source node after inherited parent
-    /// exclusions and later descendant re-inclusions are resolved.
+    /// Effective checkbox state from the same resolver used by every renderer.
     pub fn inclusion_states(&self, publication: &Publication) -> BTreeMap<StructureId, bool> {
-        let nodes = publication_structure(publication);
-        let reconciled = self.reconciled_for(publication);
-        let mut included = BTreeMap::new();
-        for node in nodes {
-            let parent_included = node
-                .parent
-                .as_ref()
-                .and_then(|parent| included.get(parent))
-                .copied()
-                .unwrap_or(true);
-            included.insert(
-                node.id.clone(),
-                parent_included && reconciled.included(&node.id),
-            );
-        }
-        included
+        crate::resolve_publication_edits(publication, self).inclusion
     }
 }
 
@@ -343,18 +453,26 @@ pub struct PageLabel {
 pub(crate) fn publication_structure(publication: &Publication) -> Vec<StructureNode> {
     let mut nodes = Vec::new();
     for item in &publication.reading_order {
-        let item_id = StructureId::new(item.id.clone());
+        let item_id = if item.generated.is_some() {
+            StructureId::new(item.id.clone())
+        } else {
+            StructureId::reading_item(&item.id)
+        };
         nodes.push(StructureNode {
             id: item_id.clone(),
             parent: None,
-            kind: StructureKind::ReadingOrderItem,
+            kind: if item.generated.is_some() {
+                StructureKind::Generated
+            } else {
+                StructureKind::ReadingOrderItem
+            },
             level: 0,
             title: item_title(item),
             source: Some(item.href.clone()),
             page_start: item.page_start,
         });
         let mut parents = BTreeMap::<u8, StructureId>::new();
-        collect_heading_nodes(&item.blocks, &item_id, &mut parents, &mut nodes);
+        collect_heading_nodes(&item.blocks, &item.id, &item_id, &mut parents, &mut nodes);
     }
     nodes
 }
@@ -363,10 +481,14 @@ pub(crate) fn reading_order_index_for_structure(
     publication: &Publication,
     id: &StructureId,
 ) -> Option<usize> {
-    publication
-        .reading_order
-        .iter()
-        .position(|item| item.id == id.0 || blocks_contain_id(&item.blocks, &id.0))
+    let index = SectionIndex::build(publication);
+    let resolved = index.resolve(id)?;
+    let mut owners = vec![resolved.clone()];
+    owners.extend(index.ancestors(&resolved));
+    publication.reading_order.iter().position(|item| {
+        owners.contains(&StructureId::reading_item(&item.id))
+            || (item.generated.is_some() && owners.contains(&StructureId::new(&item.id)))
+    })
 }
 
 pub(crate) fn structure_excerpt(
@@ -374,8 +496,15 @@ pub(crate) fn structure_excerpt(
     id: &StructureId,
     max_chars: usize,
 ) -> Option<String> {
-    let index = reading_order_index_for_structure(publication, id)?;
-    let text = blocks_text(&publication.reading_order[index].blocks);
+    let index = SectionIndex::build(publication);
+    let id = index.resolve(id)?;
+    let range = index.ranges.get(&id)?;
+    let blocks = source_blocks(&publication.reading_order[range.item_index].blocks);
+    let text = blocks[range.blocks.clone()]
+        .iter()
+        .map(|block| blocks_text(std::slice::from_ref(*block)))
+        .collect::<Vec<_>>()
+        .join(" ");
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return None;
@@ -387,20 +516,25 @@ pub(crate) fn structure_excerpt(
     Some(excerpt)
 }
 
-fn blocks_contain_id(blocks: &[Block], id: &str) -> bool {
-    blocks.iter().any(|block| match block {
-        Block::Heading { id: heading, .. } => heading == id,
-        Block::Quote { blocks } => blocks_contain_id(blocks, id),
-        Block::List { items, .. } => items.iter().any(|blocks| blocks_contain_id(blocks, id)),
-        Block::Paragraph { .. }
-        | Block::Code { .. }
-        | Block::Table { .. }
-        | Block::ThematicBreak => false,
-    })
+fn source_blocks(blocks: &[Block]) -> Vec<&Block> {
+    let mut output = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Quote { blocks } => output.extend(source_blocks(blocks)),
+            Block::List { items, .. } => {
+                for blocks in items {
+                    output.extend(source_blocks(blocks));
+                }
+            }
+            block => output.push(block),
+        }
+    }
+    output
 }
 
 fn collect_heading_nodes(
     blocks: &[Block],
+    source_id: &str,
     item_id: &StructureId,
     parents: &mut BTreeMap<u8, StructureId>,
     nodes: &mut Vec<StructureNode>,
@@ -413,7 +547,7 @@ fn collect_heading_nodes(
                 content,
                 page_start,
             } => {
-                let node_id = StructureId::new(id.clone());
+                let node_id = StructureId::section(source_id, id);
                 let parent = parents
                     .range(..*level)
                     .next_back()
@@ -430,10 +564,12 @@ fn collect_heading_nodes(
                 parents.retain(|candidate, _| candidate < level);
                 parents.insert(*level, node_id);
             }
-            Block::Quote { blocks } => collect_heading_nodes(blocks, item_id, parents, nodes),
+            Block::Quote { blocks } => {
+                collect_heading_nodes(blocks, source_id, item_id, parents, nodes);
+            }
             Block::List { items, .. } => {
                 for blocks in items {
-                    collect_heading_nodes(blocks, item_id, parents, nodes);
+                    collect_heading_nodes(blocks, source_id, item_id, parents, nodes);
                 }
             }
             Block::Paragraph { .. }
@@ -739,6 +875,7 @@ mod tests {
                 fixed_class: None,
                 viewport: None,
                 page_side: None,
+                generated: None,
                 blocks: (1..=3)
                     .map(|number| Block::Heading {
                         id: format!("c{number}"),
@@ -763,6 +900,7 @@ mod tests {
             fixed_class: None,
             viewport: None,
             page_side: None,
+            generated: None,
             blocks: vec![Block::Paragraph {
                 content: vec![Inline::Text(text.into())],
             }],
@@ -774,7 +912,7 @@ mod tests {
         let publication = publication();
         let nodes = publication.structure();
         assert_eq!(nodes.len(), 4);
-        assert_eq!(nodes[1].parent, Some(StructureId::from("item")));
+        assert_eq!(nodes[1].parent, Some(StructureId::reading_item("item")));
         assert_eq!(
             publication.reading_order_index_for_structure(&StructureId::from("c2")),
             Some(0)
@@ -809,8 +947,14 @@ mod tests {
             included: false,
         });
         let excluded = plan.inclusion_states(&publication);
-        assert_eq!(excluded.get(&StructureId::from("item")), Some(&false));
-        assert_eq!(excluded.get(&StructureId::from("c1")), Some(&false));
+        assert_eq!(
+            excluded.get(&StructureId::reading_item("item")),
+            Some(&false)
+        );
+        assert_eq!(
+            excluded.get(&StructureId::section("item", "c1")),
+            Some(&false)
+        );
 
         plan.push(PublicationEdit::SetIncluded {
             target: StructureId::from("c1"),
@@ -818,10 +962,19 @@ mod tests {
         });
         let reconciled = plan.reconciled_for(&publication);
         let included = plan.inclusion_states(&publication);
-        assert!(reconciled.included(&StructureId::from("item")));
-        assert_eq!(included.get(&StructureId::from("item")), Some(&true));
-        assert_eq!(included.get(&StructureId::from("c1")), Some(&true));
-        assert_eq!(included.get(&StructureId::from("c2")), Some(&true));
+        assert!(reconciled.included(&StructureId::reading_item("item")));
+        assert_eq!(
+            included.get(&StructureId::reading_item("item")),
+            Some(&true)
+        );
+        assert_eq!(
+            included.get(&StructureId::section("item", "c1")),
+            Some(&true)
+        );
+        assert_eq!(
+            included.get(&StructureId::section("item", "c2")),
+            Some(&true)
+        );
     }
 
     #[test]

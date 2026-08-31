@@ -2,33 +2,49 @@ use std::path::Path;
 
 use lopdf::Document;
 
-use crate::Result;
+use crate::{PdfSourceSnapshot, Result, SourceIdentity};
 
-pub async fn load_pdf(path: impl AsRef<Path>) -> Result<Document> {
-    let bytes = crate::async_fs::read(path).await?;
-    Ok(tokio::task::spawn_blocking(move || Document::load_mem(&bytes)).await??)
+pub async fn load_pdf(path: impl AsRef<Path>) -> Result<PdfSourceSnapshot> {
+    let path = path.as_ref().to_owned();
+    let bytes = crate::async_fs::read(&path).await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        PdfSourceSnapshot::from_bytes(SourceIdentity::File(path), bytes.into())
+    })
+    .await??)
 }
 
-pub async fn load_multiple_pdfs(paths: &[impl AsRef<Path>]) -> Result<Vec<Document>> {
-    let mut tasks = tokio::task::JoinSet::new();
-    for (index, path) in paths.iter().enumerate() {
+pub async fn load_multiple_pdfs(paths: &[impl AsRef<Path>]) -> Result<Vec<PdfSourceSnapshot>> {
+    refresh_sources(paths, &[]).await
+}
+
+/// Re-read bytes even when a path is unchanged; reuse parsed data only after
+/// content identity has been verified. Bound expensive parsing to one job.
+pub async fn refresh_sources(
+    paths: &[impl AsRef<Path>],
+    previous: &[PdfSourceSnapshot],
+) -> Result<Vec<PdfSourceSnapshot>> {
+    let mut snapshots = Vec::with_capacity(paths.len());
+    for path in paths {
         let path = path.as_ref().to_owned();
-        tasks.spawn(async move {
-            let bytes = crate::async_fs::read(path).await?;
-            let document =
-                tokio::task::spawn_blocking(move || Document::load_mem(&bytes)).await??;
-            Ok::<_, crate::ImposeError>((index, document))
-        });
+        let bytes = crate::async_fs::read(&path).await?;
+        let candidates = previous.to_vec();
+        snapshots.push(
+            tokio::task::spawn_blocking(move || {
+                let fingerprint = crate::SourceFingerprint::of(&bytes);
+                let identity = SourceIdentity::File(path);
+                if let Some(snapshot) = candidates
+                    .iter()
+                    .find(|s| s.identity() == &identity && s.fingerprint() == fingerprint)
+                {
+                    Ok(snapshot.clone())
+                } else {
+                    PdfSourceSnapshot::from_bytes(identity, bytes.into())
+                }
+            })
+            .await??,
+        );
     }
-    let mut documents = Vec::with_capacity(paths.len());
-    while let Some(result) = tasks.join_next().await {
-        documents.push(result??);
-    }
-    documents.sort_by_key(|(index, _)| *index);
-    Ok(documents
-        .into_iter()
-        .map(|(_, document)| document)
-        .collect())
+    Ok(snapshots)
 }
 
 pub async fn save_pdf(mut document: Document, path: impl AsRef<Path>) -> Result<()> {

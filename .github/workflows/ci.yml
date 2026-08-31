@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -75,3 +75,31 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
       - run: cargo test --workspace --locked
+      - run: cargo build --workspace --locked
+      - run: cargo build --workspace --no-default-features --locked
+
+  wasm:
+    name: WASM compilation (not browser filesystem acceptance)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo build -p print-junk-gui --target wasm32-unknown-unknown --no-default-features --locked
+
+  output-regressions:
+    name: Independent PDF output regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: sudo apt-get update && sudo apt-get install -y poppler-utils fonts-dejavu-core
+      - run: python -m pip install -r tools/renderer-evaluation/requirements.txt
+      - run: cargo build -p pdf-impose --example coordinate_fixture --locked
+      - run: python tools/renderer-evaluation/check_coordinates.py "${{ runner.temp }}/pj-coordinates" --fixture-binary target/debug/examples/coordinate_fixture
+      - run: cargo run -p pdf-typeset --example publication_fixture --locked -- "${{ runner.temp }}/pj-publication"
+      - run: python tools/renderer-evaluation/check_publication.py "${{ runner.temp }}/pj-publication"

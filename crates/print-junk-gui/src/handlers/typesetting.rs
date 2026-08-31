@@ -3,20 +3,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use pdf_async_runtime::{
     InputFormat, PdfUpdate, SectionOverrides, Severity, SharedAssets, SharedOutline, SourceRef,
     TypesetCommand, TypesetConfig, TypesetInput, TypesetTarget, TypesetUpdate,
 };
-use tokio::sync::mpsc;
-
-static LATEST_PREVIEW: AtomicU64 = AtomicU64::new(0);
-static PREVIEW_GATE: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
-static LATEST_FOCUS: AtomicU64 = AtomicU64::new(0);
-static FOCUS_GATE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn count_pdf_pages(bytes: &[u8]) -> usize {
     lopdf::Document::load_mem(bytes).map_or(0, |doc| doc.get_pages().len())
@@ -40,13 +31,43 @@ fn convert(
     )
 }
 
-fn send_error(update_tx: &mpsc::UnboundedSender<PdfUpdate>, message: String) {
+fn send_error(update_tx: &pdf_async_runtime::UpdateSender, message: String) {
     let _ = update_tx.send(PdfUpdate::Error { message });
+}
+
+pub async fn handle_load_editable(path: PathBuf, update_tx: &pdf_async_runtime::UpdateSender) {
+    let read_path = path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        const MAX_EDITABLE_BYTES: u64 = 16 * 1024 * 1024;
+        let mut text = String::new();
+        std::fs::File::open(read_path)?
+            .take(MAX_EDITABLE_BYTES + 1)
+            .read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_EDITABLE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "editable text exceeds 16 MiB; split the document or use the import workflow",
+            ));
+        }
+        Ok::<_, std::io::Error>(text)
+    })
+    .await;
+    match result {
+        Ok(Ok(text)) => {
+            let _ = update_tx.send(PdfUpdate::TypesetEditableLoaded { path, text });
+        }
+        Ok(Err(error)) => send_error(
+            update_tx,
+            format!("Could not read {}: {error}", path.display()),
+        ),
+        Err(error) => send_error(update_tx, format!("Text import worker failed: {error}")),
+    }
 }
 
 pub async fn handle_publication(
     command: TypesetCommand,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match command {
         TypesetCommand::Import {
@@ -58,6 +79,7 @@ pub async fn handle_publication(
             experimental_fixed_layout,
         } => {
             let task = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let embedded = source_bytes.is_some();
                 let bytes = match source_bytes {
                     Some(bytes) => bytes,
                     None => Arc::new(
@@ -67,13 +89,20 @@ pub async fn handle_publication(
                 };
                 let imported = pdf_import::import_epub_bytes(
                     &bytes,
-                    SourceRef::Local {
-                        path: source.clone(),
+                    if embedded {
+                        SourceRef::Embedded {
+                            name: source.clone(),
+                        }
+                    } else {
+                        SourceRef::Local {
+                            path: source.clone(),
+                        }
                     },
                 )
                 .map_err(|error| format!("EPUB import failed: {error}"))?;
                 let publication = Arc::new(imported.publication);
                 let rendered = pdf_typeset::typeset_publication(&pdf_typeset::TypesetRequest {
+                    authorization: pj_document::OutputAuthorization::default(),
                     revision: request_id,
                     publication: publication.clone(),
                     edits: Arc::new(pdf_async_runtime::PublicationEditPlan::default()),
@@ -82,26 +111,35 @@ pub async fn handle_publication(
                     overrides: SectionOverrides::new(),
                     experimental_fixed_layout,
                 });
-                let (pdf_bytes, page_count, diagnostics, anchors, page_labels) = match rendered {
-                    Ok(output) => (
-                        output.pdf,
-                        output.page_count,
-                        output.diagnostics,
-                        output.anchors,
-                        output.page_labels,
-                    ),
-                    Err(error) => {
-                        let mut diagnostics = publication.diagnostics.clone();
-                        diagnostics.push(pdf_async_runtime::Diagnostic {
-                            severity: Severity::Error,
-                            code: "publication-render-blocked".into(),
-                            message: error.to_string(),
-                            resource: None,
-                            location: None,
-                        });
-                        (Vec::new(), 0, diagnostics, Vec::new(), Vec::new())
-                    }
-                };
+                let (pdf_bytes, page_count, diagnostics, anchors, page_labels, fallback_findings) =
+                    match rendered {
+                        Ok(output) => (
+                            output.pdf,
+                            output.page_count,
+                            output.diagnostics,
+                            output.anchors,
+                            output.page_labels,
+                            output.fallback_findings,
+                        ),
+                        Err(error) => {
+                            let mut diagnostics = publication.diagnostics.clone();
+                            diagnostics.push(pdf_async_runtime::Diagnostic {
+                                severity: Severity::Error,
+                                code: "publication-render-blocked".into(),
+                                message: error.to_string(),
+                                resource: None,
+                                location: None,
+                            });
+                            (
+                                Vec::new(),
+                                0,
+                                diagnostics,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                        }
+                    };
                 Ok((
                     source,
                     bytes,
@@ -111,6 +149,7 @@ pub async fn handle_publication(
                     diagnostics,
                     anchors,
                     page_labels,
+                    fallback_findings,
                 ))
             });
             match task.await {
@@ -123,9 +162,11 @@ pub async fn handle_publication(
                     diagnostics,
                     anchors,
                     page_labels,
+                    fallback_findings,
                 ))) => {
                     let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::Imported {
                         request_id,
+                        fallback_findings,
                         source,
                         source_bytes: bytes,
                         publication,
@@ -143,6 +184,7 @@ pub async fn handle_publication(
         }
         TypesetCommand::Render {
             request_id,
+            accepted_fallbacks,
             publication,
             edits,
             config,
@@ -151,18 +193,23 @@ pub async fn handle_publication(
             experimental_fixed_layout,
             target,
         } => {
-            let preview_guard = if matches!(target, TypesetTarget::Preview) {
-                LATEST_PREVIEW.store(request_id, Ordering::Release);
-                let guard = PREVIEW_GATE.lock().await;
-                if LATEST_PREVIEW.load(Ordering::Acquire) != request_id {
-                    return;
-                }
-                Some(guard)
-            } else {
-                None
-            };
+            if !update_tx.should_execute() {
+                return;
+            }
             let task = tokio::task::spawn_blocking(move || {
+                if !matches!(target, TypesetTarget::Preview)
+                    && let Err(error) = pdf_import::validate_local_epub_snapshot(&publication)
+                {
+                    return (
+                        target,
+                        Err(pdf_typeset::TypesetError::Unsupported(error.to_string())),
+                    );
+                }
                 let output = pdf_typeset::typeset_publication(&pdf_typeset::TypesetRequest {
+                    authorization: pj_document::OutputAuthorization {
+                        production: !matches!(target, TypesetTarget::Preview),
+                        accepted_findings: accepted_fallbacks,
+                    },
                     revision: request_id,
                     publication,
                     edits,
@@ -178,6 +225,7 @@ pub async fn handle_publication(
                     TypesetTarget::Preview => {
                         let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::Rendered {
                             request_id,
+                            fallback_findings: output.fallback_findings,
                             diagnostics: output.diagnostics,
                             anchors: output.anchors,
                             page_labels: output.page_labels,
@@ -212,31 +260,35 @@ pub async fn handle_publication(
                 }
                 Err(error) => send_error(update_tx, format!("Typesetting task panicked: {error}")),
             }
-            drop(preview_guard);
         }
         TypesetCommand::RenderFocus {
             request_id,
+            accepted_fallbacks,
             publication,
+            edits,
+            overrides,
             focus,
             config,
             style_mode,
             experimental_fixed_layout,
         } => {
-            LATEST_FOCUS.fetch_max(request_id, Ordering::AcqRel);
-            let _guard = FOCUS_GATE.lock().await;
-            if LATEST_FOCUS.load(Ordering::Acquire) != request_id {
+            if !update_tx.is_current() {
                 return;
             }
             let rendered_focus = focus.clone();
             let task = tokio::task::spawn_blocking(move || {
                 pdf_typeset::typeset_publication_focus(
                     &pdf_typeset::TypesetRequest {
+                        authorization: pj_document::OutputAuthorization {
+                            production: false,
+                            accepted_findings: accepted_fallbacks,
+                        },
                         revision: request_id,
                         publication,
-                        edits: Arc::new(pdf_async_runtime::PublicationEditPlan::default()),
+                        edits,
                         style_mode,
                         config,
-                        overrides: SectionOverrides::new(),
+                        overrides,
                         experimental_fixed_layout,
                     },
                     &rendered_focus,
@@ -244,7 +296,7 @@ pub async fn handle_publication(
                 )
             });
             match task.await {
-                Ok(Ok(output)) if LATEST_FOCUS.load(Ordering::Acquire) == request_id => {
+                Ok(Ok(output)) => {
                     let focus_page = output
                         .anchors
                         .iter()
@@ -258,21 +310,20 @@ pub async fn handle_publication(
                         focus_page,
                     }));
                 }
-                Ok(Err(error)) if LATEST_FOCUS.load(Ordering::Acquire) == request_id => {
+                Ok(Err(error)) => {
                     let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::FocusFailed {
                         request_id,
                         focus,
                         message: error.to_string(),
                     }));
                 }
-                Err(error) if LATEST_FOCUS.load(Ordering::Acquire) == request_id => {
+                Err(error) => {
                     let _ = update_tx.send(PdfUpdate::Typeset(TypesetUpdate::FocusFailed {
                         request_id,
                         focus,
                         message: format!("Focused proof task panicked: {error}"),
                     }));
                 }
-                Ok(_) | Err(_) => {}
             }
         }
     }
@@ -281,7 +332,7 @@ pub async fn handle_publication(
 pub async fn handle_generate_preview(
     input: TypesetInput,
     config: TypesetConfig,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match tokio::task::spawn_blocking(move || pdf_typeset::typeset(&input, &config)).await {
         Ok(Ok(pdf_bytes)) => {
@@ -300,7 +351,7 @@ pub async fn handle_generate(
     input: TypesetInput,
     config: TypesetConfig,
     output_path: PathBuf,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match tokio::task::spawn_blocking(move || pdf_typeset::typeset(&input, &config)).await {
         Ok(Ok(pdf_bytes)) => match tokio::fs::write(&output_path, &pdf_bytes).await {
@@ -320,7 +371,7 @@ pub async fn handle_generate(
 pub async fn handle_import(
     source: String,
     mut config: TypesetConfig,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let task = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let imported = pdf_import::fetch(&source).map_err(|e| format!("Import failed: {e}"))?;
@@ -385,7 +436,7 @@ pub async fn handle_reconvert(
     raw_assets: SharedAssets,
     overrides: SectionOverrides,
     config: TypesetConfig,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let task = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let resolver = pdf_typeset::MapResolver::new(raw_assets.iter().cloned());
@@ -425,7 +476,7 @@ pub async fn handle_compile_imported(
     outline: SharedOutline,
     overrides: SectionOverrides,
     config: TypesetConfig,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let task = tokio::task::spawn_blocking(move || {
         let assembled = pdf_typeset::assemble_body(&body, &outline, &overrides);
@@ -447,7 +498,7 @@ pub async fn handle_compile_imported(
 /// Write a freshly typeset PDF to a unique temp file and signal the imposition
 /// mode to pick it up. The imposition pipeline is path-based, so a temp file is
 /// the cleanest handoff.
-async fn send_pdf_to_impose(pdf_bytes: Vec<u8>, update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
+async fn send_pdf_to_impose(pdf_bytes: Vec<u8>, update_tx: &pdf_async_runtime::UpdateSender) {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -463,7 +514,7 @@ async fn send_pdf_to_impose(pdf_bytes: Vec<u8>, update_tx: &mpsc::UnboundedSende
 pub async fn handle_send_to_impose(
     input: TypesetInput,
     config: TypesetConfig,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match tokio::task::spawn_blocking(move || pdf_typeset::typeset(&input, &config)).await {
         Ok(Ok(pdf_bytes)) => send_pdf_to_impose(pdf_bytes, update_tx).await,
@@ -480,7 +531,7 @@ pub async fn handle_generate_imported(
     overrides: SectionOverrides,
     config: TypesetConfig,
     output_path: PathBuf,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let task = tokio::task::spawn_blocking(move || {
         let assembled = pdf_typeset::assemble_body(&body, &outline, &overrides);
@@ -505,7 +556,7 @@ pub async fn handle_send_imported_to_impose(
     outline: SharedOutline,
     overrides: SectionOverrides,
     config: TypesetConfig,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let task = tokio::task::spawn_blocking(move || {
         let assembled = pdf_typeset::assemble_body(&body, &outline, &overrides);
@@ -547,9 +598,19 @@ mod tests {
         std::fs::write(dir.join("fig.png"), &png).unwrap();
         let source = dir.join("doc.html").to_string_lossy().into_owned();
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx = pdf_async_runtime::UpdateSender::new(
+            pdf_async_runtime::JobContext {
+                session: pdf_async_runtime::SessionId(1),
+                request: pdf_async_runtime::RequestId(1),
+                revision: pdf_async_runtime::RevisionId(1),
+                destination: pdf_async_runtime::DestinationId::Typesetting,
+                lane: pdf_async_runtime::RequestLane::Import,
+            },
+            tx,
+        );
         handle_import(source, TypesetConfig::default(), &tx).await;
-        let update = rx.try_recv().expect("an update was sent");
+        let update = rx.try_recv().expect("an update was sent").update;
         std::fs::remove_dir_all(&dir).ok();
 
         match update {

@@ -12,6 +12,7 @@ serde = ["dep:serde", "dep:serde_json", "pdf-units/serde"]
 raster-bleed = ["dep:image", "dep:junk-libs-platen"]
 
 [dependencies]
+pj-storage = { path = "../pj-storage" }
 pdf-units = { path = "../pdf-units", default-features = false }
 pdf-geometry = { path = "../pdf-geometry" }
 lopdf.workspace = true

@@ -31,25 +31,43 @@ Both binaries are self-contained — PDF rendering is pure Rust, nothing extra t
 ./pdft --help
 
 # Impose a PDF for signature binding
-./pdft impose -i input.pdf -o output.pdf --binding signature --arrangement folio
+./pdft impose -i input.pdf -o output.pdf --binding saddle-stitch --arrangement folio --sheets-per-signature 4
 
 # Generate flashcards from CSV
 ./pdft flashcards -i cards.csv -o output.pdf --rows 2 --columns 3
 
 # 🧪 Experimental: typeset an arXiv paper to PDF, then impose it as a booklet
 ./pdft import 2310.12345 -o paper.pdf
-./pdft impose -i paper.pdf -o booklet.pdf --binding signature --arrangement folio
+./pdft impose -i paper.pdf -o booklet.pdf --binding saddle-stitch --arrangement folio
 
 # Preserve an EPUB's publisher styling (the default for EPUB input)
 ./pdft import book.epub -o book.pdf --style publisher
 ```
+
+New imposition jobs balance signatures across the book. Use `--signature-policy
+pad-to-size` for fixed-size padded signatures, or `short-final` for a smaller
+last signature. Balanced jobs also accept `--balance-last-signatures N` and
+`--minimum-signature-sheets N`. Preflight requires an explicit finished-size
+choice when the source has no TrimBox. Manual press margins are non-printable
+areas: artwork, bleed and marks must fit inside them.
+
+Explicit `.pjproj` saves embed imported sources and editable buffers by default;
+automatic session restore retains paths/settings only. Reference-only project
+saves cannot restore unsaved buffers. Publisher layout remains experimental:
+specific presentation fallbacks require approval, and the current backend has
+known content-completeness failures under evaluation. See the
+[repair status](docs/production-repair-status.md) and
+[renderer comparison](docs/renderer-evaluation.md); the repair is not yet complete.
+
+WASM compilation is maintained, but native path-based file workflows have not
+been replaced with browser storage APIs. Compilation is not browser I/O acceptance.
 
 <details>
 <summary>🔨 Building from source</summary>
 
 ```bash
 # Build everything — PDF rendering is pure Rust (junk-libs-platen), nothing to download
-cargo build --release
+cargo build --release --locked
 
 # Run
 cargo run --release --bin print-junk-gui
@@ -61,7 +79,7 @@ binary without them (the Typesetting/Import mode still works, just without
 print-resolution figures):
 
 ```bash
-cargo build --release --no-default-features
+cargo build --release --no-default-features --locked
 ```
 
 **Linux** needs a few development headers for the GUI (X11, OpenGL, GTK):
@@ -98,6 +116,9 @@ print-junk/
 │   ├── 🖥️ print-junk-cli      CLI (binary: pdft)
 │   ├── 🪟 print-junk-gui      Desktop GUI (egui) + WASM web
 │   ├── 📚 pj-document         Shared publication model, assets, diagnostics
+│   ├── 📦 pj-project          Desktop project snapshots, migrations and portable archives
+│   ├── 💾 pj-storage          Atomic writes and staged multi-output publication
+│   ├── 📐 pdf-geometry        Immutable PDF sources, coordinates and bounded text-map checks
 │   ├── 🌐 pj-html             Semantic HTML + offline publisher layout boundary
 │   ├── 📦 pj-epub             Safe EPUB 2/3 package and fixed-layout importer
 │   ├── 📐 pdf-impose          Imposition library

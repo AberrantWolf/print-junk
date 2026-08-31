@@ -72,7 +72,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("quarto", PageArrangement::Quarto, 8),
         ("octavo", PageArrangement::Octavo, 16),
     ] {
-        let source = source_document(count);
+        let source = pdf_impose::PdfSourceSnapshot::from_document(
+            pdf_impose::SourceIdentity::Generated(name.into()),
+            source_document(count),
+        )?;
         let mut options = ProductionOptions {
             arrangement,
             press_sheet: Size::from_mm(700.0, 1_000.0),
@@ -82,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options.marks.fold = true;
         options.bleed.repair = BleedRepair::VectorMirror;
         let plan = analyze_imposition(std::slice::from_ref(&source), &options)?;
-        let mut output = render_imposition(&[source], &plan)?;
+        let mut output = render_imposition(&plan)?;
         let path = output_dir.join(format!("production-{name}.pdf"));
         output.documents[0].document.save(&path)?;
         #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]

@@ -211,6 +211,24 @@ pub fn import_epub_bytes(
     pj_epub::import_epub(bytes, source).map_err(|error| ImportError::Invalid(error.to_string()))
 }
 
+/// Production revalidation for a local EPUB snapshot. Embedded portable
+/// projects intentionally use their embedded source and need no original path.
+pub fn validate_local_epub_snapshot(
+    publication: &pj_document::Publication,
+) -> Result<(), ImportError> {
+    let Some(pj_document::SourceRef::Local { path }) = &publication.source else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(path).map_err(|error| ImportError::Invalid(format!("Could not verify source {path}: {error}. Reload the source or open a portable project with embedded content.")))?;
+    let current = import_epub_bytes(&bytes, pj_document::SourceRef::Local { path: path.clone() })?;
+    if current.publication.content_fingerprint() != publication.content_fingerprint() {
+        return Err(ImportError::Invalid(format!(
+            "Source {path} changed since the preview. Reload it and regenerate the preview and presentation approvals before production output."
+        )));
+    }
+    Ok(())
+}
+
 impl Imported {
     /// Try to fetch the e-print source archive for hi-res figure upgrades. A
     /// failure is recorded for status display, never fatal — the HTML's own

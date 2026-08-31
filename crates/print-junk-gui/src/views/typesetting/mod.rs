@@ -15,7 +15,6 @@ use pdf_typeset::{
     TypesetConfig, TypesetInput, available_font_families,
 };
 use pdf_units::Orientation;
-use tokio::sync::mpsc;
 
 mod structure;
 
@@ -25,15 +24,7 @@ use crate::ui_components::{
     section, section_heading,
 };
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TypesettingWorkspace {
-    #[default]
-    Source,
-    Structure,
-    Style,
-    Output,
-}
+pub use pj_project::TypesettingWorkspace;
 
 #[derive(Debug, Clone)]
 pub struct FocusedPreview {
@@ -45,7 +36,7 @@ pub struct FocusedPreview {
 /// A document imported from a URL / arXiv id / file. Raw content is retained in
 /// memory and embedded by explicit portable project saves, but is deliberately
 /// omitted from eframe's automatic settings persistence.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ImportSession {
     /// What the user imported (URL / arXiv id / path) — shown and re-importable.
@@ -53,14 +44,17 @@ pub struct ImportSession {
     /// The fetched raw payload (HTML or Markdown per [`ImportSession::kind`]),
     /// re-converted on restore.
     #[serde(alias = "html", skip_serializing)]
-    pub payload: String,
+    pub payload: Arc<String>,
     /// Which importer the payload feeds. Defaults to HTML so pre-`kind` saves
     /// (all of which were URL/arXiv HTML imports) restore correctly.
     #[serde(default = "default_import_kind")]
     pub kind: InputFormat,
     /// Assets fetched during conversion, keyed by `<img src>` (base64 in the save).
-    #[serde(deserialize_with = "asset_base64::deserialize", skip_serializing)]
-    pub raw_assets: Vec<(String, Vec<u8>)>,
+    #[serde(
+        deserialize_with = "pj_project::deserialize_legacy_assets",
+        skip_serializing
+    )]
+    pub raw_assets: SharedAssets,
     /// Per-section hide / page-break overrides, keyed by stable section id —
     /// persisted, and re-applied after the offline re-conversion on restore.
     pub overrides: SectionOverrides,
@@ -96,7 +90,7 @@ pub struct ConvertedImport {
 }
 
 /// Source-neutral publication session used by EPUB now and future importers.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PublicationSession {
     pub source: String,
@@ -104,33 +98,13 @@ pub struct PublicationSession {
     pub experimental_fixed_layout: bool,
     pub overrides: SectionOverrides,
     pub diagnostics: Vec<Diagnostic>,
+    pub fallback_findings: Vec<pj_document::FallbackFinding>,
+    pub accepted_fallbacks: Vec<String>,
     /// Original package bytes, embedded by explicit v4 saves only.
     #[serde(skip_serializing)]
-    pub source_bytes: Vec<u8>,
+    pub source_bytes: Arc<Vec<u8>>,
     #[serde(skip)]
     pub publication: Option<Arc<Publication>>,
-}
-
-/// Legacy v3 JSON projects stored assets as base64. Serialization remains for
-/// migration compatibility; v4 archives store bytes as deduplicated blobs.
-mod asset_base64 {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
-    use serde::{Deserialize as _, Deserializer};
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Vec<(String, Vec<u8>)>, D::Error> {
-        Vec::<(String, String)>::deserialize(d)?
-            .into_iter()
-            .map(|(name, b64)| {
-                STANDARD
-                    .decode(b64)
-                    .map(|bytes| (name, bytes))
-                    .map_err(serde::de::Error::custom)
-            })
-            .collect()
-    }
 }
 
 /// UI state for the typesetting mode.
@@ -215,6 +189,8 @@ pub struct TypesettingState {
     #[serde(skip)]
     pub last_full_preview_pdf: Option<Vec<u8>>,
     #[serde(skip)]
+    pub last_full_preview_context: Option<pdf_async_runtime::JobContext>,
+    #[serde(skip)]
     pub last_full_preview_page_count: usize,
     #[serde(skip)]
     pub pending_preview_page: Option<usize>,
@@ -224,6 +200,12 @@ pub struct TypesettingState {
 
 impl Default for TypesettingState {
     fn default() -> Self {
+        Self::with_fonts(available_font_families())
+    }
+}
+
+impl TypesettingState {
+    pub(crate) fn with_fonts(available_fonts: Vec<String>) -> Self {
         Self {
             source_path: None,
             source_text: String::new(),
@@ -239,7 +221,7 @@ impl Default for TypesettingState {
             import_input: String::new(),
             importing: false,
             import_error: None,
-            available_fonts: available_font_families(),
+            available_fonts,
             heading_edit_level: 1,
             preview_viewer: None,
             needs_regeneration: false,
@@ -260,6 +242,7 @@ impl Default for TypesettingState {
             focused_preview: None,
             focus_preview_error: None,
             last_full_preview_pdf: None,
+            last_full_preview_context: None,
             last_full_preview_page_count: 0,
             pending_preview_page: None,
             whole_book_preview_page: 0,
@@ -277,7 +260,7 @@ impl TypesettingState {
 
     /// Prompt for a source file and load it. Shared by the "Open..." button and
     /// the Cmd+O shortcut.
-    pub fn open_file_dialog(&mut self, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
+    pub fn open_file_dialog(&mut self, command_tx: &pdf_async_runtime::CommandSender) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Editable text", &["txt", "text"])
             .pick_file()
@@ -286,7 +269,7 @@ impl TypesettingState {
         }
     }
 
-    pub fn import_file_dialog(&mut self, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
+    pub fn import_file_dialog(&mut self, command_tx: &pdf_async_runtime::CommandSender) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(
                 "Documents",
@@ -307,7 +290,7 @@ impl TypesettingState {
     pub fn load_source_file(
         &mut self,
         path: PathBuf,
-        command_tx: &mpsc::UnboundedSender<PdfCommand>,
+        command_tx: &pdf_async_runtime::CommandSender,
     ) {
         let fmt = path
             .extension()
@@ -343,19 +326,19 @@ impl TypesettingState {
                     config: self.config.clone(),
                 });
             }
-            _ => match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    if let Some(f) = fmt {
-                        self.format = f;
-                    }
-                    self.import = None;
-                    self.publication = None;
-                    self.source_text = text;
-                    self.source_path = Some(path);
-                    self.needs_regeneration = true;
+            _ => {
+                self.format = fmt.unwrap_or(InputFormat::Plaintext);
+                self.source_path = Some(path.clone());
+                self.importing = true;
+                self.import_error = None;
+                if command_tx
+                    .send(PdfCommand::TypesetLoadEditable { path })
+                    .is_err()
+                {
+                    self.importing = false;
+                    self.import_error = Some("Text import worker is unavailable".into());
                 }
-                Err(e) => log::error!("Failed to read {}: {e}", path.display()),
-            },
+            }
         }
     }
 
@@ -380,6 +363,7 @@ impl TypesettingState {
         self.focus_preview_rendering = false;
         self.focus_preview_error = None;
         self.last_full_preview_pdf = None;
+        self.last_full_preview_context = None;
         self.last_full_preview_page_count = 0;
         self.preview_page_count = 0;
         self.preview_rendering = false;
@@ -395,7 +379,7 @@ impl TypesettingState {
 pub fn show_typesetting(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     show_job_ticket(ui, state);
     show_workspace_tabs(ui, state);
@@ -586,7 +570,7 @@ fn show_workspace_tabs(ui: &mut egui::Ui, state: &mut TypesettingState) {
 fn show_active_workspace(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
     compact: bool,
     inline_inspector: bool,
 ) {
@@ -673,7 +657,7 @@ fn output_summary(ui: &mut egui::Ui, state: &TypesettingState) {
 fn show_typeset_preview(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     let page_count = state.preview_page_count;
     let has_content = !state.source_text.trim().is_empty()
@@ -735,10 +719,13 @@ fn show_typeset_preview(
 
 fn restore_whole_book_preview(
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
     page_index: usize,
 ) -> bool {
     let Some(pdf_bytes) = state.last_full_preview_pdf.clone() else {
+        return false;
+    };
+    let Some(context) = state.last_full_preview_context else {
         return false;
     };
     // Leaving a local proof is a revision transition. Any local render already
@@ -748,10 +735,13 @@ fn restore_whole_book_preview(
     state.focus_preview_rendering = false;
     state.focus_preview_error = None;
     state.pending_preview_page = Some(page_index);
-    let _ = command_tx.send(PdfCommand::ViewerLoadBytes {
-        pdf_bytes,
-        page_count: state.last_full_preview_page_count,
-    });
+    let _ = command_tx.followup(
+        context,
+        PdfCommand::ViewerLoadBytes {
+            pdf_bytes,
+            page_count: state.last_full_preview_page_count,
+        },
+    );
     true
 }
 
@@ -762,7 +752,7 @@ fn restore_whole_book_preview(
 fn source_section(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     section(ui, "ts_source_sec", "Source", true, |ui| {
         import_row(ui, state, command_tx);
@@ -773,14 +763,17 @@ fn source_section(
         } else {
             editable_source(ui, state, command_tx);
         }
-        if state.import.is_some() || state.publication.is_some() {
+        if state.import.is_some() || state.publication.is_some() || !state.source_text.is_empty() {
             ui.checkbox(
                 &mut state.include_imported_sources,
-                "Include imported sources and assets in project files",
+                "Include imported sources, assets, and editable text in project files",
             )
             .on_hover_text(
                 "Explicit .pjproj saves are portable by default. Automatic app restore stores references only.",
             );
+            if !state.include_imported_sources {
+                ui.colored_label(egui::Color32::from_rgb(210, 130, 45), "Reference-only saves omit editable buffers and imported payloads. Unsaved buffer changes cannot be restored from those files.");
+            }
         }
     });
 }
@@ -790,7 +783,7 @@ fn source_section(
 fn import_row(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     ui.label("Import a document:");
     let mut go = false;
@@ -846,7 +839,7 @@ fn import_row(
 fn publication_source(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     let Some(session) = state.publication.as_mut() else {
         return;
@@ -954,7 +947,7 @@ fn publication_source(
 fn imported_source(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     let Some(import) = &state.import else { return };
     ui.add_space(4.0);
@@ -1101,7 +1094,7 @@ fn asset_status_row(ui: &mut egui::Ui, report: &AssetReport) -> bool {
 fn editable_source(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     ui.add_space(4.0);
     ui.label("Source document:");
@@ -1147,7 +1140,7 @@ fn editable_source(
 fn maybe_regenerate(
     ctx: &egui::Context,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -1184,6 +1177,7 @@ fn maybe_regenerate(
         state.preview_rendering = true;
         let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Render {
             request_id: state.publication_request_id,
+            accepted_fallbacks: session.accepted_fallbacks.clone(),
             publication: publication.clone(),
             edits: Arc::new(state.edit_plan.clone()),
             config: state.config.clone(),
@@ -1200,9 +1194,9 @@ fn maybe_regenerate(
                 state.needs_regeneration = false;
                 import.reconvert_requested = true;
                 let _ = command_tx.send(PdfCommand::TypesetReconvert {
-                    payload: Arc::new(import.payload.clone()),
+                    payload: import.payload.clone(),
                     kind: import.kind,
-                    raw_assets: Arc::new(import.raw_assets.clone()),
+                    raw_assets: import.raw_assets.clone(),
                     overrides: import.overrides.clone(),
                     config: state.config.clone(),
                 });
@@ -1223,9 +1217,9 @@ fn maybe_regenerate(
                 import.reconvert_requested = true;
                 state.needs_regeneration = false;
                 let _ = command_tx.send(PdfCommand::TypesetReconvert {
-                    payload: Arc::new(import.payload.clone()),
+                    payload: import.payload.clone(),
                     kind: import.kind,
-                    raw_assets: Arc::new(import.raw_assets.clone()),
+                    raw_assets: import.raw_assets.clone(),
                     overrides: import.overrides.clone(),
                     config: state.config.clone(),
                 });
@@ -1669,9 +1663,42 @@ fn page_breaks_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
 fn actions_section(
     ui: &mut egui::Ui,
     state: &mut TypesettingState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     section_heading(ui, "Output");
+    if let Some(session) = state.publication.as_mut() {
+        let pending = session
+            .fallback_findings
+            .iter()
+            .any(|finding| !session.accepted_fallbacks.contains(&finding.id));
+        if pending {
+            ui.colored_label(
+                egui::Color32::from_rgb(210, 130, 45),
+                "Non-production draft: presentation changes require review.",
+            );
+        }
+        for finding in &session.fallback_findings {
+            let mut accepted = session.accepted_fallbacks.contains(&finding.id);
+            ui.label(&finding.presentation.message);
+            ui.small(&finding.presentation.construct);
+            if ui
+                .push_id(&finding.id, |ui| {
+                    ui.checkbox(
+                        &mut accepted,
+                        "Accept this presentation fallback for the current source and layout",
+                    )
+                })
+                .inner
+                .changed()
+            {
+                if accepted {
+                    session.accepted_fallbacks.push(finding.id.clone());
+                } else {
+                    session.accepted_fallbacks.retain(|id| id != &finding.id);
+                }
+            }
+        }
+    }
     // An imported doc compiles from its cached converted artifact; plain text
     // goes through the markup path. Both are gated on having something to output.
     let converted = state
@@ -1695,8 +1722,14 @@ fn actions_section(
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.severity == pj_document::Severity::Error)
+            || session
+                .fallback_findings
+                .iter()
+                .any(|finding| !session.accepted_fallbacks.contains(&finding.id))
     });
-    let can_output = has_output && !blocked;
+    let can_output = has_output
+        && !blocked
+        && !(publication.is_some() && (state.needs_regeneration || state.preview_rendering));
 
     if blocked {
         ui.colored_label(
@@ -1719,6 +1752,7 @@ fn actions_section(
                     state.publication_request_id = state.publication_request_id.wrapping_add(1);
                     let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Render {
                         request_id: state.publication_request_id,
+                        accepted_fallbacks: session.accepted_fallbacks.clone(),
                         publication: publication.clone(),
                         edits: Arc::new(state.edit_plan.clone()),
                         config: state.config.clone(),
@@ -1757,6 +1791,7 @@ fn actions_section(
                     state.publication_request_id = state.publication_request_id.wrapping_add(1);
                     let _ = command_tx.send(PdfCommand::Typeset(TypesetCommand::Render {
                         request_id: state.publication_request_id,
+                        accepted_fallbacks: session.accepted_fallbacks.clone(),
                         publication: publication.clone(),
                         edits: Arc::new(state.edit_plan.clone()),
                         config: state.config.clone(),
@@ -1793,9 +1828,9 @@ mod tests {
     fn import_session_auto_persistence_omits_payload_and_assets() {
         let session = ImportSession {
             source: "arXiv:1706.03762".into(),
-            payload: "<p>hi</p>".into(),
+            payload: "<p>hi</p>".to_string().into(),
             kind: InputFormat::Html,
-            raw_assets: vec![("fig.png".into(), vec![0u8, 1, 2, 255])],
+            raw_assets: vec![("fig.png".into(), vec![0u8, 1, 2, 255])].into(),
             overrides: SectionOverrides::new(),
             asset_report: None,
             // The converted cache must NOT be persisted (holds Arcs / live state).
@@ -1854,12 +1889,14 @@ mod tests {
             publication_request_id: 7,
             focus_preview_request_id: 4,
             publication: Some(PublicationSession {
+                accepted_fallbacks: Vec::new(),
+                fallback_findings: Vec::new(),
                 source: "old.epub".into(),
                 style_mode: StyleMode::Publisher,
                 experimental_fixed_layout: false,
                 overrides: SectionOverrides::new(),
                 diagnostics: Vec::new(),
-                source_bytes: vec![1, 2, 3],
+                source_bytes: vec![1, 2, 3].into(),
                 publication: Some(Arc::new(pj_document::Publication::default())),
             }),
             whole_book_preview_page: 10,
@@ -1884,7 +1921,12 @@ mod tests {
 
     #[test]
     fn restoring_the_book_invalidates_local_proofs_and_loads_the_current_book() {
-        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (command_tx, mut command_rx) = pdf_async_runtime::command_channel();
+        let context = command_tx.begin_job(
+            pdf_async_runtime::DestinationId::Typesetting,
+            pdf_async_runtime::RequestLane::Preview,
+            Some(1),
+        );
         let mut state = TypesettingState {
             focus_preview_request_id: 12,
             focused_preview: Some(FocusedPreview {
@@ -1895,6 +1937,7 @@ mod tests {
             focus_preview_rendering: true,
             focus_preview_error: Some("stale failure".into()),
             last_full_preview_pdf: Some(vec![1, 2, 3]),
+            last_full_preview_context: Some(context),
             last_full_preview_page_count: 240,
             ..TypesettingState::default()
         };
@@ -1906,7 +1949,7 @@ mod tests {
         assert!(!state.focus_preview_rendering);
         assert!(state.focus_preview_error.is_none());
         assert_eq!(state.pending_preview_page, Some(17));
-        match command_rx.try_recv().unwrap() {
+        match command_rx.try_recv().unwrap().command {
             PdfCommand::ViewerLoadBytes {
                 pdf_bytes,
                 page_count,
@@ -1924,7 +1967,7 @@ mod tests {
     fn import_session_reads_legacy_html_field() {
         let legacy = r#"{"source":"u","html":"<p>hi</p>","raw_assets":[]}"#;
         let back: ImportSession = serde_json::from_str(legacy).unwrap();
-        assert_eq!(back.payload, "<p>hi</p>");
+        assert_eq!(back.payload.as_str(), "<p>hi</p>");
         assert_eq!(back.kind, InputFormat::Html);
     }
 }

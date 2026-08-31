@@ -62,11 +62,12 @@ pub struct PrintJunkApp {
     log_viewer_open: bool,
 
     // Async infrastructure
-    command_tx: mpsc::UnboundedSender<PdfCommand>,
-    update_rx: mpsc::UnboundedReceiver<PdfUpdate>,
+    command_tx: pdf_async_runtime::CommandSender,
+    update_rx: mpsc::UnboundedReceiver<pdf_async_runtime::UpdateEnvelope>,
 
     // Progress tracking
-    progress: Option<ProgressState>,
+    progress: std::collections::HashMap<pdf_async_runtime::JobContext, ProgressState>,
+    operation_error: Option<String>,
 
     // Feature state
     flashcard_state: FlashcardState,
@@ -86,6 +87,8 @@ pub struct PrintJunkApp {
     project_dirty: bool,
     #[cfg(not(target_arch = "wasm32"))]
     saved_project_fingerprint: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    project_io: crate::project::io_worker::ProjectIo,
 
     // Runtime handle (native only)
     #[cfg(not(target_arch = "wasm32"))]
@@ -98,7 +101,7 @@ impl PrintJunkApp {
         let logger = AppLogger::new(1000);
         logger.clone().init().expect("Failed to initialize logger");
 
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (command_tx, command_rx) = pdf_async_runtime::command_channel();
         let (worker_update_tx, mut worker_update_rx) = mpsc::unbounded_channel();
         let (update_tx, update_rx) = mpsc::unbounded_channel();
 
@@ -126,9 +129,18 @@ impl PrintJunkApp {
         let current_project_path = cc
             .storage
             .and_then(|s| eframe::get_value::<PathBuf>(s, CURRENT_PROJECT_KEY));
-        let previous_project = cc
+        let previous_result = cc
             .storage
-            .and_then(|s| eframe::get_value::<crate::project::AppProject>(s, PREVIOUS_PROJECT_KEY));
+            .and_then(|s| s.get_string(PREVIOUS_PROJECT_KEY))
+            .map(|value| crate::project::from_session_ron(&value))
+            .transpose();
+        let (previous_project, restore_error) = match previous_result {
+            Ok(project) => (project, None),
+            Err(error) => (
+                None,
+                Some(format!("Could not restore previous session: {error}")),
+            ),
+        };
 
         let mut app = Self {
             mode: startup.initial_mode(),
@@ -136,9 +148,14 @@ impl PrintJunkApp {
             startup,
             logger,
             log_viewer_open: false,
+            project_io: crate::project::io_worker::ProjectIo::start(
+                cc.egui_ctx.clone(),
+                command_tx.clone(),
+            ),
             command_tx,
             update_rx,
-            progress: None,
+            progress: std::collections::HashMap::new(),
+            operation_error: restore_error,
             flashcard_state: FlashcardState::default(),
             viewer_state: None,
             impose_state: ImposeState::default(),
@@ -162,7 +179,7 @@ impl PrintJunkApp {
         let logger = AppLogger::new(1000);
         logger.clone().init().expect("Failed to initialize logger");
 
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (command_tx, command_rx) = pdf_async_runtime::command_channel();
         let (worker_update_tx, mut worker_update_rx) = mpsc::unbounded_channel();
         let (update_tx, update_rx) = mpsc::unbounded_channel();
 
@@ -195,7 +212,8 @@ impl PrintJunkApp {
             log_viewer_open: false,
             command_tx,
             update_rx,
-            progress: None,
+            progress: std::collections::HashMap::new(),
+            operation_error: None,
             flashcard_state: FlashcardState::default(),
             viewer_state: None,
             impose_state: ImposeState::default(),
@@ -217,11 +235,30 @@ impl PrintJunkApp {
 
     /// Restore the auto-persisted project from eframe storage on launch.
     #[cfg(not(target_arch = "wasm32"))]
+    fn begin_project_session(&mut self) {
+        let documents: Vec<_> = self
+            .preview_viewers_mut()
+            .into_iter()
+            .filter_map(|viewer| viewer.take().map(|viewer| viewer.current_doc_id()))
+            .collect();
+        self.command_tx.new_session();
+        for doc_id in documents {
+            let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
+        }
+        self.progress.clear();
+        self.operation_error = None;
+    }
+
+    /// Restore the auto-persisted project from eframe storage on launch.
+    #[cfg(not(target_arch = "wasm32"))]
     fn restore_session(&mut self, storage: Option<&dyn eframe::Storage>) {
-        if let Some(project) =
-            storage.and_then(|s| eframe::get_value::<crate::project::AppProject>(s, PROJECT_KEY))
-        {
-            self.apply_project(project);
+        if let Some(value) = storage.and_then(|s| s.get_string(PROJECT_KEY)) {
+            match crate::project::from_session_ron(&value) {
+                Ok(project) => self.apply_project(project),
+                Err(error) => {
+                    self.operation_error = Some(format!("Could not restore session: {error}"));
+                }
+            }
         }
     }
 
@@ -229,15 +266,21 @@ impl PrintJunkApp {
     /// referenced files from their stored paths (contents are never persisted).
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_project(&mut self, project: crate::project::AppProject) {
+        self.begin_project_session();
         let legacy = project.version < 3;
         // Flashcards: settings + re-load the CSV from its path.
-        self.flashcard_state = project.flashcards;
+        self.flashcard_state = project.flashcards.into();
         if legacy {
             self.flashcard_state.normalize_legacy_measurements();
         }
         if !self.flashcard_state.csv_path.is_empty() {
             let _ = self.command_tx.send(PdfCommand::FlashcardsLoadCsv {
                 input_path: PathBuf::from(self.flashcard_state.csv_path.clone()),
+                has_headers: self.flashcard_state.csv_has_headers,
+            });
+        } else if !self.flashcard_state.paste_text.is_empty() {
+            let _ = self.command_tx.send(PdfCommand::FlashcardsLoadText {
+                text: self.flashcard_state.paste_text.clone(),
                 has_headers: self.flashcard_state.csv_has_headers,
             });
         }
@@ -254,20 +297,22 @@ impl PrintJunkApp {
         self.impose_state.migration_notice = legacy.then(|| "This legacy project’s flashcard and typesetting settings were retained. Imposition settings were reset because finished-size and bleed choices now require explicit review.".to_string());
         self.impose_state.invalidate_preview();
         let _ = self.command_tx.send(PdfCommand::ImposeCalculateStats {
+            revision: self.impose_state.preview_revision,
             options: self.impose_state.options.clone(),
         });
 
         // Typesetting: settings + re-enumerate fonts + re-load the source file.
-        self.typesetting_state = project.typesetting;
-        self.typesetting_state.available_fonts = pdf_typeset::available_font_families();
+        let available_fonts = std::mem::take(&mut self.typesetting_state.available_fonts);
+        self.typesetting_state = project.typesetting.into();
+        self.typesetting_state.available_fonts = available_fonts;
         if let Some(session) = &self.typesetting_state.publication {
             self.typesetting_state.importing = true;
             self.typesetting_state.publication_request_id = self
                 .typesetting_state
                 .publication_request_id
                 .wrapping_add(1);
-            let source_bytes = (!session.source_bytes.is_empty())
-                .then(|| std::sync::Arc::new(session.source_bytes.clone()));
+            let source_bytes =
+                (!session.source_bytes.is_empty()).then(|| session.source_bytes.clone());
             let _ = self
                 .command_tx
                 .send(PdfCommand::Typeset(TypesetCommand::Import {
@@ -286,13 +331,17 @@ impl PrintJunkApp {
                 source: import.source.clone(),
                 config: self.typesetting_state.config.clone(),
             });
+        } else if !self.typesetting_state.source_text.is_empty() {
+            self.typesetting_state.needs_regeneration = true;
         } else if let Some(path) = self.typesetting_state.source_path.clone() {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    self.typesetting_state.source_text = text;
-                    self.typesetting_state.needs_regeneration = true;
-                }
-                Err(e) => log::warn!("Could not reload {}: {e}", path.display()),
+            self.typesetting_state.importing = true;
+            if self
+                .command_tx
+                .send(PdfCommand::TypesetLoadEditable { path })
+                .is_err()
+            {
+                self.typesetting_state.importing = false;
+                self.operation_error = Some("Text restore worker is unavailable".into());
             }
         }
     }
@@ -310,24 +359,17 @@ impl PrintJunkApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn project_fingerprint(&self) -> u64 {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        serde_json::to_vec(&self.project_ref())
-            .unwrap_or_default()
-            .hash(&mut hasher);
-        hasher.finish()
+        crate::project::input_fingerprint(&self.project_ref())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn snapshot_project(&self) -> Option<crate::project::AppProject> {
-        serde_json::to_value(self.project_ref())
-            .ok()
-            .and_then(|value| serde_json::from_value(value).ok())
+    fn snapshot_project(&self) -> crate::project::AppProject {
+        crate::project::capture(&self.project_ref())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn home_project_info(&self) -> Option<HomeProjectInfo> {
-        let summary = crate::project::ProjectSummary::from_project(&self.project_ref());
+        let summary = crate::project::summary(&self.project_ref());
         let has_content = !summary.modules.is_empty() || self.current_project_path.is_some();
         has_content.then(|| HomeProjectInfo {
             name: self
@@ -348,7 +390,8 @@ impl PrintJunkApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start_new_project(&mut self, mode: Mode) {
-        self.previous_project = self.snapshot_project();
+        self.begin_project_session();
+        self.previous_project = Some(self.snapshot_project());
         self.flashcard_state = FlashcardState::default();
         self.impose_state = ImposeState::default();
         self.typesetting_state = TypesettingState::default();
@@ -405,23 +448,37 @@ impl PrintJunkApp {
     /// Write the project to `path` and adopt it as the current project.
     #[cfg(not(target_arch = "wasm32"))]
     fn write_project(&mut self, path: PathBuf) {
-        match crate::project::write_file(&path, &self.project_ref()) {
-            Ok(()) => {
-                log::info!("Saved project to {}", path.display());
-                self.current_project_path = Some(path.clone());
-                let summary = crate::project::ProjectSummary::from_project(&self.project_ref());
-                self.startup.push_recent_project(
-                    path,
-                    crate::startup::RecentProjectSummary {
-                        title: summary.title,
-                        modules: summary.modules,
-                        badges: summary.source_badges,
-                    },
-                );
-                self.saved_project_fingerprint = Some(self.project_fingerprint());
-                self.project_dirty = false;
-            }
-            Err(e) => log::error!("Failed to save project: {e}"),
+        if !self.typesetting_state.include_imported_sources
+            && (!self.typesetting_state.source_text.is_empty()
+                || !self.flashcard_state.paste_text.is_empty())
+        {
+            self.operation_error = Some("Reference-only save: editable text and pasted flashcards are not embedded. Unsaved buffer contents cannot be restored from this file; enable portable sources to retain them.".into());
+        }
+        let fingerprint = self.project_fingerprint();
+        let context = self.command_tx.begin_job(
+            pdf_async_runtime::DestinationId::Project,
+            pdf_async_runtime::RequestLane::Save,
+            Some(fingerprint),
+        );
+        let snapshot = crate::project::capture(&self.project_ref());
+        let request = crate::project::io_worker::Request {
+            context,
+            path,
+            operation: crate::project::io_worker::Operation::Save(Box::new(snapshot)),
+        };
+        if self.project_io.sender.send(request).is_err() {
+            self.operation_error = Some(
+                "Project save worker is unavailable; the existing file was not replaced.".into(),
+            );
+        } else {
+            self.progress.insert(
+                context,
+                ProgressState {
+                    operation: "Saving project".into(),
+                    current: 0,
+                    total: 1,
+                },
+            );
         }
     }
 
@@ -439,24 +496,75 @@ impl PrintJunkApp {
     /// Load a project from a known path (used by the dialog and the recent list).
     #[cfg(not(target_arch = "wasm32"))]
     fn open_project_path(&mut self, path: PathBuf) {
-        match crate::project::read_file(&path) {
-            Ok(project) => {
-                self.apply_project(project);
-                self.current_project_path = Some(path.clone());
-                let summary = crate::project::ProjectSummary::from_project(&self.project_ref());
-                self.startup.push_recent_project(
-                    path,
-                    crate::startup::RecentProjectSummary {
-                        title: summary.title,
-                        modules: summary.modules,
-                        badges: summary.source_badges,
-                    },
-                );
-                self.saved_project_fingerprint = Some(self.project_fingerprint());
-                self.project_dirty = false;
-                log::info!("Project loaded");
+        let context = self.command_tx.begin_job(
+            pdf_async_runtime::DestinationId::Project,
+            pdf_async_runtime::RequestLane::Import,
+            Some(self.project_fingerprint()),
+        );
+        let request = crate::project::io_worker::Request {
+            context,
+            path,
+            operation: crate::project::io_worker::Operation::Open,
+        };
+        if self.project_io.sender.send(request).is_err() {
+            self.operation_error = Some(
+                "Project open worker is unavailable; the current project was retained.".into(),
+            );
+        } else {
+            self.progress.insert(
+                context,
+                ProgressState {
+                    operation: "Opening project".into(),
+                    current: 0,
+                    total: 1,
+                },
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn process_project_completions(&mut self) {
+        use crate::project::io_worker::Outcome;
+        while let Ok(completion) = self.project_io.receiver.try_recv() {
+            self.progress.remove(&completion.context);
+            if !self.command_tx.accepts(completion.context) {
+                continue;
             }
-            Err(e) => log::error!("Failed to open project: {e}"),
+            let summary = match completion.outcome {
+                Outcome::Superseded => continue,
+                Outcome::Saved(summary) => {
+                    self.current_project_path = Some(completion.path.clone());
+                    self.saved_project_fingerprint = Some(completion.context.revision.0);
+                    self.project_dirty =
+                        self.project_fingerprint() != completion.context.revision.0;
+                    summary
+                }
+                Outcome::Opened(project) => {
+                    if self.project_fingerprint() != completion.context.revision.0 {
+                        self.operation_error = Some("The current project changed while the file was opening. It was retained; open the file again when ready.".into());
+                        continue;
+                    }
+                    let summary = project.summary.clone();
+                    self.apply_project(*project);
+                    self.current_project_path = Some(completion.path.clone());
+                    self.saved_project_fingerprint = Some(self.project_fingerprint());
+                    self.project_dirty = false;
+                    summary
+                }
+                Outcome::Failed(message) => {
+                    log::error!("{message}");
+                    self.operation_error = Some(message);
+                    continue;
+                }
+            };
+            self.startup.push_recent_project(
+                completion.path,
+                crate::startup::RecentProjectSummary {
+                    title: summary.title,
+                    modules: summary.modules,
+                    badges: summary.source_badges,
+                },
+            );
         }
     }
 }
@@ -467,6 +575,8 @@ impl eframe::App for PrintJunkApp {
         // still works against a `Context` (input, textures, floating windows), so
         // take a cheap clone; panels are shown with `show_inside(ui, …)`.
         let ctx = ui.ctx().clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.process_project_completions();
 
         // Handle drag-and-drop routed by current mode
         let dropped: Vec<_> = ctx.input(|i| {
@@ -592,18 +702,55 @@ impl eframe::App for PrintJunkApp {
         }
 
         // Process all pending updates from worker
-        while let Ok(update) = self.update_rx.try_recv() {
+        self.progress
+            .retain(|context, _| self.command_tx.accepts(*context));
+        while let Ok(envelope) = self.update_rx.try_recv() {
+            let context = envelope.context;
+            let update = envelope.update;
+            if !self.command_tx.accepts(context) {
+                if let PdfUpdate::ViewerLoaded { doc_id, .. } = update {
+                    let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
+                }
+                continue;
+            }
             match update {
+                PdfUpdate::JobFinished => {
+                    self.progress.remove(&context);
+                    match (context.destination, context.lane) {
+                        (
+                            pdf_async_runtime::DestinationId::Imposition,
+                            pdf_async_runtime::RequestLane::Preview,
+                        ) => self.impose_state.preview_generation = None,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        (
+                            pdf_async_runtime::DestinationId::Typesetting,
+                            pdf_async_runtime::RequestLane::Preview,
+                        ) => self.typesetting_state.preview_rendering = false,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        (
+                            pdf_async_runtime::DestinationId::Typesetting,
+                            pdf_async_runtime::RequestLane::Import,
+                        ) => self.typesetting_state.importing = false,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        (pdf_async_runtime::DestinationId::FocusProof, _) => {
+                            self.typesetting_state.focus_preview_rendering = false;
+                        }
+                        _ => {}
+                    }
+                }
                 PdfUpdate::Progress {
                     operation,
                     current,
                     total,
                 } => {
-                    self.progress = Some(ProgressState {
-                        operation,
-                        current,
-                        total,
-                    });
+                    self.progress.insert(
+                        context,
+                        ProgressState {
+                            operation,
+                            current,
+                            total,
+                        },
+                    );
                 }
                 PdfUpdate::FlashcardsTableLoaded { table, warnings } => {
                     log::info!(
@@ -611,16 +758,16 @@ impl eframe::App for PrintJunkApp {
                         table.rows.len(),
                         table.columns.len()
                     );
-                    self.progress = None;
                     self.flashcard_state.set_table(table, warnings);
                 }
                 PdfUpdate::FlashcardsComplete { path, card_count } => {
                     log::info!("Generated {} flashcards → {}", card_count, path.display());
-                    self.progress = None;
 
                     // Load preview if it's a temp file
                     if path.starts_with(std::env::temp_dir()) {
-                        let _ = self.command_tx.send(PdfCommand::ViewerLoad { path });
+                        let _ = self
+                            .command_tx
+                            .followup(context, PdfCommand::ViewerLoad { path });
                     }
                 }
                 PdfUpdate::FlashcardsConfigLoaded { options, cards } => {
@@ -637,20 +784,12 @@ impl eframe::App for PrintJunkApp {
                         log::info!("Applied layout template");
                     }
                     self.flashcard_state.needs_regeneration = true;
-                    self.progress = None;
                 }
                 PdfUpdate::ImposeLoaded { doc_id, page_count } => {
                     log::info!("Loaded PDF with {page_count} pages (ID: {doc_id:?})");
-                    self.progress = None;
                 }
                 PdfUpdate::ImposeComplete { path } => {
                     log::info!("Imposed PDF → {}", path.display());
-                    self.progress = None;
-
-                    // Load preview if it's a temp file
-                    if path.starts_with(std::env::temp_dir()) {
-                        let _ = self.command_tx.send(PdfCommand::ViewerLoad { path });
-                    }
                 }
                 PdfUpdate::ImposePreviewGenerated {
                     pdf_bytes,
@@ -662,10 +801,13 @@ impl eframe::App for PrintJunkApp {
                         self.impose_state.needs_regeneration = false;
                         // Load the preview bytes into the viewer (no disk round-trip)
                         if !pdf_bytes.is_empty() {
-                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                                pdf_bytes,
-                                page_count,
-                            });
+                            let _ = self.command_tx.followup(
+                                context,
+                                PdfCommand::ViewerLoadBytes {
+                                    pdf_bytes,
+                                    page_count,
+                                },
+                            );
                         }
                     } else {
                         log::info!("Discarding preview for superseded imposition settings");
@@ -675,20 +817,27 @@ impl eframe::App for PrintJunkApp {
                     if self.impose_state.preview_generation == Some(revision) {
                         self.impose_state.preview_generation = None;
                     }
-                    self.progress = None;
                 }
                 PdfUpdate::ImposeConfigLoaded { options } => {
                     log::info!("Configuration loaded");
                     self.impose_state.options = options.clone();
                     self.impose_state.invalidate_preview();
-                    self.progress = None;
 
                     // Recalculate stats with new options
-                    let _ = self
-                        .command_tx
-                        .send(PdfCommand::ImposeCalculateStats { options });
+                    let _ = self.command_tx.send(PdfCommand::ImposeCalculateStats {
+                        options,
+                        revision: self.impose_state.preview_revision,
+                    });
                 }
                 PdfUpdate::ImposePlanAnalyzed { plan } => {
+                    if !matches!(
+                        context.lane,
+                        pdf_async_runtime::RequestLane::Preview
+                            | pdf_async_runtime::RequestLane::Analysis
+                    ) || context.revision.0 != self.impose_state.preview_revision
+                    {
+                        continue;
+                    }
                     self.impose_state.preflight_issues.clone_from(&plan.issues);
                     self.impose_state.plan = Some(*plan);
                 }
@@ -696,6 +845,7 @@ impl eframe::App for PrintJunkApp {
                 PdfUpdate::Typeset(update) => match update {
                     TypesetUpdate::Imported {
                         request_id,
+                        fallback_findings,
                         source,
                         source_bytes,
                         publication,
@@ -706,9 +856,6 @@ impl eframe::App for PrintJunkApp {
                         pdf_bytes,
                         page_count,
                     } => {
-                        if request_id < self.typesetting_state.publication_request_id {
-                            continue;
-                        }
                         self.typesetting_state.importing = false;
                         self.typesetting_state.preview_rendering = false;
                         self.typesetting_state.preview_rendered_revision = request_id;
@@ -723,6 +870,13 @@ impl eframe::App for PrintJunkApp {
                             .as_ref()
                             .filter(|session| session.source == source)
                             .is_some_and(|session| session.experimental_fixed_layout);
+                        let accepted_fallbacks = self
+                            .typesetting_state
+                            .publication
+                            .as_ref()
+                            .filter(|session| session.source == source)
+                            .map(|session| session.accepted_fallbacks.clone())
+                            .unwrap_or_default();
                         self.typesetting_state.publication =
                             Some(crate::views::PublicationSession {
                                 source,
@@ -730,7 +884,9 @@ impl eframe::App for PrintJunkApp {
                                 experimental_fixed_layout,
                                 overrides: std::collections::HashMap::new(),
                                 diagnostics,
-                                source_bytes: (*source_bytes).clone(),
+                                fallback_findings,
+                                accepted_fallbacks,
+                                source_bytes,
                                 publication: Some(publication),
                             });
                         if let Some(publication) = self
@@ -748,58 +904,67 @@ impl eframe::App for PrintJunkApp {
                             self.typesetting_state.structure_suggestions =
                                 pj_document::analyze_structure(publication);
                         }
-                        self.progress = None;
+                        if !self.typesetting_state.edit_plan.operations.is_empty() {
+                            self.typesetting_state.needs_regeneration = true;
+                            self.typesetting_state.preview_rendered_revision = 0;
+                            self.typesetting_state.last_full_preview_pdf = None;
+                            self.typesetting_state.last_full_preview_context = None;
+                            self.typesetting_state.preview_anchors.clear();
+                            continue;
+                        }
                         self.typesetting_state.last_full_preview_page_count = page_count;
                         self.typesetting_state.last_full_preview_pdf =
                             (!pdf_bytes.is_empty()).then(|| pdf_bytes.clone());
+                        self.typesetting_state.last_full_preview_context = Some(context);
                         if !pdf_bytes.is_empty() {
-                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                                pdf_bytes,
-                                page_count,
-                            });
+                            let _ = self.command_tx.followup(
+                                context,
+                                PdfCommand::ViewerLoadBytes {
+                                    pdf_bytes,
+                                    page_count,
+                                },
+                            );
                         }
                     }
                     TypesetUpdate::Rendered {
                         request_id,
+                        fallback_findings,
                         diagnostics,
                         anchors,
                         page_labels,
                         pdf_bytes,
                         page_count,
                     } => {
-                        if request_id < self.typesetting_state.publication_request_id {
-                            continue;
-                        }
                         self.typesetting_state.preview_rendering = false;
                         self.typesetting_state.preview_rendered_revision = request_id;
                         if let Some(session) = self.typesetting_state.publication.as_mut() {
                             session.diagnostics = diagnostics;
+                            session.fallback_findings = fallback_findings;
                         }
                         self.typesetting_state.preview_page_count = page_count;
                         self.typesetting_state.preview_anchors = anchors;
                         self.typesetting_state.preview_page_labels = page_labels;
-                        self.progress = None;
                         self.typesetting_state.last_full_preview_page_count = page_count;
                         self.typesetting_state.last_full_preview_pdf = Some(pdf_bytes.clone());
+                        self.typesetting_state.last_full_preview_context = Some(context);
                         if self.typesetting_state.focused_preview.is_none() {
-                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                                pdf_bytes,
-                                page_count,
-                            });
+                            let _ = self.command_tx.followup(
+                                context,
+                                PdfCommand::ViewerLoadBytes {
+                                    pdf_bytes,
+                                    page_count,
+                                },
+                            );
                         }
                     }
                     TypesetUpdate::Failed {
-                        request_id,
+                        request_id: _,
                         diagnostics,
                     } => {
-                        if request_id < self.typesetting_state.publication_request_id {
-                            continue;
-                        }
                         self.typesetting_state.preview_rendering = false;
                         if let Some(session) = self.typesetting_state.publication.as_mut() {
                             session.diagnostics = diagnostics;
                         }
-                        self.progress = None;
                     }
                     TypesetUpdate::FocusRendered {
                         request_id,
@@ -818,10 +983,13 @@ impl eframe::App for PrintJunkApp {
                         {
                             preview.page_count = page_count;
                             self.typesetting_state.pending_preview_page = Some(focus_page);
-                            let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                                pdf_bytes,
-                                page_count,
-                            });
+                            let _ = self.command_tx.followup(
+                                context,
+                                PdfCommand::ViewerLoadBytes {
+                                    pdf_bytes,
+                                    page_count,
+                                },
+                            );
                         }
                     }
                     TypesetUpdate::FocusFailed {
@@ -844,17 +1012,30 @@ impl eframe::App for PrintJunkApp {
                     }
                 },
                 #[cfg(not(target_arch = "wasm32"))]
+                PdfUpdate::TypesetEditableLoaded { path, text } => {
+                    if self.typesetting_state.source_path.as_ref() == Some(&path) {
+                        if self.typesetting_state.source_text.is_empty() {
+                            self.typesetting_state.source_text = text;
+                            self.typesetting_state.needs_regeneration = true;
+                        } else {
+                            self.operation_error = Some("Editable text changed while its source was loading. Your edits were retained.".into());
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetPreviewGenerated {
                     pdf_bytes,
                     page_count,
                 } => {
                     self.typesetting_state.preview_page_count = page_count;
-                    self.progress = None;
                     // Reuse the shared viewer pipeline (preserves scroll/page/zoom).
-                    let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                        pdf_bytes,
-                        page_count,
-                    });
+                    let _ = self.command_tx.followup(
+                        context,
+                        PdfCommand::ViewerLoadBytes {
+                            pdf_bytes,
+                            page_count,
+                        },
+                    );
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetImported {
@@ -897,9 +1078,9 @@ impl eframe::App for PrintJunkApp {
                         .unwrap_or_default();
                     self.typesetting_state.import = Some(crate::views::ImportSession {
                         source,
-                        payload: (*payload).clone(),
+                        payload,
                         kind,
-                        raw_assets: (*raw_assets).clone(),
+                        raw_assets,
                         overrides,
                         asset_report: Some(asset_report),
                         converted: Some(crate::views::ConvertedImport {
@@ -912,11 +1093,13 @@ impl eframe::App for PrintJunkApp {
                         }),
                         reconvert_requested: true,
                     });
-                    self.progress = None;
-                    let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                        pdf_bytes,
-                        page_count,
-                    });
+                    let _ = self.command_tx.followup(
+                        context,
+                        PdfCommand::ViewerLoadBytes {
+                            pdf_bytes,
+                            page_count,
+                        },
+                    );
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetReconverted {
@@ -940,16 +1123,17 @@ impl eframe::App for PrintJunkApp {
                             conversion,
                         });
                     }
-                    self.progress = None;
-                    let _ = self.command_tx.send(PdfCommand::ViewerLoadBytes {
-                        pdf_bytes,
-                        page_count,
-                    });
+                    let _ = self.command_tx.followup(
+                        context,
+                        PdfCommand::ViewerLoadBytes {
+                            pdf_bytes,
+                            page_count,
+                        },
+                    );
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetComplete { path } => {
                     log::info!("Typeset PDF → {}", path.display());
-                    self.progress = None;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetReadyForImpose { path } => {
@@ -959,22 +1143,41 @@ impl eframe::App for PrintJunkApp {
                         self.impose_state.invalidate_preview();
                     }
                     self.mode = Mode::Impose;
-                    self.progress = None;
                 }
                 PdfUpdate::Error { message } => {
                     log::error!("Error: {message}");
+                    self.operation_error = Some(message.clone());
                     // Surface an error during an import attempt next to the field.
                     #[cfg(not(target_arch = "wasm32"))]
-                    if self.typesetting_state.importing {
-                        self.typesetting_state.importing = false;
+                    if context.destination == pdf_async_runtime::DestinationId::Typesetting
+                        && context.lane == pdf_async_runtime::RequestLane::Import
+                    {
                         self.typesetting_state.import_error = Some(message.clone());
                     }
-                    self.progress = None;
                 }
                 PdfUpdate::ViewerLoaded { doc_id, page_count } => {
-                    let is_standalone_viewer = matches!(self.mode, Mode::Viewer);
+                    use pdf_async_runtime::DestinationId;
+                    if !self.command_tx.accepts_viewer(context) {
+                        let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
+                        continue;
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
-                    let pending_typeset_page = if matches!(self.mode, Mode::Typesetting) {
+                    if (context.destination == DestinationId::FocusProof
+                        && (self.typesetting_state.focused_preview.is_none()
+                            || context.revision.0
+                                != self.typesetting_state.focus_preview_request_id))
+                        || (context.destination == DestinationId::Typesetting
+                            && self.typesetting_state.focused_preview.is_some())
+                    {
+                        let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
+                        continue;
+                    }
+                    let is_standalone_viewer = context.destination == DestinationId::Viewer;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let pending_typeset_page = if matches!(
+                        context.destination,
+                        DestinationId::Typesetting | DestinationId::FocusProof
+                    ) {
                         self.typesetting_state.pending_preview_page.take()
                     } else {
                         None
@@ -984,16 +1187,16 @@ impl eframe::App for PrintJunkApp {
                     let command_tx = self.command_tx.clone();
 
                     // Get the relevant viewer for the active mode
-                    let viewer_ref = match self.mode {
-                        Mode::Flashcards => &mut self.flashcard_state.preview_viewer,
-                        Mode::Viewer => &mut self.viewer_state,
-                        Mode::Impose => &mut self.impose_state.preview_viewer,
+                    let viewer_ref = match context.destination {
+                        DestinationId::Flashcards => &mut self.flashcard_state.preview_viewer,
+                        DestinationId::Imposition => &mut self.impose_state.preview_viewer,
                         #[cfg(not(target_arch = "wasm32"))]
-                        Mode::Typesetting => &mut self.typesetting_state.preview_viewer,
+                        DestinationId::Typesetting | DestinationId::FocusProof => {
+                            &mut self.typesetting_state.preview_viewer
+                        }
                         // Typesetting can't run on wasm, so it never loads a preview;
                         // map to the standalone viewer to keep the match exhaustive.
-                        #[cfg(target_arch = "wasm32")]
-                        Mode::Typesetting => &mut self.viewer_state,
+                        _ => &mut self.viewer_state,
                     };
 
                     // Point the viewer at the new document, preserving page position
@@ -1027,7 +1230,6 @@ impl eframe::App for PrintJunkApp {
                     }
 
                     log::info!("Loaded PDF with {page_count} pages");
-                    self.progress = None;
                 }
                 PdfUpdate::ViewerPageRendered {
                     doc_id,
@@ -1107,8 +1309,6 @@ impl eframe::App for PrintJunkApp {
                             zoom_level,
                         });
                     }
-
-                    self.progress = None;
                 }
                 PdfUpdate::ViewerClosed { doc_id } => {
                     // Only clear if the closed doc_id matches the current one
@@ -1198,7 +1398,11 @@ impl eframe::App for PrintJunkApp {
         egui::Panel::bottom("status").show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 // Show progress bar
-                if let Some(ref progress) = self.progress {
+                if let Some((_, progress)) = self
+                    .progress
+                    .iter()
+                    .max_by_key(|(context, _)| context.request.0)
+                {
                     ui.label(&progress.operation);
                     ui.add(
                         egui::ProgressBar::new(
@@ -1222,6 +1426,17 @@ impl eframe::App for PrintJunkApp {
         });
 
         // Log viewer window
+        if let Some(message) = self.operation_error.clone() {
+            let mut open = true;
+            egui::Window::new("Operation failed")
+                .open(&mut open)
+                .show(&ctx, |ui| {
+                    ui.label(message);
+                });
+            if !open {
+                self.operation_error = None;
+            }
+        }
         egui::Window::new("Log Viewer")
             .open(&mut self.log_viewer_open)
             .default_size([800.0, 400.0])
@@ -1367,7 +1582,11 @@ impl eframe::App for PrintJunkApp {
         eframe::set_value(storage, STARTUP_KEY, &self.startup);
         // Auto-persist all modes' settings (and file paths, not contents).
         #[cfg(not(target_arch = "wasm32"))]
-        eframe::set_value(storage, PROJECT_KEY, &self.project_ref());
+        eframe::set_value(
+            storage,
+            PROJECT_KEY,
+            &crate::project::session_settings(&self.project_ref()),
+        );
         // Remember which `.pjproj` is being edited so Cmd+S re-saves it.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = &self.current_project_path {

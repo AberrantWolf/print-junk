@@ -248,6 +248,7 @@ pub fn import_epub_with_limits(
             fixed_class: fixed.then_some(fixed_class),
             viewport,
             page_side,
+            generated: None,
             blocks,
         });
         epub_items.push(EpubItem {

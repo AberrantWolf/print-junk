@@ -1,0 +1,27 @@
+[package]
+name = "pj-project"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pdf-flashcards = { path = "../pdf-flashcards" }
+pdf-impose = { path = "../pdf-impose" }
+pdf-import = { path = "../pdf-import" }
+pdf-typeset = { path = "../pdf-typeset" }
+pdf-units = { path = "../pdf-units" }
+pj-document = { path = "../pj-document" }
+pj-storage = { path = "../pj-storage" }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+base64 = "0.22"
+ron = "0.12"
+
+[dev-dependencies]
+tempfile = "3"

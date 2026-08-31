@@ -327,14 +327,36 @@ mod tests {
         assert_eq!(strip_comment(r"100\% sure % note"), r"100\% sure ");
     }
 
-    /// Full upgrade path: a real (typeset) PDF original is rasterized to a PNG
+    /// Full upgrade path: a synthetic vector PDF is rasterized to a PNG
     /// larger than `LaTeXML`'s preview-resolution rendering would be.
     #[test]
     fn upgrades_xn_to_print_resolution_png() {
-        // Keep acquisition independent of the output backend, including in
-        // tests. This checked-in PDF is sufficient to exercise the shared
-        // platen rasterizer without restoring the former dependency cycle.
-        let pdf = include_bytes!("../../../samples/40-pages.pdf").to_vec();
+        use lopdf::{Document, Stream, dictionary};
+
+        // Generate our own A5 vector fixture: no dependency on private sample
+        // books or on the typesetting backend (which would create a cycle).
+        let mut document = Document::with_version("1.7");
+        let pages = document.new_object_id();
+        let content = document.add_object(Stream::new(
+            dictionary! {},
+            b"0.2 0.4 0.8 rg 30 30 200 300 re f".to_vec(),
+        ));
+        let page = document.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 419.53.into(), 595.28.into()],
+            "Resources" => dictionary! {}, "Contents" => content,
+        });
+        document.objects.insert(
+            pages,
+            dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }
+            .into(),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        document.trailer.set("Root", catalog);
+        let mut pdf = Vec::new();
+        document.save_to(&mut pdf).unwrap();
 
         let mut files = HashMap::new();
         files.insert(

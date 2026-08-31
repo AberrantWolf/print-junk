@@ -80,6 +80,17 @@ impl Rotation {
             Self::Clockwise270 => 270,
         }
     }
+
+    /// Compose this rotation with another clockwise rotation.
+    pub fn then(self, next: Self) -> Self {
+        match (self.degrees() + next.degrees()).rem_euclid(360) {
+            0 => Self::None,
+            90 => Self::Clockwise90,
+            180 => Self::Clockwise180,
+            270 => Self::Clockwise270,
+            _ => unreachable!("quarter-turn rotations always compose to a quarter turn"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -88,4 +99,14 @@ pub enum FlipAxis {
     #[default]
     LongEdge,
     ShortEdge,
+}
+
+/// Whether the press sheet should be oriented to match the imposed page grid
+/// or retain the orientation explicitly selected by the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PressSheetOrientationMode {
+    #[default]
+    Automatic,
+    Manual,
 }

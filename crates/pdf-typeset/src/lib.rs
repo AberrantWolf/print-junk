@@ -190,6 +190,15 @@ fn engine_to_pdf(engine: &TypstEngine<TypstTemplateMainFile>) -> Result<Vec<u8>,
 
 pub(crate) fn finalize_pdf(bytes: &[u8]) -> Result<Vec<u8>, TypesetError> {
     let mut pdf = lopdf::Document::load_mem(bytes).map_err(|e| TypesetError::Pdf(e.to_string()))?;
+    if let Some(issue) = pdf_geometry::pathological_text_maps(&pdf)?
+        .into_iter()
+        .next()
+    {
+        return Err(TypesetError::Pdf(format!(
+            "the renderer produced a malformed text map: one glyph expands to {} bytes of Unicode text",
+            issue.maximum_mapping_bytes
+        )));
+    }
     clear_pagination_only_pages(&mut pdf)?;
     pdf_geometry::make_media_box_explicit_finish(&mut pdf)?;
     let mut output = Vec::new();
@@ -443,6 +452,26 @@ mod tests {
         assert!(geometry.iter().all(|page| page.trim_box.origin
             == pdf_geometry::BoxOrigin::Explicit
             && page.bleed_box.origin == pdf_geometry::BoxOrigin::Explicit));
+    }
+
+    #[test]
+    fn rejects_renderer_output_with_explosive_text_mappings() {
+        let mut document = lopdf::Document::with_version("1.7");
+        let oversized = "0041".repeat(pdf_geometry::MAX_REASONABLE_TOUNICODE_MAPPING_BYTES / 2 + 1);
+        let cmap = format!("1 beginbfchar\n<0001> <{oversized}>\nendbfchar\n");
+        let cmap_id = document.add_object(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            cmap.into_bytes(),
+        ));
+        document.add_object(lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "ToUnicode" => cmap_id,
+        });
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let error = finalize_pdf(&bytes).unwrap_err().to_string();
+        assert!(error.contains("malformed text map"), "{error}");
     }
 
     #[test]

@@ -11,8 +11,6 @@
 
 use eframe::egui;
 use egui::{Color32, Rect, Stroke, StrokeKind, vec2};
-use pdf_async_runtime::PdfCommand;
-use tokio::sync::mpsc;
 
 use super::{ViewerState, show_viewer};
 use crate::theme::{HAIRLINE, INK_DEEP, NEWSPRINT, VERMILION};
@@ -25,7 +23,7 @@ use crate::theme::{HAIRLINE, INK_DEEP, NEWSPRINT, VERMILION};
 pub fn show_preview_pane(
     ui: &mut egui::Ui,
     viewer: &mut Option<ViewerState>,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
     overlay: Option<String>,
     placeholder: impl FnOnce(&mut egui::Ui),
 ) {

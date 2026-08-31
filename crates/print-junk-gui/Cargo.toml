@@ -7,6 +7,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+pj-storage = { path = "../pj-storage" }
 pdf-flashcards = { path = "../pdf-flashcards" }
 pdf-impose = { path = "../pdf-impose", features = ["raster-bleed"] }
 pdf-async-runtime = { path = "../pdf-async-runtime" }
@@ -28,6 +29,7 @@ junk-libs-egui-docview = { git = "https://github.com/AberrantWolf/junk-libs" }
 
 # PDF rendering + typesetting (not available on WASM)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pj-project = { path = "../pj-project" }
 # Shared render core (pure-Rust hayro engine — no binary downloads or bundling),
 # gated behind the pdf-viewer feature. For local co-development against a sibling
 # junk-libs checkout, uncomment the `[patch]` in the workspace-root Cargo.toml.
@@ -36,8 +38,6 @@ pdf-typeset = { path = "../pdf-typeset" }
 pdf-import = { path = "../pdf-import" }
 pj-document = { path = "../pj-document" }
 base64 = "0.22"
-sha2.workspace = true
-zip.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 
 [features]

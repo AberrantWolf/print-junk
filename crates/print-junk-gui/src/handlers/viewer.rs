@@ -1,5 +1,4 @@
 use pdf_async_runtime::PdfUpdate;
-use tokio::sync::mpsc;
 
 #[cfg(feature = "pdf-viewer")]
 use crate::viewer::{CachedPage, DocumentSource, ViewerState, quantize_zoom};
@@ -41,7 +40,7 @@ fn render_scale(zoom_level: f32) -> f32 {
 pub async fn handle_load(
     path: PathBuf,
     state: &mut ViewerState,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let path_clone = path.clone();
 
@@ -74,7 +73,7 @@ pub fn handle_load_bytes(
     pdf_bytes: Vec<u8>,
     page_count: usize,
     state: &mut ViewerState,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let doc_id = state.next_id();
     state.add_document_bytes(doc_id, pdf_bytes);
@@ -87,7 +86,7 @@ pub async fn handle_render_page(
     page_index: usize,
     zoom_level: f32,
     state: &mut ViewerState,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let quantized = quantize_zoom(zoom_level);
     let cache_key = (doc_id, page_index, quantized);
@@ -205,14 +204,14 @@ pub async fn handle_prefetch_pages(
 pub fn handle_close(
     doc_id: DocumentId,
     state: &mut ViewerState,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     state.remove_document(doc_id);
     let _ = update_tx.send(PdfUpdate::ViewerClosed { doc_id });
 }
 
 #[cfg(not(feature = "pdf-viewer"))]
-pub fn handle_viewer_unavailable(update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
+pub fn handle_viewer_unavailable(update_tx: &pdf_async_runtime::UpdateSender) {
     let _ = update_tx.send(PdfUpdate::Error {
         message: "PDF viewer not available (pdf-viewer feature disabled)".to_string(),
     });

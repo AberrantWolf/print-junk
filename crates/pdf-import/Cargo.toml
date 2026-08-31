@@ -28,3 +28,6 @@ junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", optional
 
 [features]
 hires = ["dep:flate2", "dep:tar", "dep:image", "dep:junk-libs-platen"]
+
+[dev-dependencies]
+lopdf.workspace = true

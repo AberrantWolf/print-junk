@@ -3,11 +3,12 @@ use std::fmt::Write as _;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use pdf_geometry::create_page_form;
-use pdf_units::{AffineTransform, Length, Point, Rect};
+#[cfg(any(test, all(feature = "raster-bleed", not(target_arch = "wasm32"))))]
+use pdf_units::Length;
+use pdf_units::{AffineTransform, Rect};
 
 use crate::{
-    BleedRepair, ImposeError, ImpositionPlan, MarkOffset, OutputRole, PlannedPlacement,
-    ProductionMarks, Result,
+    BleedRepair, ImposeError, ImpositionPlan, OutputRole, PlannedPlacement, ProductionMarks, Result,
 };
 
 pub struct RoleDocument {
@@ -19,6 +20,55 @@ pub struct ImpositionOutput {
     pub documents: Vec<RoleDocument>,
 }
 
+impl ImpositionOutput {
+    pub fn save(mut self, base: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+        let paths: Vec<_> = self
+            .documents
+            .iter()
+            .map(|output| output_path(base, output.filename_suffix))
+            .collect();
+        pj_storage::publish_batch(&paths, |index, file| {
+            self.documents[index].document.save_to(file)
+        })?;
+        Ok(paths)
+    }
+}
+
+fn output_path(base: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    if suffix.is_empty() {
+        return base.to_owned();
+    }
+    let mut name = base
+        .file_stem()
+        .unwrap_or(std::ffi::OsStr::new("imposed"))
+        .to_os_string();
+    name.push(suffix);
+    name.push(".");
+    name.push(base.extension().unwrap_or(std::ffi::OsStr::new("pdf")));
+    base.with_file_name(name)
+}
+
+#[cfg(any(test, all(feature = "raster-bleed", not(target_arch = "wasm32"))))]
+fn checked_raster_size(size: pdf_units::Size, ppi: u16) -> Result<(u32, u32)> {
+    let scale = f64::from(ppi) / 72.0;
+    let width = (size.width.points() * scale).ceil();
+    let height = (size.height.points() * scale).ceil();
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < 1.0
+        || height < 1.0
+        || width > f64::from(u32::MAX)
+        || height > f64::from(u32::MAX)
+        || width * height * 8.0 > 512.0 * 1024.0 * 1024.0
+    {
+        return Err(ImposeError::Config(
+            "raster bleed page exceeds the 512 MiB safety limit; lower the repair resolution"
+                .into(),
+        ));
+    }
+    Ok((width as u32, height as u32))
+}
+
 #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
 struct RasterRepairForm {
@@ -27,11 +77,9 @@ struct RasterRepairForm {
     pixel_height: f64,
 }
 
-#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
-const RASTER_STITCH_OVERLAP_POINTS: f64 = 2.0;
-
 /// Render exactly the already-validated geometry in `plan`; no layout is recalculated here.
-pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<ImpositionOutput> {
+pub fn render_imposition(plan: &ImpositionPlan) -> Result<ImpositionOutput> {
+    let sources = &plan.snapshots;
     if plan.has_blocking_errors() {
         return Err(ImposeError::Config(
             "imposition is blocked by preflight errors".into(),
@@ -72,7 +120,7 @@ pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<
                 } else {
                     let id = create_page_form(
                         &mut doc,
-                        &sources[source.document_index],
+                        sources[source.document_index].document(),
                         &source.geometry,
                         &mut caches[source.document_index],
                     )?;
@@ -86,6 +134,9 @@ pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<
                 if plan.options.bleed.repair == BleedRepair::VectorMirror
                     && placement.synthetic_bleed_edges.contains(&true)
                 {
+                    // Reuse the unmodified source form. Text objects can set
+                    // graphics state or clipping used by subsequent artwork;
+                    // removing BT..ET blocks changes the page's semantics.
                     content.push_str(&vector_mirror_commands(
                         &name,
                         placement,
@@ -142,11 +193,10 @@ pub fn render_imposition(sources: &[Document], plan: &ImpositionPlan) -> Result<
                         raster_repair.push_str(&repair_commands);
                     }
                 }
-                content.push_str(&placement_commands(&name, placement));
-                // Raster modes sample a fully interior edge and overlay a narrow
-                // strip at trim, covering pale antialiasing when artwork ends
-                // exactly at the finished-page boundary.
+                // Synthetic repair is an underlay outside trim. It never
+                // replaces valid supplied artwork to hide antialiasing.
                 content.push_str(&raster_repair);
+                content.push_str(&placement_commands(&name, placement));
             }
             content.push_str(&mark_commands(planned, &plan.options.marks));
             let page_id = add_page(
@@ -190,16 +240,13 @@ fn placement_commands(name: &str, p: &PlannedPlacement) -> String {
     out
 }
 fn source_placement_transform(p: &PlannedPlacement) -> AffineTransform {
-    let source = p.source_reference_rect;
-    AffineTransform::translate(-source.min.x.points(), -source.min.y.points())
-        .then(rotation(p.rotation_degrees, source.size()))
-        .then(p.transform)
+    p.transform
 }
 
 #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
 fn create_raster_form(
     output: &mut Document,
-    source_doc: &Document,
+    source_doc: &crate::PdfSourceSnapshot,
     source: &crate::PlannedSourcePage,
     placement: &PlannedPlacement,
     repair: BleedRepair,
@@ -210,12 +257,12 @@ fn create_raster_form(
             "raster bleed resolution must be between 72 and 2400 ppi".into(),
         ));
     }
-    let mut serialized = source_doc.clone();
-    let mut bytes = Vec::new();
-    serialized.save_to(&mut bytes)?;
+    // Check before serialization and, critically, before the raster allocation.
+    // RGBA plus conversion/scratch surfaces are conservatively budgeted at 8 B/px.
+    checked_raster_size(source.geometry.normalized_size, ppi)?;
     let scale = f32::from(ppi) / 72.0;
     let (image, _) = junk_libs_platen::render_page_bitmap_from_bytes(
-        &bytes,
+        source_doc.bytes(),
         source.geometry.page_number - 1,
         scale,
     )
@@ -502,10 +549,9 @@ fn raster_repeat_commands(
     // meet mathematically.
     // A source raster pixel at production resolution is much smaller than a
     // preview/display pixel (300 ppi is only 0.24 pt). Keep a device-independent
-    // PDF-space overlap so low-resolution renderers cannot collapse the repair
     // overlay and expose the source artwork's antialiased boundary.
-    let overlap_x = (pixel_x * sx).max(RASTER_STITCH_OVERLAP_POINTS);
-    let overlap_y = (pixel_y * sy).max(RASTER_STITCH_OVERLAP_POINTS);
+    let overlap_x = 0.0;
+    let overlap_y = 0.0;
     let left_extent = left + overlap_x;
     let right_extent = right + overlap_x;
     let bottom_extent = bottom + overlap_y;
@@ -623,15 +669,6 @@ fn raster_repeat_commands(
         }
     }
     out
-}
-fn rotation(degrees: i32, size: pdf_units::Size) -> AffineTransform {
-    let (w, h) = (size.width.points(), size.height.points());
-    match degrees.rem_euclid(360) {
-        90 => AffineTransform::new(0.0, 1.0, -1.0, 0.0, h, 0.0),
-        180 => AffineTransform::new(-1.0, 0.0, 0.0, -1.0, w, h),
-        270 => AffineTransform::new(0.0, -1.0, 1.0, 0.0, 0.0, w),
-        _ => AffineTransform::IDENTITY,
-    }
 }
 fn matrix(m: AffineTransform) -> String {
     format!("{} {} {} {} {} {}", m.a, m.b, m.c, m.d, m.e, m.f)
@@ -768,283 +805,19 @@ fn repair_region_enabled(index: usize, edges: [bool; 4]) -> bool {
 }
 
 fn mark_commands(page: &crate::PlannedPrinterPage, marks: &ProductionMarks) -> String {
-    if !marks.any() {
-        return String::new();
-    }
     let mut out = format!("q {} G {} w\n", marks.gray, marks.weight.points());
-    for placement in &page.placements {
-        let supplied_offset = match marks.offset {
-            MarkOffset::Automatic => {
-                let trim = placement.trim_rect;
-                let bleed = placement.bleed_rect;
-                Length::from_points(
-                    [
-                        (trim.min.x - bleed.min.x).points(),
-                        (bleed.max.x - trim.max.x).points(),
-                        (trim.min.y - bleed.min.y).points(),
-                        (bleed.max.y - trim.max.y).points(),
-                    ]
-                    .into_iter()
-                    .fold(0.0, f64::max),
-                ) + Length::from_mm(1.0)
-            }
-            MarkOffset::Custom(value) => value,
-        };
-        if marks.trim {
-            draw_edge_marks(
-                &mut out,
-                placement.trim_rect,
-                cut_edges(placement.edge_roles),
-                supplied_offset,
-                marks.length,
-            );
-        }
-        if marks.bleed {
-            let trim = placement.trim_rect;
-            let bleed = placement.bleed_rect;
-            let cut = cut_edges(placement.edge_roles);
-            draw_edge_marks(
-                &mut out,
-                bleed,
-                [
-                    cut[0] && bleed.max.y > trim.max.y,
-                    cut[1] && bleed.min.y < trim.min.y,
-                    cut[2] && bleed.min.x < trim.min.x,
-                    cut[3] && bleed.max.x > trim.max.x,
-                ],
-                Length::from_mm(1.0),
-                marks.length,
-            );
-        }
-    }
-    if marks.fold {
-        draw_fold_marks(&mut out, &page.fold_lines, &page.placements, marks.length);
-    }
-    if marks.registration {
-        draw_registration(&mut out, &page.placements, marks.length);
-    }
-    if marks.sewing {
-        draw_sewing(&mut out, &page.fold_lines, marks.length);
-    }
-    if marks.collation {
-        draw_collation(&mut out, page, marks.length);
+    for line in &page.marks {
+        let _ = writeln!(
+            out,
+            "{} {} m {} {} l S",
+            line.start.x.points(),
+            line.start.y.points(),
+            line.end.x.points(),
+            line.end.y.points()
+        );
     }
     out.push_str("Q\n");
     out
-}
-fn line(out: &mut String, a: Point, b: Point) {
-    let _ = writeln!(
-        out,
-        "{} {} m {} {} l S",
-        a.x.points(),
-        a.y.points(),
-        b.x.points(),
-        b.y.points()
-    );
-}
-fn cut_edges(roles: [crate::EdgeRole; 4]) -> [bool; 4] {
-    roles.map(|role| matches!(role, crate::EdgeRole::TrimCut | crate::EdgeRole::Crossover))
-}
-
-fn draw_edge_marks(
-    out: &mut String,
-    r: Rect,
-    edges: [bool; 4],
-    offset: pdf_units::Length,
-    length: pdf_units::Length,
-) {
-    let o = offset.points();
-    let l = length.points();
-    let (x0, y0, x1, y1) = (
-        r.min.x.points(),
-        r.min.y.points(),
-        r.max.x.points(),
-        r.max.y.points(),
-    );
-    for (enabled, y) in [(edges[1], y0), (edges[0], y1)] {
-        if !enabled {
-            continue;
-        }
-        if edges[2] {
-            line(
-                out,
-                Point::new(
-                    pdf_units::Length::from_points(x0 - o - l),
-                    pdf_units::Length::from_points(y),
-                ),
-                Point::new(
-                    pdf_units::Length::from_points(x0 - o),
-                    pdf_units::Length::from_points(y),
-                ),
-            );
-        }
-        if edges[3] {
-            line(
-                out,
-                Point::new(
-                    pdf_units::Length::from_points(x1 + o),
-                    pdf_units::Length::from_points(y),
-                ),
-                Point::new(
-                    pdf_units::Length::from_points(x1 + o + l),
-                    pdf_units::Length::from_points(y),
-                ),
-            );
-        }
-    }
-    for (enabled, x) in [(edges[2], x0), (edges[3], x1)] {
-        if !enabled {
-            continue;
-        }
-        if edges[1] {
-            line(
-                out,
-                Point::new(
-                    pdf_units::Length::from_points(x),
-                    pdf_units::Length::from_points(y0 - o - l),
-                ),
-                Point::new(
-                    pdf_units::Length::from_points(x),
-                    pdf_units::Length::from_points(y0 - o),
-                ),
-            );
-        }
-        if edges[0] {
-            line(
-                out,
-                Point::new(
-                    pdf_units::Length::from_points(x),
-                    pdf_units::Length::from_points(y1 + o),
-                ),
-                Point::new(
-                    pdf_units::Length::from_points(x),
-                    pdf_units::Length::from_points(y1 + o + l),
-                ),
-            );
-        }
-    }
-}
-fn draw_fold_marks(
-    out: &mut String,
-    folds: &[(Point, Point)],
-    placements: &[PlannedPlacement],
-    length: pdf_units::Length,
-) {
-    let Some(first) = placements.first() else {
-        return;
-    };
-    let envelope = placements
-        .iter()
-        .skip(1)
-        .fold(first.bleed_rect, |bounds, p| {
-            Rect::from_points(
-                bounds.min.x.points().min(p.bleed_rect.min.x.points()),
-                bounds.min.y.points().min(p.bleed_rect.min.y.points()),
-                bounds.max.x.points().max(p.bleed_rect.max.x.points()),
-                bounds.max.y.points().max(p.bleed_rect.max.y.points()),
-            )
-        });
-    let offset = pdf_units::Length::from_mm(1.0);
-    for (a, b) in folds {
-        if (a.x - b.x).points().abs() < 0.01 {
-            line(
-                out,
-                Point::new(a.x, envelope.min.y - offset - length),
-                Point::new(a.x, envelope.min.y - offset),
-            );
-            line(
-                out,
-                Point::new(b.x, envelope.max.y + offset),
-                Point::new(b.x, envelope.max.y + offset + length),
-            );
-        } else {
-            line(
-                out,
-                Point::new(envelope.min.x - offset - length, a.y),
-                Point::new(envelope.min.x - offset, a.y),
-            );
-            line(
-                out,
-                Point::new(envelope.max.x + offset, b.y),
-                Point::new(envelope.max.x + offset + length, b.y),
-            );
-        }
-    }
-}
-fn draw_registration(out: &mut String, placements: &[PlannedPlacement], length: pdf_units::Length) {
-    if placements.is_empty() {
-        return;
-    }
-    let min_x = placements
-        .iter()
-        .map(|p| p.bleed_rect.min.x.points())
-        .fold(f64::INFINITY, f64::min);
-    let max_x = placements
-        .iter()
-        .map(|p| p.bleed_rect.max.x.points())
-        .fold(f64::NEG_INFINITY, f64::max);
-    let min_y = placements
-        .iter()
-        .map(|p| p.bleed_rect.min.y.points())
-        .fold(f64::INFINITY, f64::min);
-    let max_y = placements
-        .iter()
-        .map(|p| p.bleed_rect.max.y.points())
-        .fold(f64::NEG_INFINITY, f64::max);
-    let l = length.points() / 2.0;
-    for (x, y) in [
-        (f64::midpoint(min_x, max_x), min_y - length.points()),
-        (f64::midpoint(min_x, max_x), max_y + length.points()),
-    ] {
-        line(
-            out,
-            Point::new(
-                pdf_units::Length::from_points(x - l),
-                pdf_units::Length::from_points(y),
-            ),
-            Point::new(
-                pdf_units::Length::from_points(x + l),
-                pdf_units::Length::from_points(y),
-            ),
-        );
-        line(
-            out,
-            Point::new(
-                pdf_units::Length::from_points(x),
-                pdf_units::Length::from_points(y - l),
-            ),
-            Point::new(
-                pdf_units::Length::from_points(x),
-                pdf_units::Length::from_points(y + l),
-            ),
-        );
-    }
-}
-fn draw_sewing(out: &mut String, folds: &[(Point, Point)], length: pdf_units::Length) {
-    if let Some((a, b)) = folds
-        .iter()
-        .find(|(a, b)| (a.x - b.x).points().abs() < 0.01)
-    {
-        for fraction in [0.25, 0.5, 0.75] {
-            let y = a.y.points() + (b.y - a.y).points() * fraction;
-            line(
-                out,
-                Point::new(a.x - length * 0.5, pdf_units::Length::from_points(y)),
-                Point::new(a.x + length * 0.5, pdf_units::Length::from_points(y)),
-            );
-        }
-    }
-}
-fn draw_collation(out: &mut String, page: &crate::PlannedPrinterPage, length: pdf_units::Length) {
-    let Some(p) = page.placements.first() else {
-        return;
-    };
-    let y = p.trim_rect.min.y + length * (page.physical_sheet % 8) as f64;
-    line(
-        out,
-        Point::new(p.trim_rect.min.x - length, y),
-        Point::new(p.trim_rect.min.x, y),
-    );
 }
 fn add_page(
     doc: &mut Document,
@@ -1077,6 +850,21 @@ fn finish_document(doc: &mut Document, pages: ObjectId, kids: &[Object]) {
 
 #[cfg(test)]
 mod tests {
+    use pdf_units::{Insets, Point};
+    fn mark_commands(page: &crate::PlannedPrinterPage, marks: &crate::ProductionMarks) -> String {
+        let mut page = page.clone();
+        page.marks = crate::marks::plan_marks(&page, marks);
+        super::mark_commands(&page, marks)
+    }
+
+    #[test]
+    fn enormous_raster_is_rejected_before_rendering() {
+        assert!(
+            super::checked_raster_size(pdf_units::Size::from_mm(100_000.0, 100_000.0), 2400)
+                .is_err()
+        );
+        assert!(super::checked_raster_size(pdf_units::Size::from_mm(210.0, 297.0), 300).is_ok());
+    }
     use super::*;
     #[test]
     fn vector_repair_has_eight_independent_clips() {
@@ -1091,6 +879,8 @@ mod tests {
             transform: AffineTransform::IDENTITY,
             rotation_degrees: 0,
             edge_roles: [crate::EdgeRole::TrimCut; 4],
+            available_bleed: pdf_units::Insets::default(),
+            effective_bleed: Insets::uniform(Length::ZERO),
             synthetic_bleed_edges: [true; 4],
             scale_percent: (100.0, 100.0),
             creep: Length::ZERO,
@@ -1117,9 +907,11 @@ mod tests {
             clip_rect: Rect::from_points(0.0, 0.0, 200.0, 100.0),
             source_reference_rect: Rect::from_points(10.0, 20.0, 110.0, 220.0),
             source_bleed_rect: Rect::from_points(10.0, 20.0, 110.0, 220.0),
-            transform: AffineTransform::IDENTITY,
+            transform: AffineTransform::new(0.0, -1.0, 1.0, 0.0, -20.0, 110.0),
             rotation_degrees: 90,
             edge_roles: [crate::EdgeRole::TrimCut; 4],
+            available_bleed: pdf_units::Insets::default(),
+            effective_bleed: Insets::uniform(Length::ZERO),
             synthetic_bleed_edges: [false; 4],
             scale_percent: (100.0, 100.0),
             creep: Length::ZERO,
@@ -1149,12 +941,16 @@ mod tests {
                 crate::EdgeRole::TrimCut,
                 crate::EdgeRole::Spine,
             ],
+            available_bleed: pdf_units::Insets::default(),
+            effective_bleed: Insets::uniform(Length::ZERO),
             synthetic_bleed_edges: [true, true, true, false],
             scale_percent: (100.0, 100.0),
             creep: Length::ZERO,
         };
         let page = crate::PlannedPrinterPage {
             physical_sheet: 0,
+            signature: Some(0),
+            marks: Vec::new(),
             face: crate::SheetFace::Front,
             placements: vec![placement],
             fold_lines: Vec::new(),
@@ -1172,6 +968,109 @@ mod tests {
         assert_eq!(commands.matches(" l S").count(), 8);
     }
 
+    #[test]
+    fn trim_open_fold_draws_two_trim_boundaries_around_the_fold() {
+        let placement = |trim: Rect, bleed: Rect, edge_roles| PlannedPlacement {
+            source_page: Some(0),
+            trim_rect: trim,
+            bleed_rect: bleed,
+            clip_rect: bleed,
+            source_reference_rect: Rect::from_points(0.0, 0.0, 100.0, 200.0),
+            source_bleed_rect: Rect::from_points(0.0, 0.0, 100.0, 200.0),
+            transform: AffineTransform::IDENTITY,
+            rotation_degrees: 0,
+            edge_roles,
+            available_bleed: pdf_units::Insets::default(),
+            effective_bleed: Insets::uniform(Length::ZERO),
+            synthetic_bleed_edges: [false; 4],
+            scale_percent: (100.0, 100.0),
+            creep: Length::ZERO,
+        };
+        let page = crate::PlannedPrinterPage {
+            physical_sheet: 0,
+            signature: Some(0),
+            marks: Vec::new(),
+            face: crate::SheetFace::Front,
+            placements: vec![
+                placement(
+                    Rect::from_points(10.0, 10.0, 110.0, 210.0),
+                    Rect::from_points(7.0, 7.0, 113.0, 213.0),
+                    [
+                        crate::EdgeRole::FoldTrim,
+                        crate::EdgeRole::TrimCut,
+                        crate::EdgeRole::TrimCut,
+                        crate::EdgeRole::TrimCut,
+                    ],
+                ),
+                placement(
+                    Rect::from_points(10.0, 216.0, 110.0, 416.0),
+                    Rect::from_points(7.0, 213.0, 113.0, 419.0),
+                    [
+                        crate::EdgeRole::TrimCut,
+                        crate::EdgeRole::FoldTrim,
+                        crate::EdgeRole::TrimCut,
+                        crate::EdgeRole::TrimCut,
+                    ],
+                ),
+            ],
+            fold_lines: vec![(
+                Point::new(Length::from_points(10.0), Length::from_points(213.0)),
+                Point::new(Length::from_points(110.0), Length::from_points(213.0)),
+            )],
+            trim_lines: Vec::new(),
+            bleed_lines: Vec::new(),
+        };
+        let fold_commands = mark_commands(
+            &page,
+            &ProductionMarks {
+                fold: true,
+                ..ProductionMarks::default()
+            },
+        );
+        let trim_commands = mark_commands(
+            &page,
+            &ProductionMarks {
+                trim: true,
+                ..ProductionMarks::default()
+            },
+        );
+        let horizontal_coordinates = |commands: &str| {
+            commands
+                .lines()
+                .filter_map(|command| {
+                    let fields = command.split_whitespace().collect::<Vec<_>>();
+                    if fields.len() != 7 || fields[2] != "m" || fields[5] != "l" {
+                        return None;
+                    }
+                    let first_y = fields[1].parse::<f64>().ok()?;
+                    let second_y = fields[4].parse::<f64>().ok()?;
+                    ((first_y - second_y).abs() < 0.01).then_some(first_y)
+                })
+                .collect::<Vec<_>>()
+        };
+        let fold_y = horizontal_coordinates(&fold_commands);
+        let trim_y = horizontal_coordinates(&trim_commands);
+
+        assert!(
+            fold_y.iter().any(|actual| (actual - 213.0).abs() < 0.01),
+            "missing fold-center mark in {fold_commands}"
+        );
+        assert!(
+            !fold_y.iter().any(|actual| [210.0, 216.0].contains(actual)),
+            "fold marks unexpectedly included trim boundaries in {fold_commands}"
+        );
+        for expected in [210.0, 216.0] {
+            assert!(
+                trim_y.iter().any(|actual| (actual - expected).abs() < 0.01),
+                "missing y={expected} trim boundary in {trim_commands}"
+            );
+        }
+        assert!(
+            !trim_y.iter().any(|actual| (actual - 213.0).abs() < 0.01),
+            "trim marks unexpectedly included the fold center in {trim_commands}"
+        );
+    }
+
     #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
     #[test]
     fn raster_repeat_fills_four_edges_and_four_corners() {
@@ -1185,6 +1084,8 @@ mod tests {
             transform: AffineTransform::IDENTITY,
             rotation_degrees: 0,
             edge_roles: [crate::EdgeRole::TrimCut; 4],
+            available_bleed: pdf_units::Insets::default(),
+            effective_bleed: Insets::uniform(Length::ZERO),
             synthetic_bleed_edges: [true; 4],
             scale_percent: (100.0, 100.0),
             creep: Length::ZERO,
@@ -1208,7 +1109,8 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!((first_clip_width - 5.0).abs() < 0.001);
+        // Exactly the requested 3 pt bleed, never the former 2 pt artwork overlay.
+        assert!((first_clip_width - 3.0).abs() < 0.001);
     }
 
     #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
@@ -1238,8 +1140,13 @@ mod tests {
             },
             ..crate::ProductionOptions::default()
         };
-        let plan = crate::analyze_imposition(&[source.clone()], &options).unwrap();
-        let rendered = render_imposition(&[source], &plan).unwrap();
+        let source = crate::PdfSourceSnapshot::from_document(
+            crate::SourceIdentity::Generated("raster-test".into()),
+            source,
+        )
+        .unwrap();
+        let plan = crate::analyze_imposition(&[source], &options).unwrap();
+        let rendered = render_imposition(&plan).unwrap();
         let images = rendered.documents[0]
             .document
             .objects
@@ -1318,14 +1225,19 @@ mod tests {
         options.marks.trim = true;
         options.marks.bleed = true;
         options.marks.registration = true;
-        let plan = crate::analyze_imposition(std::slice::from_ref(&source), &options).unwrap();
+        let source = crate::PdfSourceSnapshot::from_document(
+            crate::SourceIdentity::Generated("raster-test".into()),
+            source,
+        )
+        .unwrap();
+        let plan = crate::analyze_imposition(&[source], &options).unwrap();
         let placement = plan.printer_pages[0]
             .placements
             .iter()
             .find(|placement| placement.source_page.is_some())
             .unwrap()
             .clone();
-        let mut rendered = render_imposition(&[source], &plan).unwrap();
+        let mut rendered = render_imposition(&plan).unwrap();
         let raster = rendered.documents[0]
             .document
             .objects

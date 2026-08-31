@@ -11,6 +11,7 @@ name = "pdft"
 path = "src/main.rs"
 
 [dependencies]
+pj-document = { path = "../pj-document" }
 pdf-flashcards = { path = "../pdf-flashcards" }
 pdf-impose = { path = "../pdf-impose", features = ["raster-bleed"] }
 pdf-units = { path = "../pdf-units" }

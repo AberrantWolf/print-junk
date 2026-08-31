@@ -2,17 +2,23 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod approvals;
+mod resolution;
+pub use approvals::{FallbackFinding, OutputAuthorization, PresentationFallback};
 mod structure;
+
+pub use resolution::{ResolvedSection, resolve_publication_edits};
 
 pub use structure::{
     AnchorPlacement, Confidence, ContentsOptions, GeneratedContent, InsertionPoint, PageLabel,
-    PublicationEdit, PublicationEditPlan, StructureEvidence, StructureId, StructureKind,
-    StructureNode, StructureRange, StructureSuggestion, SuggestionKind, TitlePageOptions,
-    analyze_structure,
+    PublicationEdit, PublicationEditPlan, ResolutionFinding, ResolvedPublicationEdits,
+    SectionIndex, SectionSourceRange, StructureEvidence, StructureId, StructureKind, StructureNode,
+    StructureRange, StructureSuggestion, SuggestionKind, TitlePageOptions, analyze_structure,
 };
 
 /// Source document format used by generic text acquisition.
@@ -38,8 +44,7 @@ impl InputFormat {
 }
 
 /// Where a section begins in the physical page sequence.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PageStart {
     /// Continue in the current flow.
     #[default]
@@ -50,6 +55,17 @@ pub enum PageStart {
     Recto,
     /// Begin on the back of a leaf.
     Verso,
+}
+
+impl Serialize for PageStart {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Continue => "continue",
+            Self::Next => "next",
+            Self::Recto => "recto",
+            Self::Verso => "verso",
+        })
+    }
 }
 
 impl<'de> Deserialize<'de> for PageStart {
@@ -316,7 +332,22 @@ pub struct ContentItem {
     pub fixed_class: Option<FixedLayoutClass>,
     pub viewport: Option<Viewport>,
     pub page_side: Option<PageSide>,
+    /// Typed generated matter has no source asset. Keeping this explicit
+    /// prevents publisher-layout adapters from treating a synthetic URI as an
+    /// EPUB/HTML resource that ought to exist in the asset store.
+    #[serde(default)]
+    pub generated: Option<GeneratedContent>,
     pub blocks: Vec<Block>,
+}
+
+impl ContentItem {
+    pub fn structure_id(&self) -> StructureId {
+        if self.generated.is_some() {
+            StructureId::new(&self.id)
+        } else {
+            StructureId::reading_item(&self.id)
+        }
+    }
 }
 
 /// Source-neutral publication assembled by an importer.
@@ -332,6 +363,26 @@ pub struct Publication {
 }
 
 impl Publication {
+    /// Identity of source content and its supplied resources, independent of
+    /// paths' modification times and of cheap in-memory snapshot clones.
+    pub fn content_fingerprint(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"print-junk-publication-v1\0");
+        digest.update(
+            serde_json::to_vec(&(
+                &self.metadata,
+                self.progression,
+                &self.reading_order,
+                &self.navigation,
+                &self.assets.names,
+            ))
+            .expect("publication metadata is serializable"),
+        );
+        for hash in self.assets.by_hash.keys() {
+            digest.update(hash.as_bytes());
+        }
+        format!("{:x}", digest.finalize())
+    }
     pub fn is_mixed_layout(&self) -> bool {
         let has_fixed = self
             .reading_order
@@ -373,7 +424,7 @@ pub struct Asset {
 /// Deduplicated asset storage. Names map to hashes; identical bytes are stored once.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AssetStore {
-    by_hash: BTreeMap<String, Asset>,
+    by_hash: BTreeMap<String, Arc<Asset>>,
     names: BTreeMap<String, String>,
 }
 
@@ -386,26 +437,31 @@ impl AssetStore {
     ) -> String {
         let name = name.into();
         let hash = format!("{:x}", Sha256::digest(&bytes));
-        self.by_hash.entry(hash.clone()).or_insert_with(|| Asset {
-            hash: hash.clone(),
-            name: name.clone(),
-            media_type,
-            bytes,
+        self.by_hash.entry(hash.clone()).or_insert_with(|| {
+            Arc::new(Asset {
+                hash: hash.clone(),
+                name: name.clone(),
+                media_type,
+                bytes,
+            })
         });
         self.names.insert(name, hash.clone());
         hash
     }
 
     pub fn get(&self, name: &str) -> Option<&Asset> {
-        self.names.get(name).and_then(|hash| self.by_hash.get(hash))
+        self.names
+            .get(name)
+            .and_then(|hash| self.by_hash.get(hash))
+            .map(AsRef::as_ref)
     }
 
     pub fn get_by_hash(&self, hash: &str) -> Option<&Asset> {
-        self.by_hash.get(hash)
+        self.by_hash.get(hash).map(AsRef::as_ref)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Asset> {
-        self.by_hash.values()
+        self.by_hash.values().map(AsRef::as_ref)
     }
 
     pub fn len(&self) -> usize {

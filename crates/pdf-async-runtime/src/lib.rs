@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+mod jobs;
+pub use jobs::*;
 
 // Re-export types from library crates
 pub use pdf_flashcards::{ColumnRole, CsvTable, Flashcard, FlashcardOptions, FlashcardWarning};
@@ -53,6 +55,7 @@ pub enum TypesetCommand {
     },
     Render {
         request_id: u64,
+        accepted_fallbacks: Vec<String>,
         publication: std::sync::Arc<Publication>,
         edits: std::sync::Arc<PublicationEditPlan>,
         config: TypesetConfig,
@@ -65,7 +68,10 @@ pub enum TypesetCommand {
     /// the accurate whole-book preview continues on the normal render lane.
     RenderFocus {
         request_id: u64,
+        accepted_fallbacks: Vec<String>,
         publication: std::sync::Arc<Publication>,
+        edits: std::sync::Arc<PublicationEditPlan>,
+        overrides: SectionOverrides,
         focus: StructureId,
         config: TypesetConfig,
         style_mode: StyleMode,
@@ -78,6 +84,7 @@ pub enum TypesetCommand {
 pub enum TypesetUpdate {
     Imported {
         request_id: u64,
+        fallback_findings: Vec<pj_document::FallbackFinding>,
         source: String,
         source_bytes: std::sync::Arc<Vec<u8>>,
         publication: std::sync::Arc<Publication>,
@@ -90,6 +97,7 @@ pub enum TypesetUpdate {
     },
     Rendered {
         request_id: u64,
+        fallback_findings: Vec<pj_document::FallbackFinding>,
         diagnostics: Vec<Diagnostic>,
         anchors: Vec<AnchorPlacement>,
         page_labels: Vec<PageLabel>,
@@ -117,11 +125,20 @@ pub enum TypesetUpdate {
 /// Commands sent from UI to worker
 #[derive(Debug)]
 pub enum PdfCommand {
+    /// Read editable text off the UI thread, with import-lane ownership.
+    #[cfg(not(target_arch = "wasm32"))]
+    TypesetLoadEditable {
+        path: PathBuf,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Typeset(TypesetCommand),
     FlashcardsLoadCsv {
         input_path: PathBuf,
         /// Whether the first row names the columns (vs. being data).
+        has_headers: bool,
+    },
+    FlashcardsLoadText {
+        text: String,
         has_headers: bool,
     },
     FlashcardsGenerate {
@@ -143,12 +160,14 @@ pub enum PdfCommand {
     ImposeGenerate {
         options: ImpositionJobOptions,
         output_path: PathBuf,
+        preview_sources: Vec<pdf_impose::SourceFingerprint>,
     },
     ImposeLoadConfig {
         path: PathBuf,
     },
     ImposeCalculateStats {
         options: ImpositionJobOptions,
+        revision: u64,
     },
     ViewerLoad {
         path: PathBuf,
@@ -244,6 +263,8 @@ pub enum PdfCommand {
 /// Updates sent from worker to UI
 #[derive(Debug, Clone)]
 pub enum PdfUpdate {
+    /// Final lifecycle event for success, error, or supersession in a job lane.
+    JobFinished,
     #[cfg(not(target_arch = "wasm32"))]
     Typeset(TypesetUpdate),
     Progress {
@@ -317,6 +338,11 @@ pub enum PdfUpdate {
     TypesetPreviewGenerated {
         pdf_bytes: Vec<u8>,
         page_count: usize,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    TypesetEditableLoaded {
+        path: PathBuf,
+        text: String,
     },
     /// A typeset PDF was written to `path` (desktop-only).
     #[cfg(not(target_arch = "wasm32"))]

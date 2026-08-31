@@ -12,6 +12,9 @@ workspace = true
 lopdf.workspace = true
 pdf-units = { path = "../pdf-units", default-features = false }
 thiserror.workspace = true
+sha2.workspace = true
+flate2 = "1"
+weezl = "0.1"
 
 [dev-dependencies]
 approx = "0.5"

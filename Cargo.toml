@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/pj-document",
+    "crates/pj-storage",
+    "crates/pj-project",
     "crates/pj-epub",
     "crates/pj-html",
     "crates/pdf-async-runtime",
@@ -61,6 +63,12 @@ zip = { version = "5", default-features = false, features = ["deflate"] }
 # [patch."https://github.com/AberrantWolf/junk-libs"]
 # junk-libs-platen = { path = "../junk-libs/junk-libs-platen" }
 # junk-libs-egui-docview = { path = "../junk-libs/junk-libs-egui-docview" }
+
+# Audited pre-existing Fulgur patch, isolated behind pj-html. It is not a general
+# publisher-layout fix: the expanded fixture harness still finds missing text.
+# See docs/renderer-evaluation.md before adding workarounds or replacing it.
+[patch.crates-io]
+fulgur = { path = "vendor/fulgur" }
 
 [workspace.lints.clippy]
 # Correctness & suspicious code

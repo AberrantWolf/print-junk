@@ -9,7 +9,6 @@
 
 use eframe::egui;
 use pdf_async_runtime::{DocumentId, PdfCommand};
-use tokio::sync::mpsc;
 
 use junk_libs_egui_docview::{DocView, PageModel, Rect, RegionId};
 
@@ -25,7 +24,7 @@ const DEFAULT_PAGE_SIZE: (f32, f32) = (612.0, 792.0);
 pub struct PreviewDoc {
     doc_id: DocumentId,
     page_count: usize,
-    command_tx: mpsc::UnboundedSender<PdfCommand>,
+    command_tx: pdf_async_runtime::CommandSender,
     /// The one page held for display: `(index, RGBA bitmap)`. `DocView` only ever
     /// asks for the current page, so a single slot suffices — the worker keeps the
     /// LRU cache of the rest. `None` until the page's render arrives.
@@ -39,7 +38,7 @@ impl PreviewDoc {
     fn new(
         doc_id: DocumentId,
         page_count: usize,
-        command_tx: mpsc::UnboundedSender<PdfCommand>,
+        command_tx: pdf_async_runtime::CommandSender,
     ) -> Self {
         Self {
             doc_id,
@@ -109,7 +108,7 @@ impl ViewerState {
         doc_id: DocumentId,
         page_count: usize,
         show_close_button: bool,
-        command_tx: mpsc::UnboundedSender<PdfCommand>,
+        command_tx: pdf_async_runtime::CommandSender,
     ) -> Self {
         Self {
             doc: PreviewDoc::new(doc_id, page_count, command_tx),
@@ -197,7 +196,7 @@ impl ViewerState {
 pub fn show_viewer(
     ui: &mut egui::Ui,
     viewer_state: &mut Option<ViewerState>,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     let Some(state) = viewer_state else {
         ui.vertical_centered(|ui| {
@@ -260,7 +259,7 @@ mod tests {
     /// drives the first request), then track real sizes, and survive cache hits.
     #[test]
     fn page_size_defaults_then_tracks_renders() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = pdf_async_runtime::command_channel();
         let mut v = ViewerState::new(DocumentId(1), 3, false, tx);
         assert_eq!(v.doc.page_size(0), Some(DEFAULT_PAGE_SIZE));
         v.set_rendered_page(0, 100, 200, rgba(100, 200), (300.0, 600.0));
@@ -274,7 +273,7 @@ mod tests {
     /// navigating before the new page's render arrives.
     #[test]
     fn page_bitmap_only_for_current_slot_page() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = pdf_async_runtime::command_channel();
         let mut v = ViewerState::new(DocumentId(1), 3, false, tx);
         assert!(v.doc.page_bitmap(0).is_none());
         v.set_rendered_page(2, 10, 10, rgba(10, 10), (300.0, 600.0));
@@ -289,10 +288,10 @@ mod tests {
     /// with the page and scale `DocView` asked for.
     #[test]
     fn rerender_sends_a_render_command() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = pdf_async_runtime::command_channel();
         let mut v = ViewerState::new(DocumentId(7), 3, false, tx);
         v.doc.rerender_page(2, 3.5);
-        match rx.try_recv() {
+        match rx.try_recv().map(|job| job.command) {
             Ok(PdfCommand::ViewerRenderPage {
                 doc_id,
                 page_index,
@@ -309,7 +308,7 @@ mod tests {
     /// Switching documents resets the slot and clamps the page into range.
     #[test]
     fn update_for_new_document_resets_and_clamps() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = pdf_async_runtime::command_channel();
         let mut v = ViewerState::new(DocumentId(1), 10, false, tx);
         v.current_page = 8;
         v.set_rendered_page(8, 10, 10, rgba(10, 10), (300.0, 600.0));

@@ -1,11 +1,10 @@
-use lopdf::Document;
 use pdf_async_runtime::{ImpositionJobOptions, PdfUpdate};
+use pdf_impose::PdfSourceSnapshot;
 use pdf_impose::{
     BleedRepair, OutputRole, PlannedOutput, RasterResolution, analyze_imposition,
     load_multiple_pdfs, render_imposition,
 };
 use std::path::PathBuf;
-use tokio::sync::mpsc;
 
 /// Caches loaded source documents to avoid reloading on every preview
 pub struct ImposeDocStore {
@@ -13,8 +12,7 @@ pub struct ImposeDocStore {
 }
 
 struct SourceDocCache {
-    paths: Vec<PathBuf>,
-    documents: Vec<Document>,
+    documents: Vec<PdfSourceSnapshot>,
 }
 
 impl ImposeDocStore {
@@ -22,32 +20,26 @@ impl ImposeDocStore {
         Self { source_cache: None }
     }
 
-    /// Get cached source documents if the paths match, otherwise load and cache
+    /// Fingerprint current bytes before reusing any parsed source.
     pub async fn get_or_load_sources(
         &mut self,
         paths: &[PathBuf],
-    ) -> Result<&[Document], pdf_impose::ImposeError> {
-        let cache_valid = self.source_cache.as_ref().is_some_and(|c| c.paths == paths);
-
-        if cache_valid {
-            log::debug!("Using cached source documents");
-        } else {
-            log::debug!("Loading source documents (cache miss or paths changed)");
-            let documents = load_multiple_pdfs(paths).await?;
-            self.source_cache = Some(SourceDocCache {
-                paths: paths.to_vec(),
-                documents,
-            });
-        }
+    ) -> Result<&[PdfSourceSnapshot], pdf_impose::ImposeError> {
+        let previous = self
+            .source_cache
+            .as_ref()
+            .map_or(&[][..], |cache| cache.documents.as_slice());
+        let documents = pdf_impose::refresh_sources(paths, previous).await?;
+        self.source_cache = Some(SourceDocCache { documents });
 
         Ok(&self.source_cache.as_ref().unwrap().documents)
     }
 }
 
-pub async fn handle_load(input_path: PathBuf, update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
+pub async fn handle_load(input_path: PathBuf, update_tx: &pdf_async_runtime::UpdateSender) {
     match pdf_impose::load_pdf(&input_path).await {
         Ok(doc) => {
-            let page_count = doc.get_pages().len();
+            let page_count = doc.geometry().len();
             let _ = update_tx.send(PdfUpdate::ImposeLoaded {
                 doc_id: pdf_async_runtime::DocumentId(0),
                 page_count,
@@ -65,7 +57,7 @@ pub async fn handle_generate_preview(
     options: ImpositionJobOptions,
     revision: u64,
     doc_store: &mut ImposeDocStore,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     let _ = update_tx.send(PdfUpdate::Progress {
         operation: "Generating imposition preview".into(),
@@ -80,7 +72,7 @@ async fn handle_generate_preview_inner(
     options: ImpositionJobOptions,
     revision: u64,
     doc_store: &mut ImposeDocStore,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     if options.input_files.is_empty() {
         let _ = update_tx.send(PdfUpdate::Error {
@@ -128,7 +120,6 @@ async fn handle_generate_preview_inner(
     if plan.has_blocking_errors() {
         return;
     }
-    let render_documents = documents.to_vec();
     let mut render_plan = plan.clone();
     if matches!(
         render_plan.options.bleed.repair,
@@ -141,25 +132,22 @@ async fn handle_generate_preview_inner(
         printer_pages: (0..render_plan.printer_pages.len()).collect(),
         filename_suffix: "",
     }];
-    let mut rendered = match tokio::task::spawn_blocking(move || {
-        render_imposition(&render_documents, &render_plan)
-    })
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Err(e) => {
-            let _ = update_tx.send(PdfUpdate::Error {
-                message: format!("Preview task failed: {e}"),
-            });
-            return;
-        }
-        Ok(Err(e)) => {
-            let _ = update_tx.send(PdfUpdate::Error {
-                message: format!("Failed to generate preview: {e}"),
-            });
-            return;
-        }
-    };
+    let mut rendered =
+        match tokio::task::spawn_blocking(move || render_imposition(&render_plan)).await {
+            Ok(Ok(output)) => output,
+            Err(e) => {
+                let _ = update_tx.send(PdfUpdate::Error {
+                    message: format!("Preview task failed: {e}"),
+                });
+                return;
+            }
+            Ok(Err(e)) => {
+                let _ = update_tx.send(PdfUpdate::Error {
+                    message: format!("Failed to generate preview: {e}"),
+                });
+                return;
+            }
+        };
     let Some(mut preview_document) = rendered.documents.pop().map(|output| output.document) else {
         return;
     };
@@ -183,7 +171,8 @@ async fn handle_generate_preview_inner(
 pub async fn handle_generate(
     options: ImpositionJobOptions,
     output_path: PathBuf,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    preview_sources: Vec<pdf_impose::SourceFingerprint>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     if options.input_files.is_empty() {
         let _ = update_tx.send(PdfUpdate::Error {
@@ -210,6 +199,15 @@ pub async fn handle_generate(
         }
     };
 
+    if documents
+        .iter()
+        .map(PdfSourceSnapshot::fingerprint)
+        .collect::<Vec<_>>()
+        != preview_sources
+    {
+        let _ = update_tx.send(PdfUpdate::Error {message: "Source files changed since preview; regenerate and review the preview before exporting".into()});
+        return;
+    }
     let _ = update_tx.send(PdfUpdate::Progress {
         operation: "Imposing and saving".to_string(),
         current: 1,
@@ -244,10 +242,7 @@ pub async fn handle_generate(
         return;
     }
     let render_plan = plan.clone();
-    let rendered = match tokio::task::spawn_blocking(move || {
-        render_imposition(&documents, &render_plan)
-    })
-    .await
+    let rendered = match tokio::task::spawn_blocking(move || render_imposition(&render_plan)).await
     {
         Ok(Ok(output)) => output,
         Err(e) => {
@@ -263,17 +258,16 @@ pub async fn handle_generate(
             return;
         }
     };
-    let mut saved_paths = Vec::new();
-    for mut output in rendered.documents {
-        let path = role_path(&output_path, output.filename_suffix);
-        if let Err(e) = output.document.save(&path) {
+    let destination = output_path.clone();
+    let saved_paths = match tokio::task::spawn_blocking(move || rendered.save(&destination)).await {
+        Ok(Ok(paths)) => paths,
+        result => {
             let _ = update_tx.send(PdfUpdate::Error {
-                message: format!("Failed to save {}: {e}", path.display()),
+                message: format!("Failed to publish imposition outputs: {result:?}"),
             });
             return;
         }
-        saved_paths.push(path);
-    }
+    };
 
     let primary_path = saved_paths
         .first()
@@ -290,7 +284,7 @@ pub async fn handle_generate(
     let _ = update_tx.send(PdfUpdate::ImposeComplete { path: primary_path });
 }
 
-pub async fn handle_load_config(path: PathBuf, update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
+pub async fn handle_load_config(path: PathBuf, update_tx: &pdf_async_runtime::UpdateSender) {
     match ImpositionJobOptions::load(&path).await {
         Ok(options) => {
             let _ = update_tx.send(PdfUpdate::ImposeConfigLoaded { options });
@@ -305,7 +299,7 @@ pub async fn handle_load_config(path: PathBuf, update_tx: &mpsc::UnboundedSender
 
 pub async fn handle_calculate_stats(
     options: ImpositionJobOptions,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     if options.input_files.is_empty() {
         return;
@@ -342,16 +336,4 @@ pub async fn handle_calculate_stats(
             });
         }
     }
-}
-
-fn role_path(base: &std::path::Path, suffix: &str) -> PathBuf {
-    if suffix.is_empty() {
-        return base.to_path_buf();
-    }
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("imposed");
-    let extension = base.extension().and_then(|s| s.to_str()).unwrap_or("pdf");
-    base.with_file_name(format!("{stem}{suffix}.{extension}"))
 }

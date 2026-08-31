@@ -5,17 +5,16 @@ pub use state::ImposeState;
 use eframe::egui;
 use pdf_async_runtime::{PdfCommand, PreflightIssue};
 use pdf_impose::{
-    BindingType, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis, MarkOffset,
-    OutputPlan, PageAlignment, PageArrangement, PageGap, PressMargins, Rotation, ScalingPolicy,
-    group_preflight_issues, summarize_pages,
+    BindingType, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis, FlipAxis, MarkOffset,
+    OutputPlan, PageAlignment, PageArrangement, PageGap, PressMargins, PressSheetOrientationMode,
+    Rotation, ScalingPolicy, group_preflight_issues, summarize_pages,
 };
 use pdf_units::{Insets, Length, Orientation, PaperSize, Size};
-use tokio::sync::mpsc;
 
 pub fn show_impose(
     ui: &mut egui::Ui,
     state: &mut ImposeState,
-    tx: &mpsc::UnboundedSender<PdfCommand>,
+    tx: &pdf_async_runtime::CommandSender,
 ) {
     egui::Panel::left("impose_controls")
         .min_size(340.0)
@@ -49,6 +48,7 @@ pub fn show_impose(
                         state.invalidate_preview();
                         state.plan = None;
                         let _ = tx.send(PdfCommand::ImposeCalculateStats {
+                            revision: state.preview_revision,
                             options: state.options.clone(),
                         });
                     }
@@ -61,7 +61,7 @@ pub fn show_impose(
 fn show_impose_actions(
     ui: &mut egui::Ui,
     state: &mut ImposeState,
-    tx: &mpsc::UnboundedSender<PdfCommand>,
+    tx: &pdf_async_runtime::CommandSender,
 ) {
     let blocked = state
         .preflight_issues
@@ -71,7 +71,8 @@ fn show_impose_actions(
     let has_input = !state.options.input_files.is_empty();
     let preview_ready = has_input && !generating;
     #[cfg(not(target_arch = "wasm32"))]
-    let output_ready = state.plan.is_some() && !blocked && has_input && !generating;
+    let output_ready =
+        state.plan.is_some() && !blocked && has_input && !generating && !state.needs_regeneration;
     ui.horizontal(|ui| {
         let preview_label = if generating {
             "Generating preview…"
@@ -100,6 +101,12 @@ fn show_impose_actions(
                 .save_file()
         {
             let _ = tx.send(PdfCommand::ImposeGenerate {
+                preview_sources: state.plan.as_ref().map_or_else(Vec::new, |plan| {
+                    plan.snapshots
+                        .iter()
+                        .map(pdf_impose::PdfSourceSnapshot::fingerprint)
+                        .collect()
+                }),
                 options: state.options.clone(),
                 output_path: path,
             });
@@ -133,7 +140,7 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
 fn input_and_preflight(
     ui: &mut egui::Ui,
     state: &mut ImposeState,
-    tx: &mpsc::UnboundedSender<PdfCommand>,
+    tx: &pdf_async_runtime::CommandSender,
 ) {
     #[cfg(not(target_arch = "wasm32"))]
     if ui.button("Add source PDFs…").clicked()
@@ -149,6 +156,7 @@ fn input_and_preflight(
         state.invalidate_preview();
         state.plan = None;
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
+            revision: state.preview_revision,
             options: state.options.clone(),
         });
     }
@@ -157,6 +165,7 @@ fn input_and_preflight(
         state.plan = None;
         state.preflight_issues.clear();
         let _ = tx.send(PdfCommand::ImposeCalculateStats {
+            revision: state.preview_revision,
             options: state.options.clone(),
         });
     }
@@ -450,40 +459,71 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         PageGap::Custom(_) => 1,
         PageGap::SingleCut => 2,
     };
-    egui::ComboBox::from_label("Page gap")
-        .selected_text(["Automatic double cut", "Custom", "Single cut / overlap"][gap])
-        .show_ui(ui, |ui| {
-            changed |= ui
-                .selectable_value(&mut gap, 0, "Automatic double cut")
-                .changed();
-            changed |= ui.selectable_value(&mut gap, 1, "Custom").changed();
-            changed |= ui
-                .selectable_value(&mut gap, 2, "Single cut / overlap")
-                .changed();
-        });
-    p.page_gap = match (gap, p.page_gap) {
-        (0, _) => PageGap::AutomaticDoubleCut,
-        (1, PageGap::Custom(v)) => PageGap::Custom(v),
-        (1, _) => PageGap::Custom(Length::from_mm(6.0)),
-        (2, _) => PageGap::SingleCut,
-        _ => unreachable!(),
+    let signature_trim_out = p.binding.uses_signatures() && p.arrangement != PageArrangement::Folio;
+    let gap_applies = !p.binding.uses_signatures() || signature_trim_out;
+    let labels = if signature_trim_out {
+        ["Automatic trim-out", "Custom", "No trim-out / cut on fold"]
+    } else {
+        ["Automatic double cut", "Custom", "Single cut / overlap"]
     };
+    ui.add_enabled_ui(gap_applies, |ui| {
+        egui::ComboBox::from_label(if signature_trim_out {
+            "Fold trim-out gap"
+        } else {
+            "Page gap"
+        })
+        .selected_text(labels[gap])
+        .show_ui(ui, |ui| {
+            changed |= ui.selectable_value(&mut gap, 0, labels[0]).changed();
+            changed |= ui.selectable_value(&mut gap, 1, labels[1]).changed();
+            changed |= ui.selectable_value(&mut gap, 2, labels[2]).changed();
+        });
+    });
+    if gap_applies {
+        p.page_gap = match (gap, p.page_gap) {
+            (0, _) => PageGap::AutomaticDoubleCut,
+            (1, PageGap::Custom(v)) => PageGap::Custom(v),
+            (1, _) => PageGap::Custom(Length::from_mm(6.0)),
+            (2, _) => PageGap::SingleCut,
+            _ => unreachable!(),
+        };
+        if let PageGap::Custom(mut value) = p.page_gap {
+            let mut millimeters = value.mm();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut millimeters)
+                        .prefix(if signature_trim_out {
+                            "Trim-out gap "
+                        } else {
+                            "Page gap "
+                        })
+                        .suffix(" mm")
+                        .range(0.0..=100.0),
+                )
+                .changed();
+            value = Length::from_mm(millimeters);
+            p.page_gap = PageGap::Custom(value);
+        }
+    }
+    if signature_trim_out {
+        ui.weak("The fold is centered between two finished trim edges; the folded waste strip is removed after binding.");
+    } else if p.binding.uses_signatures() {
+        ui.weak("Folio retains its only internal fold as the spine, so no trim-out gap is needed.");
+    }
     changed
 }
 
 fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
+    let p = &mut state.options.production;
     let mut changed = press_sheet_controls(
         ui,
-        &mut state.options.production.press_sheet,
+        &mut p.press_sheet,
         &mut state.press_sheet_custom,
+        &mut p.press_sheet_orientation,
     );
-    let p = &mut state.options.production;
     let mut automatic = matches!(p.press_margins, PressMargins::Automatic);
     changed |= ui
-        .checkbox(
-            &mut automatic,
-            "Automatically reserve space for marks and bleed",
-        )
+        .checkbox(&mut automatic, "No non-printable press margins")
         .changed();
     p.press_margins = if automatic {
         PressMargins::Automatic
@@ -494,6 +534,7 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         }
     };
     if let PressMargins::Manual(mut insets) = p.press_margins {
+        ui.label("Artwork, bleed and marks must stay outside these non-printable areas.");
         let mut values = [
             insets.top.mm(),
             insets.bottom.mm(),
@@ -512,6 +553,16 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         }
         insets = Insets::from_mm(values[0], values[1], values[2], values[3]);
         p.press_margins = PressMargins::Manual(insets);
+    }
+    if p.press_margins_need_review {
+        ui.colored_label(
+            egui::Color32::YELLOW,
+            "Migrated margins need review under the non-printable-area rule.",
+        );
+        if ui.button("Accept reviewed press margins").clicked() {
+            p.press_margins_need_review = false;
+            changed = true;
+        }
     }
     egui::ComboBox::from_label("Output organization")
         .selected_text(format!("{:?}", p.output))
@@ -536,8 +587,31 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
                     .changed();
             });
         });
-    egui::ComboBox::from_label("Source rotation")
-        .selected_text(format!("{:?}", p.source_rotation))
+    egui::ComboBox::from_label("Printer duplex flip")
+        .selected_text(match p.duplex_flip {
+            FlipAxis::LongEdge => "Long edge",
+            FlipAxis::ShortEdge => "Short edge",
+        })
+        .show_ui(ui, |ui| {
+            changed |= ui
+                .selectable_value(&mut p.duplex_flip, FlipAxis::LongEdge, "Long edge")
+                .changed();
+            changed |= ui
+                .selectable_value(&mut p.duplex_flip, FlipAxis::ShortEdge, "Short edge")
+                .changed();
+        })
+        .response
+        .on_hover_text(concat!(
+            "Must match the duplex setting in the printer dialog. The back form is registered ",
+            "to this physical flip axis and the resolved press-sheet orientation."
+        ));
+    egui::ComboBox::from_label("Rotate source pages")
+        .selected_text(match p.source_rotation {
+            Rotation::None => "None",
+            Rotation::Clockwise90 => "90° clockwise",
+            Rotation::Clockwise180 => "180°",
+            Rotation::Clockwise270 => "270° clockwise",
+        })
         .show_ui(ui, |ui| {
             changed |= ui
                 .selectable_value(&mut p.source_rotation, Rotation::None, "None")
@@ -559,11 +633,21 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
                     "270° clockwise",
                 )
                 .changed();
-        });
+        })
+        .response
+        .on_hover_text(concat!(
+            "Rotates every source page before imposition. Required quarto and octavo ",
+            "folding rotations are applied independently."
+        ));
     changed
 }
 
-fn press_sheet_controls(ui: &mut egui::Ui, size: &mut Size, custom_mode: &mut bool) -> bool {
+fn press_sheet_controls(
+    ui: &mut egui::Ui,
+    size: &mut Size,
+    custom_mode: &mut bool,
+    orientation_mode: &mut PressSheetOrientationMode,
+) -> bool {
     let (inferred_paper, mut orientation) = infer_press_sheet(*size);
     if matches!(inferred_paper, PaperSize::Custom { .. }) {
         *custom_mode = true;
@@ -594,6 +678,26 @@ fn press_sheet_controls(ui: &mut egui::Ui, size: &mut Size, custom_mode: &mut bo
         *custom_mode = matches!(paper, PaperSize::Custom { .. });
     }
     let mut changed = paper != original_paper;
+    let mut manual_orientation = matches!(orientation_mode, PressSheetOrientationMode::Manual);
+    if ui
+        .checkbox(
+            &mut manual_orientation,
+            "Override automatic press-sheet orientation",
+        )
+        .on_hover_text(concat!(
+            "Automatic orientation matches the selected sheet to the finished-page grid. ",
+            "For portrait pages this normally means landscape Folio, portrait Quarto, ",
+            "and landscape Octavo."
+        ))
+        .changed()
+    {
+        *orientation_mode = if manual_orientation {
+            PressSheetOrientationMode::Manual
+        } else {
+            PressSheetOrientationMode::Automatic
+        };
+        changed = true;
+    }
     if matches!(paper, PaperSize::Custom { .. }) {
         let mut width = size.width.mm();
         let mut height = size.height.mm();
@@ -614,7 +718,13 @@ fn press_sheet_controls(ui: &mut egui::Ui, size: &mut Size, custom_mode: &mut bo
             )
             .changed();
         *size = Size::from_mm(width, height);
-    } else {
+        if manual_orientation && ui.button("Swap width / height").clicked() {
+            *size = Size::new(size.height, size.width);
+            changed = true;
+        } else if !manual_orientation {
+            ui.weak("Orientation: automatic from finished page and arrangement");
+        }
+    } else if manual_orientation {
         ui.horizontal(|ui| {
             ui.label("Orientation");
             ui.selectable_value(&mut orientation, Orientation::Portrait, "Portrait");
@@ -625,6 +735,11 @@ fn press_sheet_controls(ui: &mut egui::Ui, size: &mut Size, custom_mode: &mut bo
             *size = Size::from_mm(f64::from(width), f64::from(height));
             changed = true;
         }
+    } else if paper != original_paper {
+        let (width, height) = paper.dimensions_with_orientation(Orientation::Portrait);
+        *size = Size::from_mm(f64::from(width), f64::from(height));
+    } else {
+        ui.weak("Orientation: automatic from finished page and arrangement");
     }
     changed
 }
@@ -654,7 +769,37 @@ fn infer_press_sheet(size: Size) -> (PaperSize, Orientation) {
     )
 }
 
+fn signature_override(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<usize>,
+    calculated: usize,
+    maximum: usize,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut enabled = value.is_some();
+        if ui.checkbox(&mut enabled, "Override").changed() {
+            *value = enabled.then_some(calculated.min(maximum).max(1));
+            changed = true;
+        }
+        if let Some(value) = value {
+            changed |= ui
+                .add(egui::DragValue::new(value).range(1..=maximum))
+                .changed();
+        } else {
+            ui.label(calculated.to_string());
+        }
+    });
+    changed
+}
+
 fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
+    let source_pages = state
+        .plan
+        .as_ref()
+        .map_or(0, |plan| plan.statistics.source_pages);
     let p = &mut state.options.production;
     let mut changed = false;
     egui::ComboBox::from_label("Binding")
@@ -687,11 +832,67 @@ fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
             });
         changed |= ui
             .add(
-                egui::DragValue::new(&mut p.sheets_per_signature)
-                    .prefix("Sheets/signature ")
+                egui::DragValue::new(&mut p.signatures.maximum_sheets)
+                    .prefix("Maximum sheets/signature ")
                     .range(1..=64),
             )
             .changed();
+        egui::ComboBox::from_label("Signature policy")
+            .selected_text(format!("{:?}", p.signatures.policy))
+            .show_ui(ui, |ui| {
+                for (policy, label) in [
+                    (pdf_impose::SignaturePolicy::Balanced, "Balance signatures"),
+                    (
+                        pdf_impose::SignaturePolicy::PadToSize,
+                        "Pad every signature to size",
+                    ),
+                    (
+                        pdf_impose::SignaturePolicy::ShortFinal,
+                        "Short final signature",
+                    ),
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut p.signatures.policy, policy, label)
+                        .changed();
+                }
+            });
+        if p.signatures.policy == pdf_impose::SignaturePolicy::Balanced {
+            let schedule = pdf_impose::allocate_signatures(
+                source_pages,
+                p.arrangement.pages_per_sheet(),
+                p.signatures,
+                p.creep,
+            )
+            .unwrap_or_default();
+            let minimum = schedule
+                .iter()
+                .map(pdf_impose::PlannedSignature::sheet_count)
+                .min()
+                .unwrap_or(1);
+            let affected = p
+                .signatures
+                .last_signatures
+                .unwrap_or(schedule.len())
+                .min(schedule.len())
+                .max(1);
+            changed |= signature_override(
+                ui,
+                "Minimum sheets",
+                &mut p.signatures.minimum_sheets,
+                minimum,
+                p.signatures.maximum_sheets,
+            );
+            changed |= signature_override(
+                ui,
+                "Affected signatures",
+                &mut p.signatures.last_signatures,
+                affected,
+                schedule.len().max(1),
+            );
+        } else {
+            p.signatures.minimum_sheets = None;
+            p.signatures.last_signatures = None;
+        }
         let mut mode = match p.creep {
             CreepOptions::None => 0,
             CreepOptions::ManualTotal { .. } => 1,
@@ -749,9 +950,15 @@ fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
                     .changed();
                 *caliper = Length::from_mm(mm);
                 ui.label(format!(
-                    "Estimated total: {:.2} mm",
-                    caliper.mm() * std::f64::consts::PI / 2.0
-                        * p.sheets_per_signature.saturating_sub(1) as f64
+                    "Maximum-size signature estimate: {:.2} mm (actual totals below)",
+                    pdf_impose::signature_total_creep(
+                        CreepOptions::CaliperEstimate {
+                            caliper: *caliper,
+                            direction: CreepDirection::In
+                        },
+                        p.signatures.maximum_sheets
+                    )
+                    .mm()
                 ));
             }
             CreepOptions::None => {}
@@ -790,7 +997,10 @@ fn marks(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     let mut changed = false;
     changed |= ui
         .checkbox(&mut m.trim, "Trim marks")
-        .on_hover_text("Cut references only; never drawn on fold or spine edges.")
+        .on_hover_text(concat!(
+            "Finished cut references. Trim-open folds get one trim edge on each side; ",
+            "the retained spine does not get a trim mark."
+        ))
         .changed();
     changed |= ui
         .checkbox(&mut m.bleed, "Bleed boundary marks")
@@ -800,8 +1010,16 @@ fn marks(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         .changed();
     changed |= ui
         .checkbox(&mut m.fold, "Fold marks")
-        .on_hover_text("References for actual planned folds, including the folio spine.")
+        .on_hover_text(concat!(
+            "References at the center of every actual planned fold, including folds that ",
+            "will later be trimmed open and the retained spine."
+        ))
         .changed();
+    if binding.uses_signatures() {
+        ui.weak(
+            "For trim-open folds, enable both Fold marks and Trim marks to show the fold center and its two finished cut edges.",
+        );
+    }
     changed |= ui
         .checkbox(&mut m.registration, "Registration marks")
         .changed();
@@ -872,6 +1090,25 @@ fn statistics(ui: &mut egui::Ui, state: &ImposeState) {
         if s.blank_pages > 0 {
             ui.label(format!("{} blank pages", s.blank_pages));
         }
+        if !plan.signatures.is_empty() {
+            ui.label(format!(
+                "Signature sheets: {}",
+                plan.signatures
+                    .iter()
+                    .map(|signature| signature.sheet_count().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            for signature in &plan.signatures {
+                if signature.total_creep > Length::ZERO {
+                    ui.label(format!(
+                        "Signature {}: {:.2} mm total creep",
+                        signature.index + 1,
+                        signature.total_creep.mm()
+                    ));
+                }
+            }
+        }
         if s.maximum_creep > Length::ZERO {
             ui.label(format!("Maximum creep: {:.2} mm", s.maximum_creep.mm()));
         }
@@ -933,6 +1170,18 @@ fn statistics(ui: &mut egui::Ui, state: &ImposeState) {
                 group.available.right.mm()
             ));
         }
+        for group in &s.output_bleed {
+            ui.label(format!(
+                "{}: effective output bleed T {:.2} / B {:.2} / L {:.2} / R {:.2} mm{}",
+                summarize_pages(&group.pages, s.source_pages),
+                group.effective.top.mm(), group.effective.bottom.mm(),
+                group.effective.left.mm(), group.effective.right.mm(),
+                if group.synthetic_edges.iter().any(|edge| *edge) { " (includes synthetic repair)" } else { " (supplied artwork only)" },
+            )).on_hover_text(format!(
+                "Transformed supplied bleed T {:.2} / B {:.2} / L {:.2} / R {:.2} mm. Accepted shortfalls remain shortfalls.",
+                group.supplied.top.mm(), group.supplied.bottom.mm(), group.supplied.left.mm(), group.supplied.right.mm(),
+            ));
+        }
         let outputs = match state.options.production.output {
             OutputPlan::SeparateFrontBack => "fronts.pdf + backs.pdf",
             _ => "one interleaved PDF",
@@ -947,11 +1196,7 @@ fn displayed_length_matches(a: Length, b: Length) -> bool {
     (a.mm() - b.mm()).abs() < 0.005
 }
 
-fn show_preview(
-    ui: &mut egui::Ui,
-    state: &mut ImposeState,
-    tx: &mpsc::UnboundedSender<PdfCommand>,
-) {
+fn show_preview(ui: &mut egui::Ui, state: &mut ImposeState, tx: &pdf_async_runtime::CommandSender) {
     let has = !state.options.input_files.is_empty();
     super::preview::show_preview_pane(ui, &mut state.preview_viewer, tx, None, |ui| {
         ui.heading(if has {
@@ -1000,6 +1245,7 @@ mod tests {
         let issues: Vec<_> = [1, 2, 3, 5]
             .into_iter()
             .map(|page| PreflightIssue {
+                locations: Vec::new(),
                 severity: pdf_impose::PreflightSeverity::Blocking,
                 page: Some(page),
                 message: "top bleed is 0.00 mm; 3.00 mm is required".into(),
@@ -1019,11 +1265,13 @@ mod tests {
     fn preflight_keeps_distinct_edge_findings_separate() {
         let issues = vec![
             PreflightIssue {
+                locations: Vec::new(),
                 severity: pdf_impose::PreflightSeverity::Blocking,
                 page: Some(1),
                 message: "top bleed missing".into(),
             },
             PreflightIssue {
+                locations: Vec::new(),
                 severity: pdf_impose::PreflightSeverity::Blocking,
                 page: Some(1),
                 message: "bottom bleed missing".into(),

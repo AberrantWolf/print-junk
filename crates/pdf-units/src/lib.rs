@@ -250,6 +250,17 @@ impl AffineTransform {
     pub fn scale(x: f64, y: f64) -> Self {
         Self::new(x, 0.0, 0.0, y, 0.0, 0.0)
     }
+    /// Clockwise quarter-turn in PDF's bottom-left, y-up coordinate system,
+    /// translated so the rotated rectangle still starts at the origin.
+    pub fn quarter_turn_clockwise(turns: u8, size: Size) -> Self {
+        let (w, h) = (size.width.points(), size.height.points());
+        match turns % 4 {
+            1 => Self::new(0.0, -1.0, 1.0, 0.0, 0.0, w),
+            2 => Self::new(-1.0, 0.0, 0.0, -1.0, w, h),
+            3 => Self::new(0.0, 1.0, -1.0, 0.0, h, 0.0),
+            _ => Self::IDENTITY,
+        }
+    }
     pub fn then(self, next: Self) -> Self {
         Self::new(
             next.a * self.a + next.c * self.b,

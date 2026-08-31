@@ -4,7 +4,6 @@ use eframe::egui;
 use pdf_async_runtime::PdfCommand;
 use pdf_flashcards::{ColumnRole, CsvTable, Duplex, FlashcardWarning, MeasurementSystem};
 use pdf_units::PaperSize;
-use tokio::sync::mpsc;
 
 use super::ViewerState;
 use crate::ui_components::{
@@ -254,7 +253,7 @@ impl FlashcardState {
 pub fn show_flashcards(
     ui: &mut egui::Ui,
     state: &mut FlashcardState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     egui::Panel::left("flashcard_controls")
         .min_size(300.0)
@@ -305,7 +304,7 @@ pub fn show_flashcards(
 fn show_input_section(
     ui: &mut egui::Ui,
     state: &mut FlashcardState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     ui.label("CSV File:");
     ui.horizontal(|ui| {
@@ -369,7 +368,7 @@ fn show_input_section(
 
 /// Re-parse the currently loaded source with the current header setting — used
 /// when the "First row is a header" toggle changes.
-fn reload_source(state: &mut FlashcardState, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
+fn reload_source(state: &mut FlashcardState, command_tx: &pdf_async_runtime::CommandSender) {
     if !state.csv_path.is_empty() {
         let _ = command_tx.send(PdfCommand::FlashcardsLoadCsv {
             input_path: PathBuf::from(state.csv_path.clone()),
@@ -666,7 +665,7 @@ fn show_cards_peek(ui: &mut egui::Ui, state: &FlashcardState) {
 fn show_actions_section(
     ui: &mut egui::Ui,
     state: &mut FlashcardState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     #[cfg(target_arch = "wasm32")]
     let _ = ui;
@@ -704,7 +703,7 @@ fn show_actions_section(
 fn show_deck_buttons(
     ui: &mut egui::Ui,
     state: &FlashcardState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     ui.add_space(6.0);
     ui.label("Layout & Deck:");
@@ -777,7 +776,7 @@ fn save_layout(state: &FlashcardState) {
     }
 }
 
-fn generate_preview(state: &mut FlashcardState, command_tx: &mpsc::UnboundedSender<PdfCommand>) {
+fn generate_preview(state: &mut FlashcardState, command_tx: &pdf_async_runtime::CommandSender) {
     state.needs_regeneration = false;
     log::info!("Generating flashcard preview");
     let options = state.to_options();
@@ -791,7 +790,7 @@ fn generate_preview(state: &mut FlashcardState, command_tx: &mpsc::UnboundedSend
 fn show_preview_area(
     ui: &mut egui::Ui,
     state: &mut FlashcardState,
-    command_tx: &mpsc::UnboundedSender<PdfCommand>,
+    command_tx: &pdf_async_runtime::CommandSender,
 ) {
     let overlay = (!state.cards.is_empty()).then(|| {
         let summary = state.to_options().summarize(state.cards.len());

@@ -12,8 +12,62 @@ use quick_xml::{
 };
 use scraper::{ElementRef, Html, Selector, node::Node};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+
+mod structure;
+pub use structure::apply_resolved_sections;
+
+/// Findings describe concrete compatibility transformations in the emitted
+/// fragment, after structural exclusions have been applied.
+pub fn presentation_fallbacks(
+    fragment: &str,
+    source: &str,
+    resources: &AssetStore,
+) -> Vec<pj_document::PresentationFallback> {
+    let document = Html::parse_fragment(fragment);
+    let mut findings = Vec::new();
+    let drop_caps = Selector::parse(".pj-drop-cap-fallback").expect("static selector");
+    for (index, element) in document.select(&drop_caps).enumerate() {
+        findings.push(pj_document::PresentationFallback {
+            construct: format!("{source}#drop-cap-{}", element.attr("id").map_or_else(|| index.to_string(), str::to_owned)),
+            fallback: "float-to-indented-paragraph".into(),
+            message: "The renderer cannot wrap a paragraph around this ornamental initial. The original paragraph and capitalization are retained, with an indented paragraph beside the ornament.".into(),
+        });
+    }
+    let images = Selector::parse("img[src]").expect("static selector");
+    for (index, element) in document.select(&images).enumerate() {
+        if element
+            .value()
+            .has_class("pj-drop-cap-image", scraper::CaseSensitivity::CaseSensitive)
+        {
+            continue;
+        }
+        let reference = element.attr("src").unwrap_or_default();
+        let Some(asset) = resources.get(reference) else {
+            continue;
+        };
+        let Ok(size) = imagesize::blob_size(&asset.bytes) else {
+            continue;
+        };
+        let width = element
+            .attr("width")
+            .and_then(|value| value.parse::<usize>().ok());
+        let height = element
+            .attr("height")
+            .and_then(|value| value.parse::<usize>().ok());
+        if width.is_some_and(|width| width < size.width)
+            || height.is_some_and(|height| height < size.height)
+        {
+            findings.push(pj_document::PresentationFallback {
+                construct: format!("{source}#image-{index}:{reference}"),
+                fallback: "bounded-raster-fit".into(),
+                message: "This raster was reduced to the renderer's bounded image area, which reserves space for surrounding flow and captions. Its presentation differs from the supplied intrinsic size.".into(),
+            });
+        }
+    }
+    findings
+}
 
 /// Import behavior for known source dialects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +139,7 @@ pub struct XhtmlImageFit {
 /// CSS used by publisher-layout consumers for EPUB constructs that are valid
 /// in browsers but need a conservative fallback in the pinned layout engine.
 ///
-/// Do not apply CSS dimensions to the image itself here. Fulgur 0.6 can drop a
+/// Do not apply CSS dimensions to the image itself here. The pinned renderer can drop a
 /// replaced image when its intrinsic dimensions are overridden with `em`/
 /// `auto` constraints. The XHTML preparation pass supplies a bounded 100 px
 /// raster box, while these rules make the adjacent paragraph occupy that box.
@@ -105,14 +159,6 @@ pub const PUBLISHER_COMPATIBILITY_CSS: &str = r"
   margin-top: 8px !important;
   margin-bottom: 0 !important;
   padding-left: 112px !important;
-  text-indent: 0 !important;
-}
-.pj-drop-cap-continuation {
-  display: block !important;
-  box-sizing: border-box !important;
-  min-height: 0 !important;
-  margin-top: 0 !important;
-  padding-left: 0 !important;
   text-indent: 0 !important;
 }
 ";
@@ -248,7 +294,7 @@ fn extract_xhtml_fragment(
                 if figure_requires_break || standalone_image_requires_break {
                     write_image_page_break(&mut writer)?;
                 }
-                let rewritten = rewrite_xhtml_start(
+                let mut rewritten = rewrite_xhtml_start(
                     &empty,
                     document_path,
                     resources,
@@ -261,11 +307,26 @@ fn extract_xhtml_fragment(
                         .write_event(Event::Empty(rewritten))
                         .map_err(|error| HtmlError::Xhtml(error.to_string()))?;
                 } else {
+                    let empty_anchor_target =
+                        xml_local_name(&name) == "a" && xhtml_empty_anchor_is_target(&empty)?;
+                    if empty_anchor_target {
+                        rewritten = make_empty_anchor_layout_target(&rewritten)?;
+                    }
+                    let rewritten_name = rewritten.name().as_ref().to_string();
                     writer
                         .write_event(Event::Start(rewritten))
                         .map_err(|error| HtmlError::Xhtml(error.to_string()))?;
+                    if empty_anchor_target {
+                        // Empty EPUB anchors are valid link targets, but a
+                        // layout engine cannot attach a PDF destination to an
+                        // element with no generated box. A zero-width space
+                        // gives it a location without visible source content.
+                        writer
+                            .write_event(Event::Text(quick_xml::events::BytesText::new("\u{200b}")))
+                            .map_err(|error| HtmlError::Xhtml(error.to_string()))?;
+                    }
                     writer
-                        .write_event(Event::End(quick_xml::events::BytesEnd::new(name)))
+                        .write_event(Event::End(quick_xml::events::BytesEnd::new(rewritten_name)))
                         .map_err(|error| HtmlError::Xhtml(error.to_string()))?;
                 }
             }
@@ -296,8 +357,8 @@ fn extract_xhtml_fragment(
     }
     let body = String::from_utf8(writer.into_inner())
         .map_err(|error| HtmlError::Xhtml(error.to_string()))?;
-    let body = if let Some(image_fit) = image_fit {
-        adapt_floated_drop_caps(&body, source, document_path, resources, image_fit)?
+    let body = if image_fit.is_some() {
+        adapt_floated_drop_caps(&body, source, document_path, resources)?
     } else {
         body
     };
@@ -305,6 +366,52 @@ fn extract_xhtml_fragment(
         body,
         namespace_attributes,
     })
+}
+
+fn xhtml_empty_anchor_is_target(start: &BytesStart<'_>) -> Result<bool, HtmlError> {
+    let mut has_id = false;
+    let mut has_href = false;
+    for attribute in start.attributes() {
+        let attribute = attribute.map_err(|error| HtmlError::Xhtml(error.to_string()))?;
+        match xml_local_name(attribute.key.as_ref()) {
+            "id" => has_id = true,
+            "href" => has_href = true,
+            _ => {}
+        }
+    }
+    Ok(has_id && !has_href)
+}
+
+fn make_empty_anchor_layout_target(
+    start: &BytesStart<'_>,
+) -> Result<BytesStart<'static>, HtmlError> {
+    let mut attributes = Vec::new();
+    for attribute in start.attributes() {
+        let attribute = attribute.map_err(|error| HtmlError::Xhtml(error.to_string()))?;
+        let key = attribute.key.as_ref().to_string();
+        let value = attribute
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|error| HtmlError::Xhtml(error.to_string()))?
+            .into_owned();
+        attributes.push((key, value));
+    }
+    append_inline_style(
+        &mut attributes,
+        "display: block; width: 1px; height: 1px; overflow: hidden; font-size: 1px; line-height: 1px; opacity: 0; margin: 0; padding: 0",
+    );
+    if !attributes.iter().any(|(key, _)| key == "aria-hidden") {
+        attributes.push(("aria-hidden".into(), "true".into()));
+    }
+    // A name-only `<a id="…"/>` is equivalent to any other element carrying
+    // the same ID in HTML's fragment model. Use a blockified span in the
+    // retained rendering bundle because Fulgur treats `<a>` as inline even
+    // when CSS changes its display and consequently cannot register it as a
+    // PDF destination.
+    let mut rewritten = BytesStart::new("span");
+    for (key, value) in attributes {
+        rewritten.push_attribute((key.as_str(), value.as_str()));
+    }
+    Ok(rewritten)
 }
 
 fn xhtml_figures_requiring_break(
@@ -402,7 +509,7 @@ struct DropCapPair {
 
 /// Adapt an author-declared floated image drop cap to a backend-safe overlay.
 ///
-/// Fulgur 0.6 does not implement CSS floats or `::first-letter`. EPUBs often
+/// The pinned renderer does not implement CSS floats or `::first-letter`. EPUBs often
 /// pair those two features deliberately: a floated ornamental image replaces
 /// a hidden textual initial, while a media fallback restores the text. We
 /// recognize that CSS contract rather than a publisher-specific class name,
@@ -416,7 +523,6 @@ fn adapt_floated_drop_caps(
     source: &str,
     document_path: &str,
     resources: &AssetStore,
-    image_fit: XhtmlImageFit,
 ) -> Result<String, HtmlError> {
     let css = xhtml_css_text(source, document_path, resources)?;
     let contract_classes = floated_drop_cap_classes(&css);
@@ -453,7 +559,6 @@ fn adapt_floated_drop_caps(
         {
             continue;
         }
-        split_drop_cap_paragraph(&mut document, pair.paragraph, image_fit);
         set_existing_attribute(&mut document, pair.image, "alt", &initial.to_string());
     }
     Ok(document.root_element().inner_html())
@@ -692,156 +797,11 @@ fn remove_first_alphabetic_text(document: &mut Html, paragraph: NodeId) -> Optio
         .find(|(_, ch)| ch.is_alphabetic())?;
     let value = text.text.to_string();
     let after_initial = offset + initial.len_utf8();
-    let remainder_end = value[after_initial..]
-        .char_indices()
-        .take_while(|(_, character)| character.is_alphabetic())
-        .last()
-        .map_or(after_initial, |(relative, character)| {
-            after_initial + relative + character.len_utf8()
-        });
     let mut normalized = String::with_capacity(value.len());
     normalized.push_str(&value[..offset]);
-    normalized.extend(
-        value[after_initial..remainder_end]
-            .chars()
-            .flat_map(char::to_lowercase),
-    );
-    normalized.push_str(&value[remainder_end..]);
+    normalized.push_str(&value[after_initial..]);
     text.text = normalized.into();
     Some(initial)
-}
-
-/// Split the opening paragraph after the lines that sit beside the ornamental
-/// initial. Fulgur 0.6 has no float/shape-outside implementation, so a single
-/// padded paragraph would keep the entire paragraph in a permanent gutter.
-/// Two adjacent paragraphs reproduce the authored shape without flattening or
-/// discarding inline markup: the short first segment occupies the drop-cap
-/// box, and the continuation returns to the full measure below it.
-fn split_drop_cap_paragraph(document: &mut Html, paragraph: NodeId, fit: XhtmlImageFit) {
-    const DROP_CAP_GUTTER_PX: u32 = 112;
-    const APPROXIMATE_CHARACTER_WIDTH_PX: u32 = 8;
-    const LINES_BESIDE_DROP_CAP: usize = 5;
-
-    let side_width = fit.max_width_px.saturating_sub(DROP_CAP_GUTTER_PX);
-    let target_characters =
-        (side_width / APPROXIMATE_CHARACTER_WIDTH_PX) as usize * LINES_BESIDE_DROP_CAP;
-    if target_characters == 0 {
-        return;
-    }
-
-    let Some(paragraph_node) = document.tree.get(paragraph) else {
-        return;
-    };
-    let children = paragraph_node
-        .children()
-        .map(|child| child.id())
-        .collect::<Vec<_>>();
-    let Some((text_node, split_byte, following_index)) =
-        drop_cap_split_point(document, &children, target_characters)
-    else {
-        return;
-    };
-
-    let Some(Node::Element(continuation_element)) = document
-        .tree
-        .get(paragraph)
-        .map(|node| node.value().clone())
-    else {
-        return;
-    };
-    let Some(original_text) = document
-        .tree
-        .get(text_node)
-        .and_then(|node| node.value().as_text())
-        .map(|text| text.text.to_string())
-    else {
-        return;
-    };
-    if split_byte == 0 || split_byte >= original_text.len() {
-        return;
-    }
-
-    let (head, tail) = original_text.split_at(split_byte);
-    let tail = tail.trim_start_matches(char::is_whitespace).to_string();
-    if head.trim().is_empty() || tail.trim().is_empty() {
-        return;
-    }
-    if let Some(mut node) = document.tree.get_mut(text_node)
-        && let Node::Text(text) = node.value()
-    {
-        text.text = head.trim_end_matches(char::is_whitespace).into();
-    }
-
-    let continuation = document
-        .tree
-        .get_mut(paragraph)
-        .expect("validated paragraph node")
-        .insert_after(Node::Element(continuation_element))
-        .id();
-    if !rewrite_class_tokens(
-        document,
-        continuation,
-        Some("pj-drop-cap-text"),
-        "pj-drop-cap-continuation",
-    ) {
-        return;
-    }
-    remove_attribute(document, continuation, "id");
-    document
-        .tree
-        .get_mut(continuation)
-        .expect("new continuation node")
-        .append(Node::Text(scraper::node::Text { text: tail.into() }));
-    for child in children.into_iter().skip(following_index) {
-        document
-            .tree
-            .get_mut(continuation)
-            .expect("new continuation node")
-            .append_id(child);
-    }
-}
-
-fn drop_cap_split_point(
-    document: &Html,
-    children: &[NodeId],
-    target_characters: usize,
-) -> Option<(NodeId, usize, usize)> {
-    let mut consumed = 0usize;
-    for (index, child) in children.iter().copied().enumerate() {
-        let node = document.tree.get(child)?;
-        let Node::Text(text) = node.value() else {
-            consumed += node
-                .descendants()
-                .filter_map(|descendant| descendant.value().as_text())
-                .map(|text| text.chars().count())
-                .sum::<usize>();
-            continue;
-        };
-        let remaining = target_characters.saturating_sub(consumed);
-        if remaining >= text.chars().count() {
-            consumed += text.chars().count();
-            continue;
-        }
-        let split_byte = text
-            .char_indices()
-            .skip(remaining)
-            .find(|(_, character)| character.is_whitespace())
-            .map(|(offset, _)| offset)?;
-        return Some((child, split_byte, index + 1));
-    }
-    None
-}
-
-fn remove_attribute(document: &mut Html, node: NodeId, name: &str) {
-    let Some(mut node) = document.tree.get_mut(node) else {
-        return;
-    };
-    let Node::Element(element) = node.value() else {
-        return;
-    };
-    element
-        .attrs
-        .retain(|(attribute, _)| attribute.local.as_ref() != name);
 }
 
 fn rewrite_class_tokens(
@@ -957,7 +917,7 @@ fn xhtml_raster_exceeds_fit(
 }
 
 fn write_image_page_break(writer: &mut Writer<Vec<u8>>) -> Result<(), HtmlError> {
-    // Fulgur 0.6 ignores `break-before` on generic containers and replaced
+    // The pinned renderer ignores `break-before` on generic containers and replaced
     // elements but honors it on headings. This empty presentation marker is
     // therefore kept inside the backend adapter and never enters Publication.
     let mut marker = BytesStart::new("h6");
@@ -1126,7 +1086,7 @@ fn rewrite_xhtml_start(
                     attributes.push(("height".into(), height.to_string()));
                 }
             }
-            // Fulgur 0.6 currently collapses replaced elements whose computed
+            // The pinned renderer currently collapses replaced elements whose computed
             // height remains `auto`, even though HTML requires their intrinsic
             // raster ratio to participate in layout. Supply the equivalent
             // intrinsic CSS box at the adapter boundary until the backend does.
@@ -1262,6 +1222,116 @@ pub fn resolve_document_reference(document_path: &str, reference: &str) -> Strin
         "{}{suffix}",
         normalized.to_string_lossy().replace('\\', "/")
     )
+}
+
+/// Rewrite links between package documents after their bodies have been
+/// assembled into one offline HTML document. A cross-document fragment is now
+/// local to that merged document, while a link to a document root targets the
+/// stable wrapper around that spine item.
+pub fn rewrite_merged_document_links(
+    fragment: &str,
+    document_targets: &[(String, String)],
+) -> Result<String, HtmlError> {
+    let targets: HashMap<&str, &str> = document_targets
+        .iter()
+        .map(|(path, target)| (path.as_str(), target.as_str()))
+        .collect();
+    let mut output = String::with_capacity(fragment.len());
+    let mut remainder = fragment;
+    while let Some(start) = remainder.find('<') {
+        output.push_str(&remainder[..start]);
+        let tag = &remainder[start..];
+        let Some(end) = html_tag_end(tag) else {
+            output.push_str(tag);
+            return Ok(output);
+        };
+        output.push_str(&rewrite_tag_document_links(&tag[..=end], &targets));
+        remainder = &tag[end + 1..];
+    }
+    output.push_str(remainder);
+    Ok(output)
+}
+
+fn html_tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, byte) in tag.bytes().enumerate() {
+        match (quote, byte) {
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (Some(open), close) if open == close => quote = None,
+            (None, b'>') => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn rewrite_tag_document_links(tag: &str, targets: &HashMap<&str, &str>) -> String {
+    let bytes = tag.as_bytes();
+    let mut output = String::with_capacity(tag.len());
+    let mut copied_through = 0;
+    let mut index = 1;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] == b'>' {
+            break;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'/' | b'>')
+        {
+            index += 1;
+        }
+        let name = &tag[name_start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || !matches!(bytes[index], b'\'' | b'"') {
+            continue;
+        }
+        let quote = bytes[index];
+        let value_start = index + 1;
+        index = value_start;
+        while index < bytes.len() && bytes[index] != quote {
+            index += 1;
+        }
+        if xml_local_name(name) == "href" {
+            output.push_str(&tag[copied_through..value_start]);
+            output.push_str(&merged_document_reference(
+                &tag[value_start..index],
+                targets,
+            ));
+            copied_through = index;
+        }
+        index = index.saturating_add(1);
+    }
+    output.push_str(&tag[copied_through..]);
+    output
+}
+
+fn merged_document_reference(reference: &str, targets: &HashMap<&str, &str>) -> String {
+    let (path, fragment) = reference
+        .split_once('#')
+        .map_or((reference, None), |(path, fragment)| (path, Some(fragment)));
+    let Some(root_target) = targets.get(path) else {
+        return reference.to_string();
+    };
+    let target = fragment
+        .filter(|fragment| !fragment.is_empty())
+        .map_or_else(
+            || pj_document::StructureId::reading_item(root_target),
+            |fragment| pj_document::StructureId::section(root_target, fragment),
+        );
+    format!("#{target}")
 }
 
 fn has_url_scheme(reference: &str) -> bool {
@@ -1406,8 +1476,9 @@ impl HtmlLayoutEngine for FulgurLayoutEngine {
             .bookmarks(true)
             .build();
         let pdf = engine
-            .render_html(&bundle.html)
+            .render(&bundle.html)
             .map_err(|error| HtmlError::Layout(error.to_string()))?;
+        validate_publisher_pdf(&pdf)?;
         let document = Html::parse_document(&bundle.html);
         let headings = Selector::parse("h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]")
             .expect("static selector");
@@ -1435,6 +1506,23 @@ impl HtmlLayoutEngine for FulgurLayoutEngine {
             diagnostics: Vec::new(),
         })
     }
+}
+
+#[cfg(feature = "publisher")]
+fn validate_publisher_pdf(pdf: &[u8]) -> Result<(), HtmlError> {
+    let document = lopdf::Document::load_mem(pdf)
+        .map_err(|error| HtmlError::Layout(format!("renderer returned an invalid PDF: {error}")))?;
+    if let Some(issue) = pdf_geometry::pathological_text_maps(&document)
+        .map_err(|error| HtmlError::Layout(error.to_string()))?
+        .into_iter()
+        .next()
+    {
+        return Err(HtmlError::Layout(format!(
+            "renderer returned a malformed text map: one glyph expands to {} bytes of Unicode text",
+            issue.maximum_mapping_bytes
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "publisher")]
@@ -1494,6 +1582,7 @@ pub fn import_html(
         fixed_class: None,
         viewport: None,
         page_side: None,
+        generated: None,
         blocks,
     });
     publication.assets.insert(
@@ -1834,7 +1923,9 @@ mod tests {
         let source = r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:xlink="http://www.w3.org/1999/xlink"><head><link rel="stylesheet" href="styles/book.css"/></head><body><a id="frontis"/><svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="images/frontis.jpg"/></svg><p>Caption</p></body></html>"#;
         let fragment =
             prepare_xhtml_fragment(source, "OEBPS/front.xhtml", &AssetStore::default()).unwrap();
-        assert!(fragment.body.contains("<a id=\"frontis\"></a>"));
+        assert!(fragment.body.contains("<span id=\"frontis\""));
+        assert!(fragment.body.contains("display: block"));
+        assert!(fragment.body.contains("\u{200b}</span>"));
         assert!(
             fragment
                 .body
@@ -1869,6 +1960,71 @@ mod tests {
             ),
             "figure{background:url('OEBPS/images/paper.png')}"
         );
+    }
+
+    #[test]
+    fn merged_epub_document_links_become_internal_destinations() {
+        let fragment = r#"<nav><a href="OEBPS/chapter.xhtml#scene">Scene</a><a href="OEBPS/chapter.xhtml">Chapter</a><a href="https://www.gutenberg.org/">Project Gutenberg</a><img src="OEBPS/chapter.xhtml"/></nav>"#;
+        let rewritten = rewrite_merged_document_links(
+            fragment,
+            &[("OEBPS/chapter.xhtml".into(), "spine-chapter".into())],
+        )
+        .unwrap();
+
+        assert!(rewritten.contains("href=\"#section/spine-chapter/scene\""));
+        assert!(rewritten.contains("href=\"#item/spine-chapter\""));
+        assert!(rewritten.contains("href=\"https://www.gutenberg.org/\""));
+        assert!(rewritten.contains("src=\"OEBPS/chapter.xhtml\""));
+    }
+
+    #[cfg(feature = "publisher")]
+    #[test]
+    fn empty_epub_anchor_remains_a_pdf_link_destination() {
+        let source = r##"<html xmlns="http://www.w3.org/1999/xhtml"><body><a id="scene"/><p><a href="#scene">Return to the scene</a></p></body></html>"##;
+        let fragment = prepare_xhtml_fragment_for_layout(
+            source,
+            "OEBPS/chapter.xhtml",
+            &AssetStore::default(),
+            XhtmlImageFit {
+                max_width_px: 400,
+                max_height_px: 600,
+            },
+        )
+        .unwrap();
+        let rendered = FulgurLayoutEngine
+            .render(
+                &HtmlBundle {
+                    html: format!("<!doctype html><html><body>{}</body></html>", fragment.body),
+                    base: String::new(),
+                    profile: HtmlProfile::Epub,
+                    stylesheets: Vec::new(),
+                },
+                &AssetStore::default(),
+                &HtmlLayoutOptions {
+                    width_mm: 148.0,
+                    height_mm: 210.0,
+                    margin_top_mm: 15.0,
+                    margin_right_mm: 15.0,
+                    margin_bottom_mm: 15.0,
+                    margin_left_mm: 15.0,
+                    experimental_fixed_layout: false,
+                },
+            )
+            .unwrap();
+        let document = lopdf::Document::load_mem(&rendered.pdf).unwrap();
+        let links = document
+            .objects
+            .values()
+            .filter_map(|object| object.as_dict().ok())
+            .filter(|dictionary| {
+                dictionary
+                    .get(b"Subtype")
+                    .and_then(lopdf::Object::as_name)
+                    .is_ok_and(|name| name == b"Link")
+            })
+            .count();
+
+        assert_eq!(links, 1, "the internal link must not be discarded");
     }
 
     #[test]
@@ -1967,14 +2123,14 @@ mod tests {
         let paragraph = document.select(&paragraph).next().unwrap();
         assert_eq!(
             paragraph.text().collect::<String>(),
-            "“y dear fellow,” said Holmes."
+            "“Y dear fellow,” said Holmes."
         );
         assert_eq!(paragraph.attr("class"), Some("first pj-drop-cap-text"));
         assert!(fragment.body.contains("Following paragraph."));
     }
 
     #[test]
-    fn publisher_drop_cap_returns_long_paragraphs_to_full_measure() {
+    fn publisher_drop_cap_preserves_the_original_paragraph_and_capitalization() {
         let png = vec![
             0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x64, 0x08, 0x02, 0x00, 0x00,
@@ -2009,20 +2165,15 @@ mod tests {
             .select(&Selector::parse("p.pj-drop-cap-text").unwrap())
             .next()
             .unwrap_or_else(|| panic!("missing opening in {}", fragment.body));
-        let continuation = document
-            .select(&Selector::parse("p.pj-drop-cap-continuation").unwrap())
-            .next()
-            .unwrap_or_else(|| panic!("missing continuation in {}", fragment.body));
         assert!(
             opening
                 .text()
                 .collect::<String>()
-                .starts_with("o Sherlock Holmes")
+                .starts_with("O Sherlock Holmes")
         );
-        assert!(opening.text().collect::<String>().len() < words.len());
-        assert!(continuation.text().collect::<String>().starts_with("word"));
+        assert!(opening.text().collect::<String>().ends_with(&words));
         assert_eq!(opening.attr("id"), Some("opening"));
-        assert_eq!(continuation.attr("id"), None);
+        assert_eq!(document.select(&Selector::parse("p").unwrap()).count(), 1);
     }
 
     #[test]
@@ -2201,12 +2352,14 @@ mod tests {
     #[cfg(feature = "publisher")]
     #[test]
     fn selected_content_width_is_used_before_text_pagination() {
-        let text = std::iter::repeat_n("publisher text wraps to the selected trim", 500)
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = std::iter::repeat_n(
+            "<p>Publisher text wraps to the selected trim. Every short paragraph remains a valid pagination boundary.</p>",
+            120,
+        )
+        .collect::<String>();
         let bundle = HtmlBundle {
             html: format!(
-                "<html><head><style>p{{font-size:12pt;margin:0}}</style></head><body><section><p>{text}</p></section></body></html>"
+                "<html><head><style>p {{ font-size: 12pt; margin: 0; }}</style></head><body><section>{text}</section></body></html>"
             ),
             base: "book.xhtml".into(),
             profile: HtmlProfile::Epub,
@@ -2238,7 +2391,101 @@ mod tests {
             .unwrap()
             .get_pages()
             .len();
-        assert!(narrow_pages > wide_pages);
+        assert!(
+            narrow_pages > wide_pages,
+            "narrow content produced {narrow_pages} pages; wide content produced {wide_pages}"
+        );
+    }
+
+    #[cfg(feature = "publisher")]
+    #[test]
+    fn nested_paragraphs_use_the_remaining_page_strip() {
+        let middle = "Holmes considered the evidence before answering Watson. ".repeat(45);
+        let bundle = HtmlBundle {
+            html: format!(
+                "<html><head><style>body,section,h1,p{{margin:0}} h1{{height:120px}} p{{font-size:16px;line-height:20px}}</style></head><body><section><h1>Chapter</h1><p>BEGIN {middle} TAIL</p></section></body></html>"
+            ),
+            base: "book.xhtml".into(),
+            profile: HtmlProfile::Epub,
+            stylesheets: Vec::new(),
+        };
+        let rendered = FulgurLayoutEngine
+            .render(
+                &bundle,
+                &AssetStore::default(),
+                &HtmlLayoutOptions {
+                    width_mm: 100.0,
+                    height_mm: 100.0,
+                    margin_top_mm: 10.0,
+                    margin_right_mm: 10.0,
+                    margin_bottom_mm: 10.0,
+                    margin_left_mm: 10.0,
+                    experimental_fixed_layout: false,
+                },
+            )
+            .unwrap();
+        let document = lopdf::Document::load_mem(&rendered.pdf).unwrap();
+        let pages = document.get_pages();
+        let text_operations = |page_number| {
+            let page_id = pages[&page_number];
+            let content = document.get_page_content(page_id).unwrap();
+            lopdf::content::Content::decode(&content)
+                .unwrap()
+                .operations
+                .into_iter()
+                .filter(|operation| matches!(operation.operator.as_str(), "Tj" | "TJ"))
+                .count()
+        };
+
+        assert!(
+            pages.len() >= 3,
+            "the long nested paragraph should span several pages, got {}",
+            pages.len()
+        );
+        assert!(
+            text_operations(1) > 1,
+            "the first page should contain paragraph text below the heading"
+        );
+        assert!(
+            text_operations(2) > 0,
+            "the nested paragraph should continue on the following page"
+        );
+    }
+
+    #[cfg(feature = "publisher")]
+    #[test]
+    fn publisher_text_maps_remain_cluster_sized() {
+        let text =
+            "A renderer must map glyphs to their shaped text clusters, not the entire paragraph. "
+                .repeat(80);
+        let bundle = HtmlBundle {
+            html: format!("<html><body><p>{text}</p></body></html>"),
+            base: "book.xhtml".into(),
+            profile: HtmlProfile::Epub,
+            stylesheets: Vec::new(),
+        };
+        let rendered = FulgurLayoutEngine
+            .render(
+                &bundle,
+                &AssetStore::default(),
+                &HtmlLayoutOptions {
+                    width_mm: 148.0,
+                    height_mm: 210.0,
+                    margin_top_mm: 15.0,
+                    margin_right_mm: 15.0,
+                    margin_bottom_mm: 15.0,
+                    margin_left_mm: 15.0,
+                    experimental_fixed_layout: false,
+                },
+            )
+            .unwrap();
+        let document = lopdf::Document::load_mem(&rendered.pdf).unwrap();
+
+        assert!(
+            pdf_geometry::pathological_text_maps(&document)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(feature = "publisher")]

@@ -7,11 +7,16 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
-use pdf_units::{AffineTransform, Insets, Point, Rect, Size};
+use pdf_units::{AffineTransform, Insets, Rect, Size};
 use thiserror::Error;
+mod snapshot;
+mod text_map;
+pub use snapshot::{PdfSourceSnapshot, SourceFingerprint, SourceIdentity};
 
 #[derive(Debug, Error)]
 pub enum GeometryError {
+    #[error("PDF source I/O: {0}")]
+    Io(#[from] std::io::Error),
     #[error("PDF object error: {0}")]
     Pdf(#[from] lopdf::Error),
     #[error("page {page}: missing required MediaBox")]
@@ -34,9 +39,23 @@ pub enum GeometryError {
     InvalidUserUnit { page: usize },
     #[error("cyclic indirect PDF object reference")]
     CyclicReference,
+    #[error("font {font:?}: cannot safely inspect ToUnicode map: {reason}")]
+    InvalidTextMap { font: ObjectId, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, GeometryError>;
+
+/// A `ToUnicode` mapping this large is not a glyph or ligature mapping. It is
+/// almost certainly a producer bug that assigned a paragraph (or more) to one
+/// glyph. Such maps can make text extraction expand by orders of magnitude and
+/// have caused print consumers to exhaust memory while flattening a page.
+pub const MAX_REASONABLE_TOUNICODE_MAPPING_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathologicalTextMap {
+    pub font_id: ObjectId,
+    pub maximum_mapping_bytes: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxOrigin {
@@ -80,6 +99,36 @@ pub fn analyze_document(doc: &Document) -> Result<Vec<PageGeometry>> {
         .enumerate()
         .map(|(i, (_, id))| resolve_page_geometry(doc, id, i + 1))
         .collect()
+}
+
+/// Find malformed text maps that can turn a modest PDF page into megabytes of
+/// extracted text. The limit remains deliberately generous: normal glyphs,
+/// ligatures, emoji sequences, and shaped clusters are all far smaller.
+pub fn pathological_text_maps(doc: &Document) -> Result<Vec<PathologicalTextMap>> {
+    let mut issues = Vec::new();
+    for (&font_id, object) in &doc.objects {
+        let Ok(font) = object.as_dict() else {
+            continue;
+        };
+        let Ok(to_unicode) = font.get(b"ToUnicode") else {
+            continue;
+        };
+        let Ok(stream) = deref(doc, to_unicode)?.as_stream() else {
+            continue;
+        };
+        let data = text_map::decode(stream).map_err(|error| GeometryError::InvalidTextMap {
+            font: font_id,
+            reason: error.to_string(),
+        })?;
+        let maximum_mapping_bytes = text_map::maximum_mapping_bytes(&data);
+        if maximum_mapping_bytes > MAX_REASONABLE_TOUNICODE_MAPPING_BYTES {
+            issues.push(PathologicalTextMap {
+                font_id,
+                maximum_mapping_bytes,
+            });
+        }
+    }
+    Ok(issues)
 }
 
 pub fn resolve_page_geometry(
@@ -299,13 +348,13 @@ fn normalization_transform(media: Rect, rotation: i64, unit: f64) -> AffineTrans
     let h = media.height().points() * unit;
     let base = AffineTransform::translate(-media.min.x.points(), -media.min.y.points())
         .then(AffineTransform::scale(unit, unit));
-    let rotate = match rotation {
-        0 => AffineTransform::IDENTITY,
-        90 => AffineTransform::new(0.0, 1.0, -1.0, 0.0, h, 0.0),
-        180 => AffineTransform::new(-1.0, 0.0, 0.0, -1.0, w, h),
-        270 => AffineTransform::new(0.0, -1.0, 1.0, 0.0, 0.0, w),
-        _ => unreachable!(),
-    };
+    let rotate = AffineTransform::quarter_turn_clockwise(
+        (rotation / 90) as u8,
+        Size::new(
+            pdf_units::Length::from_points(w),
+            pdf_units::Length::from_points(h),
+        ),
+    );
     base.then(rotate)
 }
 
@@ -321,13 +370,8 @@ pub fn create_page_form<S: BuildHasher>(
     dict.set("Type", Object::Name(b"XObject".to_vec()));
     dict.set("Subtype", Object::Name(b"Form".to_vec()));
     dict.set("FormType", Object::Integer(1));
-    dict.set(
-        "BBox",
-        rect_object(Rect::from_origin_size(
-            Point::default(),
-            geometry.normalized_size,
-        )),
-    );
+    // Form BBox is in form/source coordinates, before Matrix is applied.
+    dict.set("BBox", rect_object(geometry.media_box));
     let m = geometry.source_to_normalized;
     dict.set(
         "Matrix",
@@ -475,8 +519,8 @@ pub fn make_media_box_explicit_finish(doc: &mut Document) -> Result<()> {
 mod tests {
     use super::*;
     use approx::assert_abs_diff_eq;
-    use lopdf::dictionary;
-    use pdf_units::Length;
+    use lopdf::{content::Content, dictionary};
+    use pdf_units::{Length, Point};
 
     fn page_doc(page: Dictionary, parent: Dictionary) -> (Document, ObjectId) {
         let mut d = Document::with_version("1.7");
@@ -596,5 +640,78 @@ mod tests {
         let stream = output.get_object(form).unwrap().as_stream().unwrap();
         assert!(stream.dict.get(b"Resources").is_ok());
         assert!(stream.dict.get(b"Group").is_ok());
+    }
+
+    #[test]
+    fn page_form_preserves_text_and_graphics_state() {
+        let content = Content {
+            operations: vec![
+                lopdf::content::Operation::new("q", vec![]),
+                lopdf::content::Operation::new("BT", vec![]),
+                lopdf::content::Operation::new("g", vec![0.5.into()]),
+                lopdf::content::Operation::new(
+                    "Tj",
+                    vec![Object::string_literal("do not mirror live text")],
+                ),
+                lopdf::content::Operation::new("ET", vec![]),
+                lopdf::content::Operation::new("Do", vec![Object::Name(b"Artwork".to_vec())]),
+                lopdf::content::Operation::new("Q", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let (mut source, id) = page_doc(
+            dictionary! {"Type"=>"Page"},
+            dictionary! {"MediaBox"=>box_array([0,0,100,100])},
+        );
+        let content_id = source.add_object(Stream::new(Dictionary::new(), content));
+        source
+            .get_dictionary_mut(id)
+            .unwrap()
+            .set("Contents", content_id);
+        let geometry = resolve_page_geometry(&source, id, 1).unwrap();
+        let mut output = Document::with_version("1.7");
+        let form = create_page_form(&mut output, &source, &geometry, &mut HashMap::new()).unwrap();
+        let stream = output.get_object(form).unwrap().as_stream().unwrap();
+        let operators: Vec<_> = Content::decode(&stream.content)
+            .unwrap()
+            .operations
+            .into_iter()
+            .map(|operation| operation.operator)
+            .collect();
+        assert_eq!(operators, ["q", "BT", "g", "Tj", "ET", "Do", "Q"]);
+    }
+
+    #[test]
+    fn detects_paragraph_sized_tounicode_glyph_mappings() {
+        let mut document = Document::with_version("1.7");
+        let oversized = "0041".repeat(MAX_REASONABLE_TOUNICODE_MAPPING_BYTES / 2 + 1);
+        let cmap = format!("1 beginbfchar\n<0001> <{oversized}>\nendbfchar\n");
+        let cmap_id = document.add_object(Stream::new(Dictionary::new(), cmap.into_bytes()));
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "ToUnicode" => cmap_id,
+        });
+        assert_eq!(
+            pathological_text_maps(&document).unwrap(),
+            [PathologicalTextMap {
+                font_id,
+                maximum_mapping_bytes: MAX_REASONABLE_TOUNICODE_MAPPING_BYTES + 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn accepts_normal_glyph_and_ligature_text_mappings() {
+        let mut document = Document::with_version("1.7");
+        let cmap = b"2 beginbfchar\n<0001> <0041>\n<0002> <00660069>\nendbfchar\n";
+        let cmap_id = document.add_object(Stream::new(Dictionary::new(), cmap.to_vec()));
+        document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "ToUnicode" => cmap_id,
+        });
+        assert!(pathological_text_maps(&document).unwrap().is_empty());
     }
 }

@@ -7,14 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pj_document::{
-    AnchorPlacement, Block, Diagnostic, FixedLayoutClass, GeneratedContent, Inline, InsertionPoint,
-    LayoutIntent, PageLabel, PageSide, Publication, PublicationEdit, PublicationEditPlan, Severity,
-    StructureId, StyleMode,
+    AnchorPlacement, Block, Diagnostic, FixedLayoutClass, GeneratedContent, Inline, LayoutIntent,
+    PageLabel, PageSide, Publication, PublicationEditPlan, ResolvedPublicationEdits, Severity,
+    StructureId, StyleMode, resolve_publication_edits,
 };
 use pj_html::{
     FulgurLayoutEngine, HtmlBundle, HtmlLayoutEngine, HtmlLayoutOptions, HtmlProfile,
-    XhtmlImageFit, prepare_xhtml_fragment_for_layout, xhtml_image_references,
-    xhtml_stylesheet_references,
+    XhtmlImageFit, prepare_xhtml_fragment_for_layout, rewrite_merged_document_links,
+    xhtml_image_references, xhtml_stylesheet_references,
 };
 use scraper::{Html, Selector};
 
@@ -26,6 +26,7 @@ use crate::{
 /// Complete request shared by CLI, GUI, and worker handlers.
 #[derive(Debug, Clone)]
 pub struct TypesetRequest {
+    pub authorization: pj_document::OutputAuthorization,
     pub revision: u64,
     pub publication: Arc<Publication>,
     pub edits: Arc<PublicationEditPlan>,
@@ -38,6 +39,7 @@ pub struct TypesetRequest {
 /// Backend-neutral result including preflight information.
 #[derive(Debug, Clone)]
 pub struct TypesetOutput {
+    pub fallback_findings: Vec<pj_document::FallbackFinding>,
     pub revision: u64,
     pub pdf: Vec<u8>,
     pub outline: Vec<OutlineEntry>,
@@ -49,27 +51,56 @@ pub struct TypesetOutput {
 }
 
 pub fn typeset_publication(request: &TypesetRequest) -> Result<TypesetOutput, TypesetError> {
-    let reconciled_edits = request.edits.reconciled_for(&request.publication);
-    let effective_publication = Arc::new(apply_publication_edits(
-        &request.publication,
-        &reconciled_edits,
-    ));
-    let mut effective_overrides = request.overrides.clone();
-    apply_section_edits(
-        &request.publication,
-        &reconciled_edits,
-        &mut effective_overrides,
-    );
-    let effective = TypesetRequest {
+    let resolved = resolve_request(request)?;
+    let effective = effective_request(request, &resolved);
+    typeset_effective_publication(&effective, &resolved)
+}
+
+fn resolve_request(request: &TypesetRequest) -> Result<ResolvedPublicationEdits, TypesetError> {
+    let mut edits = (*request.edits).clone();
+    for (id, section) in &request.overrides {
+        let target = StructureId::new(id);
+        if section.hidden {
+            edits.push(pj_document::PublicationEdit::SetIncluded {
+                target: target.clone(),
+                included: false,
+            });
+        }
+        if let Some(value) = section.page_start {
+            edits.push(pj_document::PublicationEdit::SetPageStart {
+                target,
+                value: Some(value),
+            });
+        }
+    }
+    let resolved = resolve_publication_edits(&request.publication, &edits);
+    if !resolved.findings.is_empty() {
+        return Err(TypesetError::Unsupported(
+            resolved
+                .findings
+                .iter()
+                .map(|finding| finding.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn effective_request(
+    request: &TypesetRequest,
+    resolved: &ResolvedPublicationEdits,
+) -> TypesetRequest {
+    TypesetRequest {
+        authorization: request.authorization.clone(),
         revision: request.revision,
-        publication: effective_publication,
+        publication: Arc::new(resolved.publication.clone()),
         edits: Arc::new(PublicationEditPlan::default()),
         style_mode: request.style_mode,
         config: request.config.clone(),
-        overrides: effective_overrides,
+        overrides: HashMap::new(),
         experimental_fixed_layout: request.experimental_fixed_layout,
-    };
-    typeset_effective_publication(&effective)
+    }
 }
 
 /// Render a small source-local proof around one structure node. This is not a
@@ -81,35 +112,67 @@ pub fn typeset_publication_focus(
     focus: &StructureId,
     neighboring_items: usize,
 ) -> Result<TypesetOutput, TypesetError> {
-    let index = request
+    let resolved = resolve_request(request)?;
+    let mut effective = effective_request(request, &resolved);
+    let index = effective
         .publication
         .reading_order_index_for_structure(focus)
-        .ok_or_else(|| TypesetError::Unsupported(format!("unknown structure node {focus}")))?;
+        .ok_or_else(|| {
+            TypesetError::Unsupported(format!("unknown or excluded structure node {focus}"))
+        })?;
     let start = index.saturating_sub(neighboring_items);
-    let end = (index + neighboring_items + 1).min(request.publication.reading_order.len());
-    let mut publication = (*request.publication).clone();
+    let end = (index + neighboring_items + 1).min(effective.publication.reading_order.len());
+    let publication = Arc::make_mut(&mut effective.publication);
     publication.reading_order = publication.reading_order[start..end].to_vec();
     publication.navigation.clear();
-    for item in &mut publication.reading_order {
-        item.page_start = None;
-        item.page_side = None;
-    }
-    let mut config = request.config.clone();
-    config.doc_title.clear();
-    config.doc_author.clear();
-    config.generate_toc = false;
-    typeset_effective_publication(&TypesetRequest {
-        revision: request.revision,
-        publication: Arc::new(publication),
-        edits: Arc::new(PublicationEditPlan::default()),
-        style_mode: request.style_mode,
-        config,
-        overrides: HashMap::new(),
-        experimental_fixed_layout: request.experimental_fixed_layout,
-    })
+    effective.config.doc_title.clear();
+    effective.config.doc_author.clear();
+    effective.config.generate_toc = false;
+    effective.authorization.production = false;
+    typeset_effective_publication(&effective, &resolved)
 }
 
-fn typeset_effective_publication(request: &TypesetRequest) -> Result<TypesetOutput, TypesetError> {
+fn typeset_effective_publication(
+    request: &TypesetRequest,
+    resolved: &ResolvedPublicationEdits,
+) -> Result<TypesetOutput, TypesetError> {
+    let (width, height) = request
+        .config
+        .page_size
+        .dimensions_with_orientation(request.config.orientation);
+    let margins = [
+        request.config.margin_top_mm,
+        request.config.margin_bottom_mm,
+        request.config.margin_inner_mm,
+        request.config.margin_outer_mm,
+    ];
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || margins
+            .iter()
+            .any(|margin| !margin.is_finite() || *margin < 0.0)
+        || margins[0] + margins[1] >= height
+        || margins[2] + margins[3] >= width
+    {
+        return Err(TypesetError::Unsupported(
+            "Invalid production page geometry: margins must leave a positive finite content area"
+                .into(),
+        ));
+    }
+    if request.authorization.production
+        && request
+            .publication
+            .diagnostics
+            .iter()
+            .any(|finding| finding.severity == Severity::Error)
+    {
+        return Err(TypesetError::Unsupported(
+            "Source preflight errors cannot be waived by presentation approval".into(),
+        ));
+    }
+    let mut fallback_findings = Vec::new();
     let has_fixed = request
         .publication
         .reading_order
@@ -134,12 +197,20 @@ fn typeset_effective_publication(request: &TypesetRequest) -> Result<TypesetOutp
             .publication
             .reading_order
             .iter()
-            .any(|item| item.media_type == "application/x-pj-contents")
+            .any(|item| matches!(item.generated, Some(GeneratedContent::Contents(_))))
         {
-            let (pdf, anchors) = render_publisher_converged(request, &prepared.outline)?;
+            let (pdf, anchors) = render_publisher_converged(
+                request,
+                &prepared.outline,
+                resolved,
+                &mut fallback_findings,
+            )?;
             (pdf, Some(anchors))
         } else {
-            (render_publisher(request)?, None)
+            (
+                render_publisher(request, resolved, &mut fallback_findings)?,
+                None,
+            )
         }
     } else if has_fixed {
         return Err(TypesetError::Unsupported(
@@ -156,7 +227,21 @@ fn typeset_effective_publication(request: &TypesetRequest) -> Result<TypesetOutp
     augment_item_anchors(&request.publication, &mut anchors);
     let mut diagnostics = request.publication.diagnostics.clone();
     diagnostics.extend(print_preflight(request));
+    for finding in &fallback_findings {
+        diagnostics.push(Diagnostic::warning(
+            if request.authorization.accepts(finding) {
+                "publisher-fallback-approved"
+            } else {
+                "publisher-fallback-needs-approval"
+            },
+            format!(
+                "{}: {} ({})",
+                finding.id, finding.presentation.message, finding.presentation.construct
+            ),
+        ));
+    }
     Ok(TypesetOutput {
+        fallback_findings,
         revision: request.revision,
         pdf,
         outline: prepared.outline,
@@ -205,17 +290,23 @@ fn normalized_outline_title(title: &str) -> String {
 
 fn augment_item_anchors(publication: &Publication, anchors: &mut Vec<AnchorPlacement>) {
     for item in &publication.reading_order {
-        if anchors.iter().any(|anchor| anchor.id.0 == item.id) {
+        if anchors
+            .iter()
+            .any(|anchor| anchor.id == item.structure_id())
+        {
             continue;
         }
         let Some(heading_id) = first_heading_id(&item.blocks) else {
             continue;
         };
-        let Some(heading) = anchors.iter().find(|anchor| anchor.id.0 == heading_id) else {
+        let Some(heading) = anchors
+            .iter()
+            .find(|anchor| anchor.id == StructureId::section(&item.id, heading_id))
+        else {
             continue;
         };
         anchors.push(AnchorPlacement {
-            id: StructureId::new(item.id.clone()),
+            id: item.structure_id(),
             physical_page: heading.physical_page,
             page_label: heading.page_label.clone(),
         });
@@ -245,231 +336,6 @@ fn first_heading_id(blocks: &[Block]) -> Option<&str> {
         }
     }
     None
-}
-
-fn apply_publication_edits(publication: &Publication, edits: &PublicationEditPlan) -> Publication {
-    let mut publication = publication.clone();
-    let original_ids: Vec<_> = publication
-        .reading_order
-        .iter()
-        .map(|item| StructureId::new(item.id.clone()))
-        .collect();
-    let mut excluded = BTreeSet::new();
-    let mut generated = Vec::<(usize, pj_document::ContentItem)>::new();
-    for operation in &edits.operations {
-        match operation {
-            PublicationEdit::SetIncluded { target, included } if original_ids.contains(target) => {
-                if *included {
-                    excluded.remove(target);
-                } else {
-                    excluded.insert(target.clone());
-                }
-            }
-            PublicationEdit::Insert { id, point, content } => {
-                generated.push((
-                    insertion_index(point, &original_ids),
-                    generated_item(id, content, &publication),
-                ));
-            }
-            PublicationEdit::ReplaceRange { id, range, content } => {
-                let start = original_ids
-                    .iter()
-                    .position(|candidate| candidate == &range.start);
-                let end = original_ids
-                    .iter()
-                    .position(|candidate| candidate == &range.end);
-                if let (Some(start), Some(end)) = (start, end) {
-                    for target in &original_ids[start.min(end)..=start.max(end)] {
-                        excluded.insert(target.clone());
-                    }
-                    generated.push((start.min(end), generated_item(id, content, &publication)));
-                }
-            }
-            PublicationEdit::SetIncluded { .. }
-            | PublicationEdit::SetPageStart { .. }
-            | PublicationEdit::SetTitle { .. }
-            | PublicationEdit::SetLevel { .. } => {}
-        }
-    }
-    publication
-        .reading_order
-        .retain(|item| !excluded.contains(&StructureId::new(item.id.clone())));
-    generated.sort_by_key(|(index, _)| *index);
-    for (offset, (original_index, item)) in generated.into_iter().enumerate() {
-        let preceding_excluded = original_ids[..original_index.min(original_ids.len())]
-            .iter()
-            .filter(|id| excluded.contains(*id))
-            .count();
-        let index = original_index
-            .saturating_sub(preceding_excluded)
-            .saturating_add(offset)
-            .min(publication.reading_order.len());
-        publication.reading_order.insert(index, item);
-    }
-    for item in &mut publication.reading_order {
-        let item_id = StructureId::new(item.id.clone());
-        if let Some(value) = edits.page_start(&item_id) {
-            item.page_start = value;
-        }
-        if let Some(title) = edits.title_override(&item_id) {
-            item.title = Some(title.to_owned());
-        }
-        apply_block_edits(&mut item.blocks, edits);
-    }
-    publication
-}
-
-fn insertion_index(point: &InsertionPoint, ids: &[StructureId]) -> usize {
-    match point {
-        InsertionPoint::Beginning => 0,
-        InsertionPoint::End => ids.len(),
-        InsertionPoint::Before { target } => ids
-            .iter()
-            .position(|candidate| candidate == target)
-            .unwrap_or(ids.len()),
-        InsertionPoint::After { target } => ids
-            .iter()
-            .position(|candidate| candidate == target)
-            .map_or(ids.len(), |index| index + 1),
-    }
-}
-
-fn generated_item(
-    id: &StructureId,
-    content: &GeneratedContent,
-    publication: &Publication,
-) -> pj_document::ContentItem {
-    let (media_type, title, page_start, blocks) = match content {
-        GeneratedContent::Contents(options) => (
-            "application/x-pj-contents",
-            Some(options.title.clone()),
-            Some(pj_document::PageStart::Next),
-            vec![Block::Code {
-                language: Some("pj-contents-depth".into()),
-                text: options.depth.to_string(),
-            }],
-        ),
-        GeneratedContent::TitlePage(options) => {
-            let title = options
-                .title
-                .clone()
-                .or_else(|| publication.metadata.title.clone())
-                .unwrap_or_else(|| "Untitled".into());
-            let creators = if options.creators.is_empty() {
-                publication.metadata.creators.clone()
-            } else {
-                options.creators.clone()
-            };
-            let mut blocks = vec![Block::Heading {
-                id: format!("{}-title", id.0),
-                level: 1,
-                content: vec![Inline::Text(title.clone())],
-                page_start: None,
-            }];
-            if !creators.is_empty() {
-                blocks.push(Block::Paragraph {
-                    content: vec![Inline::Text(creators.join(", "))],
-                });
-            }
-            ("application/x-pj-title-page", Some(title), None, blocks)
-        }
-        GeneratedContent::IntentionalBlank => (
-            "application/x-pj-blank",
-            Some("Intentional blank".into()),
-            Some(pj_document::PageStart::Next),
-            Vec::new(),
-        ),
-        GeneratedContent::PageBreak(start) => (
-            "application/x-pj-page-break",
-            Some("Page break".into()),
-            Some(*start),
-            Vec::new(),
-        ),
-    };
-    pj_document::ContentItem {
-        id: id.0.clone(),
-        title,
-        href: format!("pj-generated:{}", id.0),
-        media_type: media_type.into(),
-        layout: LayoutIntent::Reflowable,
-        page_start,
-        fixed_class: None,
-        viewport: None,
-        page_side: None,
-        blocks,
-    }
-}
-
-fn apply_block_edits(blocks: &mut Vec<Block>, edits: &PublicationEditPlan) {
-    blocks.retain(|block| match block {
-        Block::Heading { id, .. } => edits.included(&StructureId::new(id.clone())),
-        _ => true,
-    });
-    for block in blocks {
-        match block {
-            Block::Heading {
-                id,
-                level,
-                content,
-                page_start,
-            } => {
-                let id = StructureId::new(id.clone());
-                if let Some(value) = edits.page_start(&id) {
-                    *page_start = value;
-                }
-                *level = edits.level(&id, *level);
-                let fallback = plain_text(content);
-                let title = edits.title(&id, &fallback);
-                if title != fallback {
-                    *content = vec![Inline::Text(title.to_owned())];
-                }
-            }
-            Block::Quote { blocks } => apply_block_edits(blocks, edits),
-            Block::List { items, .. } => {
-                for blocks in items {
-                    apply_block_edits(blocks, edits);
-                }
-            }
-            Block::Paragraph { .. }
-            | Block::Code { .. }
-            | Block::Table { .. }
-            | Block::ThematicBreak => {}
-        }
-    }
-}
-
-fn apply_section_edits(
-    publication: &Publication,
-    edits: &PublicationEditPlan,
-    overrides: &mut HashMap<String, SectionOverride>,
-) {
-    let ordered: Vec<_> = publication
-        .structure()
-        .into_iter()
-        .map(|node| node.id)
-        .collect();
-    for operation in &edits.operations {
-        match operation {
-            PublicationEdit::SetIncluded { target, included } => {
-                overrides.entry(target.0.clone()).or_default().hidden = !included;
-            }
-            PublicationEdit::SetPageStart { target, value } => {
-                overrides.entry(target.0.clone()).or_default().page_start = *value;
-            }
-            PublicationEdit::ReplaceRange { range, .. } => {
-                let start = ordered.iter().position(|id| id == &range.start);
-                let end = ordered.iter().position(|id| id == &range.end);
-                if let (Some(start), Some(end)) = (start, end) {
-                    for id in &ordered[start.min(end)..=start.max(end)] {
-                        overrides.entry(id.0.clone()).or_default().hidden = true;
-                    }
-                }
-            }
-            PublicationEdit::SetTitle { .. }
-            | PublicationEdit::SetLevel { .. }
-            | PublicationEdit::Insert { .. } => {}
-        }
-    }
 }
 
 fn print_preflight(request: &TypesetRequest) -> Vec<Diagnostic> {
@@ -532,32 +398,21 @@ fn semantic_prepared(publication: &Publication) -> PreparedDocument {
         if let Some(start) = item.page_start {
             render_page_start(start, &mut body);
         }
-        if item.media_type == "application/x-pj-contents" {
-            let depth = item
-                .blocks
-                .iter()
-                .find_map(|block| match block {
-                    Block::Code { language, text }
-                        if language.as_deref() == Some("pj-contents-depth") =>
-                    {
-                        text.parse::<u8>().ok()
-                    }
-                    _ => None,
-                })
-                .unwrap_or(3);
+        if let Some(GeneratedContent::Contents(options)) = &item.generated {
+            let depth = options.depth;
             let title = item.title.as_deref().unwrap_or("Contents");
             let _ = writeln!(
                 body,
-                "#outline(title: [{}], depth: {depth})\n",
+                "#outline(title: [{}], depth: {depth})\n#pagebreak(weak: true)\n",
                 crate::markup::escape_inline(title)
             );
             continue;
         }
-        if item.media_type == "application/x-pj-blank" {
-            body.push_str("#pagebreak()\n#pagebreak()\n");
+        if matches!(item.generated, Some(GeneratedContent::IntentionalBlank)) {
+            body.push_str("#box(width: 0pt, height: 0pt)\n#pagebreak(weak: true)\n");
             continue;
         }
-        if item.media_type == "application/x-pj-page-break" {
+        if matches!(item.generated, Some(GeneratedContent::PageBreak(_))) {
             continue;
         }
         if let Some(title) = &item.title
@@ -567,7 +422,7 @@ fn semantic_prepared(publication: &Publication) -> PreparedDocument {
                 .any(|block| matches!(block, Block::Heading { .. }))
         {
             outline.push(OutlineEntry {
-                id: item.id.clone(),
+                id: item.structure_id().0,
                 level: 1,
                 title: title.clone(),
                 offset: body.len(),
@@ -575,7 +430,10 @@ fn semantic_prepared(publication: &Publication) -> PreparedDocument {
             let _ = writeln!(body, "= {}\n", crate::markup::escape_inline(title));
         }
         for block in &item.blocks {
-            render_block(block, &mut body, &mut outline);
+            render_block(block, &item.id, &mut body, &mut outline);
+        }
+        if matches!(item.generated, Some(GeneratedContent::TitlePage(_))) {
+            body.push_str("#pagebreak(weak: true)\n");
         }
     }
     let assets = publication
@@ -605,7 +463,12 @@ fn render_page_start(start: pj_document::PageStart, body: &mut String) {
     }
 }
 
-fn render_block(block: &Block, body: &mut String, outline: &mut Vec<OutlineEntry>) {
+fn render_block(
+    block: &Block,
+    source_id: &str,
+    body: &mut String,
+    outline: &mut Vec<OutlineEntry>,
+) {
     match block {
         Block::Heading {
             id,
@@ -617,7 +480,7 @@ fn render_block(block: &Block, body: &mut String, outline: &mut Vec<OutlineEntry
                 render_page_start(*start, body);
             }
             outline.push(OutlineEntry {
-                id: id.clone(),
+                id: StructureId::section(source_id, id).0,
                 level: *level,
                 title: plain_text(content),
                 offset: body.len(),
@@ -639,7 +502,7 @@ fn render_block(block: &Block, body: &mut String, outline: &mut Vec<OutlineEntry
         Block::Quote { blocks } => {
             body.push_str("#quote(block: true)[\n");
             for block in blocks {
-                render_block(block, body, outline);
+                render_block(block, source_id, body, outline);
             }
             body.push_str("]\n");
         }
@@ -647,7 +510,7 @@ fn render_block(block: &Block, body: &mut String, outline: &mut Vec<OutlineEntry
             for item in items {
                 body.push_str(if *ordered { "+ " } else { "- " });
                 for block in item {
-                    render_block(block, body, outline);
+                    render_block(block, source_id, body, outline);
                 }
             }
             body.push('\n');
@@ -719,18 +582,24 @@ fn escape_string(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn render_publisher(request: &TypesetRequest) -> Result<Vec<u8>, TypesetError> {
-    render_publisher_with_labels(request, None)
+fn render_publisher(
+    request: &TypesetRequest,
+    resolved: &ResolvedPublicationEdits,
+    findings: &mut Vec<pj_document::FallbackFinding>,
+) -> Result<Vec<u8>, TypesetError> {
+    render_publisher_with_labels(request, None, resolved, findings)
 }
 
 fn render_publisher_converged(
     request: &TypesetRequest,
     outline: &[OutlineEntry],
+    resolved: &ResolvedPublicationEdits,
+    findings: &mut Vec<pj_document::FallbackFinding>,
 ) -> Result<(Vec<u8>, Vec<AnchorPlacement>), TypesetError> {
     let mut labels = HashMap::<String, usize>::new();
     let mut last_pdf = Vec::new();
     for _ in 0..4 {
-        let pdf = render_publisher_with_labels(request, Some(&labels))?;
+        let pdf = render_publisher_with_labels(request, Some(&labels), resolved, findings)?;
         let document = lopdf::Document::load_mem(&pdf)
             .map_err(|error| TypesetError::Pdf(error.to_string()))?;
         let anchors = resolve_outline_anchors(&document, outline);
@@ -758,6 +627,8 @@ fn render_publisher_converged(
 fn render_publisher_with_labels(
     request: &TypesetRequest,
     page_numbers: Option<&HashMap<String, usize>>,
+    resolved: &ResolvedPublicationEdits,
+    findings: &mut Vec<pj_document::FallbackFinding>,
 ) -> Result<Vec<u8>, TypesetError> {
     for item in &request.publication.reading_order {
         match item.fixed_class {
@@ -785,7 +656,7 @@ fn render_publisher_with_labels(
         (page_width_mm - request.config.margin_inner_mm - request.config.margin_outer_mm).max(1.0);
     // Reserve 40% of the content height for a figure's surrounding flow,
     // publisher-supplied margins, and caption. The raster itself is fitted
-    // explicitly because Fulgur 0.6 can discard a replaced element whose CSS
+    // explicitly because the pinned renderer can discard a replaced element whose CSS
     // box exceeds the remaining page width/height.
     let content_height_mm =
         (page_height_mm - request.config.margin_top_mm - request.config.margin_bottom_mm).max(1.0);
@@ -797,6 +668,18 @@ fn render_publisher_with_labels(
 
     let mut styles = String::new();
     let mut stylesheet_refs = BTreeSet::new();
+    let merged_document_targets: Vec<_> = request
+        .publication
+        .reading_order
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.media_type.as_str(),
+                "application/xhtml+xml" | "text/html"
+            )
+        })
+        .map(|item| (item.href.clone(), item.id.clone()))
+        .collect();
     for level in 1..=6_u8 {
         if let Some(value) = request
             .config
@@ -807,28 +690,18 @@ fn render_publisher_with_labels(
             let _ = writeln!(styles, "h{level} {{ break-before: {value}; }}");
         }
     }
-    for (id, section) in &request.overrides {
-        let selector = css_id(id);
-        if section.hidden {
-            let _ = writeln!(styles, "#{selector} {{ display: none !important; }}");
-        }
-        if let Some(start) = section.page_start {
-            let value = start.css_break_before().unwrap_or("auto");
-            let _ = writeln!(
-                styles,
-                "#{selector} {{ break-before: {value} !important; }}"
-            );
-        }
-    }
     let mut body = String::new();
+    let mut fallbacks = Vec::new();
     for item in &request.publication.reading_order {
         let mut references_resolved = false;
-        let mut fragment = if item.media_type == "application/x-pj-contents" {
+        let mut fragment = if matches!(item.generated, Some(GeneratedContent::Contents(_))) {
             publisher_contents(&request.publication, item, page_numbers)
-        } else if item.media_type == "application/x-pj-blank"
-            || item.media_type == "application/x-pj-page-break"
+        } else if matches!(item.generated, Some(GeneratedContent::IntentionalBlank))
+            || matches!(item.generated, Some(GeneratedContent::PageBreak(_)))
         {
             String::new()
+        } else if let Some(GeneratedContent::TitlePage(options)) = &item.generated {
+            generated_title_html(item, options, &request.publication)
         } else if item.layout == LayoutIntent::Fixed
             && item.fixed_class == Some(FixedLayoutClass::StableFacsimile)
             && let Some(reference) = stable_facsimile_reference(item, &request.publication)
@@ -867,7 +740,8 @@ fn render_publisher_with_labels(
                     )
                     .map_err(|error| TypesetError::Publisher(error.to_string()))?;
                     references_resolved = true;
-                    prepared.body
+                    rewrite_merged_document_links(&prepared.body, &merged_document_targets)
+                        .map_err(|error| TypesetError::Publisher(error.to_string()))?
                 } else {
                     let body_selector = Selector::parse("body").expect("static selector");
                     document
@@ -877,12 +751,21 @@ fn render_publisher_with_labels(
                 }
             }
         };
+        if let Some(sections) = resolved.sections.get(&item.id) {
+            fragment = pj_html::apply_resolved_sections(&fragment, &item.id, sections)
+                .map_err(|error| TypesetError::Publisher(error.to_string()))?;
+        }
+        fallbacks.extend(pj_html::presentation_fallbacks(
+            &fragment,
+            &item.href,
+            &request.publication.assets,
+        ));
         if let Some(title) = &item.title
             && !item
                 .blocks
                 .iter()
                 .any(|block| matches!(block, Block::Heading { .. }))
-            && !item.media_type.starts_with("application/x-pj-")
+            && item.generated.is_none()
         {
             fragment = format!(
                 "<h1 id=\"{}\" class=\"pj-structure-anchor\">{}</h1>{fragment}",
@@ -907,10 +790,12 @@ fn render_publisher_with_labels(
         );
         let class = if item.layout == LayoutIntent::Fixed {
             "pj-spine pj-fixed"
-        } else if item.media_type == "application/x-pj-blank" {
+        } else if matches!(item.generated, Some(GeneratedContent::IntentionalBlank)) {
             "pj-spine pj-blank"
-        } else if item.media_type == "application/x-pj-contents" {
+        } else if matches!(item.generated, Some(GeneratedContent::Contents(_))) {
             "pj-spine pj-generated-contents"
+        } else if matches!(item.generated, Some(GeneratedContent::TitlePage(_))) {
+            "pj-spine pj-title-page"
         } else {
             "pj-spine"
         };
@@ -935,7 +820,7 @@ fn render_publisher_with_labels(
         let _ = write!(
             body,
             "<section id=\"{}\" class=\"{class}\" style=\"break-before:{start}{fixed_height}\">{}</section>",
-            html_escape(&item.id),
+            html_escape(&item.structure_id().0),
             fragment
         );
     }
@@ -950,7 +835,7 @@ fn render_publisher_with_labels(
     let author = html_escape(&request.publication.metadata.creators.join(", "));
     let compatibility_styles = pj_html::PUBLISHER_COMPATIBILITY_CSS;
     let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title><meta name=\"author\" content=\"{author}\"><style>{styles}\n{compatibility_styles}\nbody{{margin:0!important;padding:0!important;width:auto!important}} .pj-spine figure,.pj-spine [role=figure]{{width:auto!important;max-width:100%!important;page-break-inside:avoid!important}} .pj-fixed{{break-after:page}} .pj-blank{{height:100vh;break-after:page}} .pj-structure-anchor{{font-size:0;line-height:0;height:0;margin:0;padding:0;overflow:hidden;color:transparent}} .pj-generated-contents ol{{list-style:none;padding:0}} .pj-generated-contents li{{display:flex;gap:1em}} .pj-generated-contents a{{flex:1}}</style></head><body>{body}</body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title><meta name=\"author\" content=\"{author}\"><style>{styles}\n{compatibility_styles}\nbody{{margin:0!important;padding:0!important;width:auto!important}} .pj-spine figure,.pj-spine [role=figure]{{width:auto!important;max-width:100%!important;page-break-inside:avoid!important}} .pj-fixed,.pj-title-page,.pj-generated-contents{{break-after:page}} .pj-blank{{height:100vh;break-after:page}} .pj-structure-anchor{{font-size:0;line-height:0;height:0;margin:0;padding:0;overflow:hidden;color:transparent}} .pj-generated-contents ol{{list-style:none;padding:0}} .pj-generated-contents li{{display:flex;gap:1em}} .pj-generated-contents a{{flex:1}}</style></head><body>{body}</body></html>"
     );
     let bundle = HtmlBundle {
         html,
@@ -958,6 +843,37 @@ fn render_publisher_with_labels(
         profile: HtmlProfile::Epub,
         stylesheets: stylesheet_refs.into_iter().collect(),
     };
+    let settings = serde_json::to_vec(&(
+        &request.config,
+        &resolved.edits,
+        request.experimental_fixed_layout,
+    ))
+    .map_err(|error| TypesetError::Publisher(error.to_string()))?;
+    *findings = fallbacks
+        .into_iter()
+        .map(|fallback| {
+            pj_document::FallbackFinding::bind(
+                &resolved.source_fingerprint,
+                &settings,
+                "fulgur-0.40.0/print-junk-patch-1",
+                fallback,
+            )
+        })
+        .collect();
+    let unapproved = findings
+        .iter()
+        .filter(|finding| !request.authorization.accepts(finding))
+        .collect::<Vec<_>>();
+    if request.authorization.production && !unapproved.is_empty() {
+        return Err(TypesetError::Unsupported(format!(
+            "Publisher production output requires explicit acceptance of these presentation findings:\n{}",
+            unapproved
+                .iter()
+                .map(|finding| format!("{}: {}", finding.id, finding.presentation.message))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )));
+    }
     FulgurLayoutEngine
         .render(
             &bundle,
@@ -981,6 +897,27 @@ fn mm_to_css_px(value: f32) -> u32 {
     (value * 96.0 / 25.4).floor().max(1.0) as u32
 }
 
+fn generated_title_html(
+    item: &pj_document::ContentItem,
+    options: &pj_document::TitlePageOptions,
+    publication: &Publication,
+) -> String {
+    let title = item.title.as_deref().unwrap_or("Untitled");
+    let creators = if options.creators.is_empty() {
+        &publication.metadata.creators
+    } else {
+        &options.creators
+    };
+    let mut html = format!("<h1>{}</h1>", html_escape(title));
+    if let Some(subtitle) = &options.subtitle {
+        let _ = write!(html, "<p>{}</p>", html_escape(subtitle));
+    }
+    if !creators.is_empty() {
+        let _ = write!(html, "<p>{}</p>", html_escape(&creators.join(", ")));
+    }
+    html
+}
+
 fn publisher_contents(
     publication: &Publication,
     contents: &pj_document::ContentItem,
@@ -988,13 +925,13 @@ fn publisher_contents(
 ) -> String {
     let mut entries = Vec::new();
     for item in &publication.reading_order {
-        if item.id == contents.id || item.media_type.starts_with("application/x-pj-") {
+        if item.id == contents.id || item.generated.is_some() {
             continue;
         }
         if let Some(title) = &item.title {
-            entries.push((item.id.clone(), title.clone(), 1_u8));
+            entries.push((item.structure_id().0, title.clone(), 1_u8));
         }
-        collect_publisher_headings(&item.blocks, &mut entries);
+        collect_publisher_headings(&item.blocks, &item.id, &mut entries);
     }
     let mut html = format!(
         "<h1>{}</h1><ol>",
@@ -1016,18 +953,26 @@ fn publisher_contents(
     html
 }
 
-fn collect_publisher_headings(blocks: &[Block], entries: &mut Vec<(String, String, u8)>) {
+fn collect_publisher_headings(
+    blocks: &[Block],
+    source_id: &str,
+    entries: &mut Vec<(String, String, u8)>,
+) {
     for block in blocks {
         match block {
             Block::Heading {
                 id, level, content, ..
             } => {
-                entries.push((id.clone(), plain_text(content), *level));
+                entries.push((
+                    StructureId::section(source_id, id).0,
+                    plain_text(content),
+                    *level,
+                ));
             }
-            Block::Quote { blocks } => collect_publisher_headings(blocks, entries),
+            Block::Quote { blocks } => collect_publisher_headings(blocks, source_id, entries),
             Block::List { items, .. } => {
                 for blocks in items {
-                    collect_publisher_headings(blocks, entries);
+                    collect_publisher_headings(blocks, source_id, entries);
                 }
             }
             Block::Paragraph { .. }
@@ -1036,18 +981,6 @@ fn collect_publisher_headings(blocks: &[Block], entries: &mut Vec<(String, Strin
             | Block::ThematicBreak => {}
         }
     }
-}
-
-fn css_id(id: &str) -> String {
-    id.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
-                character.to_string()
-            } else {
-                format!("\\{:x} ", u32::from(character))
-            }
-        })
-        .collect()
 }
 
 fn html_escape(value: &str) -> String {
@@ -1234,6 +1167,135 @@ mod tests {
     use pj_document::{ContentItem, LayoutIntent, SourceRef, Viewport};
 
     #[test]
+    fn production_requires_specific_current_presentation_approval() {
+        let source = "<html><head><style>img.initial{float:left} p.initial::first-letter{visibility:hidden}</style></head><body><div><img class='initial' src='initial.png'/></div><p class='initial'>NASA preserves its capitalization.</p></body></html>";
+        let (mut publication, _) = pj_html::import_html(
+            source,
+            "book.xhtml",
+            HtmlProfile::Generic,
+            &pj_document::NoAssets,
+        );
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DAAAAEAQEARwbK3gAAAABJRU5ErkJggg==").unwrap();
+        publication
+            .assets
+            .insert("initial.png", Some("image/png".into()), png);
+        let mut request = TypesetRequest {
+            authorization: pj_document::OutputAuthorization::default(),
+            revision: 1,
+            publication: Arc::new(publication),
+            edits: Arc::new(PublicationEditPlan::default()),
+            style_mode: StyleMode::Publisher,
+            config: TypesetConfig::default(),
+            overrides: HashMap::new(),
+            experimental_fixed_layout: false,
+        };
+        let draft = typeset_publication(&request).unwrap();
+        assert!(!draft.fallback_findings.is_empty());
+        request.authorization.production = true;
+        let error = typeset_publication(&request).unwrap_err().to_string();
+        assert!(error.contains(&draft.fallback_findings[0].id));
+        request.authorization.accepted_findings = draft
+            .fallback_findings
+            .iter()
+            .map(|finding| finding.id.clone())
+            .collect();
+        let approved = typeset_publication(&request).unwrap();
+        assert!(
+            approved
+                .diagnostics
+                .iter()
+                .any(|finding| finding.code == "publisher-fallback-approved")
+        );
+        request.config.margin_inner_mm += 1.0;
+        assert!(
+            typeset_publication(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("requires explicit acceptance")
+        );
+        request.config.margin_inner_mm = f32::NAN;
+        assert!(
+            typeset_publication(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid production page geometry")
+        );
+    }
+
+    #[test]
+    fn both_renderers_accept_resolved_section_exclusions() {
+        let html = "<html><body><h1 id='keep'>Keep</h1><p>KEEPBEFORE</p><h1 id='remove'>Remove</h1><p>REMOVEDBODY</p><h2 id='child'>Child</h2><p>REMOVEDCHILD</p><h1 id='last'>Last</h1><p>KEEPAFTER</p></body></html>";
+        let (publication, _) = pj_html::import_html(
+            html,
+            "book.xhtml",
+            HtmlProfile::Generic,
+            &pj_document::NoAssets,
+        );
+        let mut edits = PublicationEditPlan::default();
+        edits.push(pj_document::PublicationEdit::SetIncluded {
+            target: StructureId::section("document", "remove"),
+            included: false,
+        });
+        for style_mode in [StyleMode::Retypeset, StyleMode::Publisher] {
+            let output = typeset_publication(&TypesetRequest {
+                authorization: pj_document::OutputAuthorization::default(),
+                revision: 1,
+                publication: Arc::new(publication.clone()),
+                edits: Arc::new(edits.clone()),
+                style_mode,
+                config: TypesetConfig::default(),
+                overrides: HashMap::new(),
+                experimental_fixed_layout: false,
+            })
+            .unwrap();
+            assert!(output.page_count > 0);
+            assert!(
+                output
+                    .outline
+                    .iter()
+                    .all(|entry| entry.title != "Remove" && entry.title != "Child")
+            );
+        }
+    }
+
+    #[test]
+    fn generated_title_page_is_not_loaded_as_a_source_asset() {
+        let (publication, _) = pj_html::import_html(
+            "<html><body><p>BOOKBODY</p></body></html>",
+            "book.xhtml",
+            HtmlProfile::Generic,
+            &pj_document::NoAssets,
+        );
+        let mut edits = PublicationEditPlan::default();
+        edits.push(pj_document::PublicationEdit::Insert {
+            id: StructureId::generated("title"),
+            point: pj_document::InsertionPoint::Beginning,
+            content: GeneratedContent::TitlePage(pj_document::TitlePageOptions {
+                title: Some("GENERATEDTITLE".into()),
+                subtitle: Some("GENERATEDSUBTITLE".into()),
+                creators: vec!["AUTHORNAME".into()],
+            }),
+        });
+        let output = typeset_publication(&TypesetRequest {
+            authorization: pj_document::OutputAuthorization::default(),
+            revision: 1,
+            publication: Arc::new(publication),
+            edits: Arc::new(edits),
+            style_mode: StyleMode::Publisher,
+            config: TypesetConfig::default(),
+            overrides: HashMap::new(),
+            experimental_fixed_layout: false,
+        })
+        .unwrap();
+        assert!(
+            output
+                .outline
+                .iter()
+                .any(|entry| entry.title == "GENERATEDTITLE")
+        );
+    }
+
+    #[test]
     fn semantic_text_escapes_every_typst_markup_delimiter() {
         let publication = Publication {
             reading_order: vec![ContentItem {
@@ -1246,6 +1308,7 @@ mod tests {
                 fixed_class: None,
                 viewport: None,
                 page_side: None,
+                generated: None,
                 blocks: vec![Block::Paragraph {
                     content: vec![Inline::Text(
                         "literal `tick`, ^caret, ~tilde, =equals, +plus, -minus, [brackets]".into(),
@@ -1255,6 +1318,7 @@ mod tests {
             ..Publication::default()
         };
         let output = typeset_publication(&TypesetRequest {
+            authorization: pj_document::OutputAuthorization::default(),
             revision: 1,
             publication: Arc::new(publication),
             edits: Arc::new(PublicationEditPlan::default()),
@@ -1281,6 +1345,7 @@ mod tests {
                     fixed_class: None,
                     viewport: None,
                     page_side: None,
+                    generated: None,
                     blocks: vec![Block::Paragraph {
                         content: vec![Inline::Text(format!("Body {index}"))],
                     }],
@@ -1289,6 +1354,7 @@ mod tests {
             ..Publication::default()
         };
         let request = TypesetRequest {
+            authorization: pj_document::OutputAuthorization::default(),
             revision: 7,
             publication: Arc::new(publication),
             edits: Arc::new(PublicationEditPlan::default()),
@@ -1301,13 +1367,13 @@ mod tests {
             .expect("small local proof");
         assert_eq!(output.revision, 7);
         assert_eq!(output.outline.len(), 3);
-        assert_eq!(output.outline[0].id, "item-1");
-        assert_eq!(output.outline[2].id, "item-3");
+        assert_eq!(output.outline[0].id, "item/item-1");
+        assert_eq!(output.outline[2].id, "item/item-3");
         assert!(
             output
                 .anchors
                 .iter()
-                .any(|anchor| anchor.id == StructureId::new("item-2"))
+                .any(|anchor| anchor.id == StructureId::reading_item("item-2"))
         );
     }
 
@@ -1338,9 +1404,11 @@ mod tests {
                 height: 1.0,
             }),
             page_side: None,
+            generated: None,
             blocks: Vec::new(),
         });
         let output = typeset_publication(&TypesetRequest {
+            authorization: pj_document::OutputAuthorization::default(),
             revision: 1,
             publication: Arc::new(publication),
             edits: Arc::new(PublicationEditPlan::default()),
@@ -1399,10 +1467,12 @@ mod tests {
             fixed_class: None,
             viewport: None,
             page_side: None,
+            generated: None,
             blocks: Vec::new(),
         });
 
         let output = typeset_publication(&TypesetRequest {
+            authorization: pj_document::OutputAuthorization::default(),
             revision: 1,
             publication: Arc::new(publication),
             edits: Arc::new(PublicationEditPlan::default()),
@@ -1456,6 +1526,7 @@ mod tests {
                 height: 763.0,
             }),
             page_side: None,
+            generated: None,
             blocks: Vec::new(),
         };
         assert_eq!(
@@ -1497,6 +1568,7 @@ mod tests {
                 fixed_class: None,
                 viewport: None,
                 page_side: None,
+                generated: None,
                 blocks: vec![Block::Heading {
                     id: "chapter".into(),
                     level: 1,
@@ -1507,13 +1579,13 @@ mod tests {
             ..Publication::default()
         };
         let mut anchors = vec![AnchorPlacement {
-            id: StructureId::new("chapter"),
+            id: StructureId::section("spine-item", "chapter"),
             physical_page: 9,
             page_label: Some("7".into()),
         }];
         augment_item_anchors(&publication, &mut anchors);
         assert!(anchors.iter().any(|anchor| {
-            anchor.id == StructureId::new("spine-item")
+            anchor.id == StructureId::reading_item("spine-item")
                 && anchor.physical_page == 9
                 && anchor.page_label.as_deref() == Some("7")
         }));

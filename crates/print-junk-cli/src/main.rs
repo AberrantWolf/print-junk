@@ -3,8 +3,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use pdf_impose::{
     BindingType, BleedOptions, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis,
     FlipAxis, ImpositionJobOptions, MarkOffset, OutputPlan, PageAlignment, PageArrangement,
-    PageGap, PressMargins, ProductionMarks, ProductionOptions, RasterResolution, Rotation,
-    ScalingPolicy, analyze_imposition, load_multiple_pdfs, render_imposition,
+    PageGap, PressMargins, PressSheetOrientationMode, ProductionMarks, ProductionOptions,
+    RasterResolution, Rotation, ScalingPolicy, analyze_imposition, load_multiple_pdfs,
+    render_imposition,
 };
 use pdf_units::{Insets, Length, Orientation, PaperSize, Size};
 use std::path::{Path, PathBuf};
@@ -46,6 +47,9 @@ enum Commands {
         style: Option<StyleArg>,
         #[arg(long)]
         experimental_fixed_layout: bool,
+        /// Accept one specific publisher presentation finding (repeatable).
+        #[arg(long = "accept-publisher-fallback")]
+        accepted_fallbacks: Vec<String>,
     },
     Impose(Box<ImposeArgs>),
 }
@@ -62,9 +66,16 @@ struct ImposeArgs {
     arrangement: ArrangementArg,
     #[arg(long, default_value_t = 1)]
     sheets_per_signature: usize,
+    /// Full padding, a short final signature, or automatic balancing.
+    #[arg(long, default_value = "balanced", value_parser = ["pad-to-size", "short-final", "balanced"])]
+    signature_policy: String,
+    #[arg(long)]
+    minimum_signature_sheets: Option<usize>,
+    #[arg(long)]
+    balance_last_signatures: Option<usize>,
     #[arg(long, default_value = "tabloid", value_enum)]
     paper: PaperArg,
-    #[arg(long, default_value = "landscape", value_enum)]
+    #[arg(long, default_value = "auto", value_enum)]
     orientation: OrientationArg,
     #[arg(long, default_value = "trim-box", value_enum)]
     finish_box: FinishBoxArg,
@@ -206,6 +217,7 @@ enum PaperArg {
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum OrientationArg {
+    Auto,
     Portrait,
     Landscape,
 }
@@ -320,6 +332,7 @@ async fn main() -> Result<()> {
             margin_mm,
             style,
             experimental_fixed_layout,
+            accepted_fallbacks,
         } => {
             let mut config = pdf_typeset::TypesetConfig {
                 page_size: paper.into(),
@@ -340,6 +353,10 @@ async fn main() -> Result<()> {
                 config.doc_title = epub.publication.metadata.title.clone().unwrap_or_default();
                 config.generate_toc = true;
                 let request = pdf_typeset::TypesetRequest {
+                    authorization: pj_document::OutputAuthorization {
+                        production: true,
+                        accepted_findings: accepted_fallbacks.clone(),
+                    },
                     revision: 0,
                     publication: std::sync::Arc::new(epub.publication),
                     edits: std::sync::Arc::new(pdf_typeset::PublicationEditPlan::default()),
@@ -364,6 +381,10 @@ async fn main() -> Result<()> {
                     );
                     config.doc_title = publication.metadata.title.clone().unwrap_or_default();
                     let request = pdf_typeset::TypesetRequest {
+                        authorization: pj_document::OutputAuthorization {
+                            production: true,
+                            accepted_findings: accepted_fallbacks.clone(),
+                        },
                         revision: 0,
                         publication: std::sync::Arc::new(publication),
                         edits: std::sync::Arc::new(pdf_typeset::PublicationEditPlan::default()),
@@ -434,7 +455,11 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
         },
     };
     let paper: PaperSize = a.paper.into();
-    let orientation: Orientation = a.orientation.into();
+    let (press_sheet_orientation, orientation) = match a.orientation {
+        OrientationArg::Auto => (PressSheetOrientationMode::Automatic, Orientation::Portrait),
+        OrientationArg::Portrait => (PressSheetOrientationMode::Manual, Orientation::Portrait),
+        OrientationArg::Landscape => (PressSheetOrientationMode::Manual, Orientation::Landscape),
+    };
     let (w, h) = paper.dimensions_with_orientation(orientation);
     let direction = match a.creep_direction {
         CreepDirectionArg::In => CreepDirection::In,
@@ -464,6 +489,7 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
             })
         },
         press_sheet: Size::from_mm(f64::from(w), f64::from(h)),
+        press_sheet_orientation,
         press_margins: if a.manual_press_margins {
             PressMargins::Manual(Insets::from_mm(
                 a.press_margin_top_mm,
@@ -478,7 +504,17 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
         duplex_flip: a.duplex_flip.into(),
         binding: a.binding.into(),
         arrangement: a.arrangement.into(),
-        sheets_per_signature: a.sheets_per_signature,
+        signatures: pdf_impose::SignatureOptions {
+            policy: match a.signature_policy.as_str() {
+                "pad-to-size" => pdf_impose::SignaturePolicy::PadToSize,
+                "short-final" => pdf_impose::SignaturePolicy::ShortFinal,
+                _ => pdf_impose::SignaturePolicy::Balanced,
+            },
+            maximum_sheets: a.sheets_per_signature,
+            minimum_sheets: a.minimum_signature_sheets,
+            last_signatures: a.balance_last_signatures,
+        },
+        press_margins_need_review: false,
         source_rotation: a.source_rotation.into(),
         creep: match a.creep {
             CreepArg::None => CreepOptions::None,
@@ -513,8 +549,15 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
     };
     let documents = load_multiple_pdfs(&job.input_files).await?;
     let plan = analyze_imposition(&documents, &job.production)?;
+    let gap_name = if job.production.binding.uses_signatures()
+        && job.production.arrangement != PageArrangement::Folio
+    {
+        "fold trim-out gap"
+    } else {
+        "page gap"
+    };
     println!(
-        "Preflight: {} source pages, {} physical sheets, {} printer pages, {:.2} mm page gap",
+        "Preflight: {} source pages, {} physical sheets, {} printer pages, {:.2} mm {gap_name}",
         plan.statistics.source_pages,
         plan.statistics.physical_sheets,
         plan.statistics.printer_pages,
@@ -534,25 +577,12 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
     if a.preflight_only {
         return Ok(());
     }
-    for mut role in render_imposition(&documents, &plan)?.documents {
-        let path = role_path(&a.output, role.filename_suffix);
-        role.document.save(&path)?;
-        println!("Imposed {:?} → {}", role.role, path.display());
+    for path in render_imposition(&plan)?.save(&a.output)? {
+        println!("Imposed → {}", path.display());
     }
     Ok(())
 }
 
-fn role_path(base: &Path, suffix: &str) -> PathBuf {
-    if suffix.is_empty() {
-        return base.to_path_buf();
-    }
-    let stem = base
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("imposed");
-    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("pdf");
-    base.with_file_name(format!("{stem}{suffix}.{ext}"))
-}
 fn non_negative_f64(s: &str) -> std::result::Result<f64, String> {
     let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
     if v.is_finite() && v >= 0.0 {
@@ -630,14 +660,6 @@ impl From<PaperArg> for PaperSize {
             PaperArg::Tabloid => Self::Tabloid,
             PaperArg::TwelveByEighteen => Self::TwelveByEighteen,
             PaperArg::SuperB => Self::SuperB,
-        }
-    }
-}
-impl From<OrientationArg> for Orientation {
-    fn from(v: OrientationArg) -> Self {
-        match v {
-            OrientationArg::Portrait => Self::Portrait,
-            OrientationArg::Landscape => Self::Landscape,
         }
     }
 }

@@ -2,6 +2,43 @@
 
 This document details the various page ordering methods (imposition schemes) used in bookbinding, with precise instructions for manipulating PDF pages to create print-ready layouts.
 
+## Current production model (configuration version 3)
+
+The application now plans signature allocation, placement transforms, supplied
+and effective bleed, marks and duplex clearances before PDF output. New jobs use
+whole-book balancing; version-2 jobs migrate to explicit full-size padding.
+The configured sheet count is exact for padding and a maximum otherwise.
+
+For 100 source pages in folio with a maximum of four sheets:
+
+| Policy | Sheets per signature | Blank book pages |
+| --- | --- | ---: |
+| Full-size padding | 4, 4, 4, 4, 4, 4, 4 | 12 |
+| Short final | 4, 4, 4, 4, 4, 4, 1 | 0 |
+| Whole-book balance | 4, 4, 4, 4, 3, 3, 3 | 0 |
+| Balance last two | 4, 4, 4, 4, 4, 3, 2 | 0 |
+| Last two, minimum three | 4, 4, 4, 4, 4, 3, 3 | 4 |
+
+Padding follows all source content. Manual total creep applies independently to
+each signature, reaches the requested total at its innermost sheet, and moves
+each page by half that total. Single-sheet signatures have zero creep.
+
+Manual press margins are excluded non-printable areas. The complete artwork,
+bleed and stroked-mark envelope must fit on both duplex faces. Accepted bleed
+shortfalls remain reported as insufficient supplied artwork; synthetic repair
+may extend bleed but cannot repair missing finished-page content.
+
+**Historical examples below are not yet a validated set of application fold
+instructions.** In particular, their all-upright quarto/octavo drawings and
+format-based scaling percentages must not be used to prepare a production job.
+The current planner turns the top front row by 180° in quarto/octavo and maps
+the corresponding back row through the selected physical duplex flip. Scaling
+is an explicit finished-size/bleed policy, not an automatic 50% or 25% reduction.
+Source-coordinate quarter turns, nonzero origins and UserUnit now have
+independent rendered corner-marker checks. Physical fold/duplex sign-off and a
+complete replacement of the historical diagrams remain tracked in
+`docs/production-repair-status.md`.
+
 ## Understanding Imposition Fundamentals
 
 **Imposition** is the process of arranging pages on a sheet so that when printed, folded, and bound, they appear in the correct reading order. The basic unit in bookbinding is a **signature** (also called a section or gathering) — a folded sheet containing multiple pages.
@@ -11,11 +48,11 @@ This document details the various page ordering methods (imposition schemes) use
 - **Sheet**: One piece of paper (can be printed on both sides)
 - **Leaf**: One piece of paper in a bound book (has 2 sides: recto and verso)
 - **Page**: One side of a leaf
-- **Recto**: The front side of a leaf (right-hand page when book is open)
-- **Verso**: The back side of a leaf (left-hand page when book is open)
-- **Reader Spreads**: Pages arranged in reading order (1-2, 3-4, 5-6, etc.)
+- **Recto**: The front side of a leaf (normally the right-hand page in left-to-right books)
+- **Verso**: The back side of a leaf (normally the left-hand page in left-to-right books)
+- **Reader Spreads**: Facing verso–recto pages (2–3, 4–5, 6–7, etc.; page 1 is a recto)
 - **Printer Spreads**: Pages arranged for printing and folding (non-sequential order)
-- **Signature**: A folded sheet forming a booklet with pages in correct sequence
+- **Signature**: One or more folded sheets gathered/nested together with pages in reading order
 
 ### Traditional Format Names
 
@@ -92,6 +129,7 @@ These terms describe both the folding method AND the resulting book size:
 
 - If pages will be trimmed after folding
 - Extend page size and add crop marks
+- Folio has no internal fold to open: its only internal boundary is the retained spine fold, so no trim-out gap is inserted there
 
 ---
 
@@ -160,11 +198,13 @@ The quarto imposition places **four pages on each side** of the sheet.[^4][^5]
 
 - **Fold lines**:
   - Vertical dashed line at horizontal center
-  - Horizontal dashed line at vertical center
+  - Horizontal dashed line centered in the head trim-out gap
 - **Signature marks**: Letter or number on spine edge of first page (e.g., "A", "B", "C")[^3]
 - **Catchwords**: Last word of page repeated at bottom to indicate next page[^6][^7]
 - **Direction lines**: Running titles and page numbers[^6][^7]
 - **Trim marks**: At final page edges after folding
+  - The horizontal cross-fold is cut open after binding, so its two finished head edges are marked separately on either side of the fold
+  - The vertical center is the retained spine and receives no trim marks or bleed gap
 
 ### Options
 
@@ -257,11 +297,13 @@ The octavo imposition places **eight pages on each side** of the sheet.[^1][^2]
 ### Printer's Marks
 
 - **Fold lines**:
-  - Two vertical dashed lines (at 1/4 and 3/4 width)
-  - One horizontal dashed line (at 1/2 height)
+  - Two vertical lines centered in trim-out gaps at the folds that will be cut open
+  - One vertical retained-spine fold with no trim-out gap
+  - One horizontal line centered in the head trim-out gap
 - **Signature marks**: Letter/number on spine edge[^2][^3]
 - **Collation marks**: Stepped diagonal marks on spine to verify sheet order
 - **Trim marks**: At head, tail, and fore-edge (not spine)
+  - Every fold that is later cut open has two finished trim boundaries around its centered fold mark
 - **Sewing station marks**: Small marks on spine fold for hole placement
 
 ### Options

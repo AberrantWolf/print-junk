@@ -1,11 +1,19 @@
 use pdf_async_runtime::PdfUpdate;
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+
+pub fn handle_load_text(
+    text: &str,
+    has_headers: bool,
+    update_tx: &pdf_async_runtime::UpdateSender,
+) {
+    let (table, warnings) = pdf_flashcards::parse_pasted_table(text, has_headers);
+    let _ = update_tx.send(PdfUpdate::FlashcardsTableLoaded { table, warnings });
+}
 
 pub async fn handle_load_csv(
     input_path: PathBuf,
     has_headers: bool,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match pdf_flashcards::load_table_from_csv(&input_path, has_headers).await {
         Ok((table, warnings)) => {
@@ -22,7 +30,7 @@ pub async fn handle_load_csv(
     }
 }
 
-pub async fn handle_load_config(path: PathBuf, update_tx: &mpsc::UnboundedSender<PdfUpdate>) {
+pub async fn handle_load_config(path: PathBuf, update_tx: &pdf_async_runtime::UpdateSender) {
     use pdf_flashcards::LoadedFile;
 
     match pdf_flashcards::load_flashcard_file(&path).await {
@@ -56,7 +64,7 @@ pub async fn handle_generate(
     cards: Vec<pdf_flashcards::Flashcard>,
     options: pdf_flashcards::FlashcardOptions,
     output_path: PathBuf,
-    update_tx: &mpsc::UnboundedSender<PdfUpdate>,
+    update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match pdf_flashcards::generate_pdf(&cards, &options, &output_path).await {
         Ok(()) => {
