@@ -9,8 +9,8 @@ Collection of PDF processing and generation tools — features wanted but not fo
 ## Commands
 
 ```bash
-# Build everything (release; PDF rendering is pure Rust via junk-libs-platen — no downloads)
-cargo build --release
+# Build everything
+cargo build --release --locked
 
 # Build without the PDF viewer
 cargo build --no-default-features
@@ -49,12 +49,12 @@ crates/
   pdf-async-runtime   PdfCommand / PdfUpdate channel message types (the contract between UI and worker)
   pdf-impose          Imposition library (the bulk of domain logic)
   pdf-geometry        Source-coordinate normalization, PDF snapshots and text-map checks
-  pj-document         Publication structure, edit resolution, shared assets and approvals
-  pj-html / pj-epub    Source adapters and the audited publisher-renderer boundary
+  pj-document         Shared authoring-source and asset-resolution primitives
   pj-storage          Atomic single-file writes and staged multi-output promotion
   pj-project          Desktop project DTOs, portable archives and version-first migrations
   pdf-flashcards      Flashcard PDF generation from CSV
-  pdf-typeset         Text (Plaintext/Markdown/HTML) → typeset PDF via Typst (desktop-only)
+  pdf-typeset         Plain text / Markdown / HTML → Typst (desktop-only)
+  pdf-import          Markdown / HTML / URL / arXiv acquisition and assets
   pdf-units           Shared paper sizes, orientation, margins, mm/pt conversions (I/O-free)
 ```
 
@@ -77,6 +77,16 @@ Project save/restore: automatic eframe persistence contains references/settings 
 ### pdf-impose structure
 
 `config.rs` owns versioned production settings; `source.rs` resolves geometry from immutable source snapshots; `signatures.rs` owns allocation and per-signature creep; `plan.rs` owns placement/production geometry; `statistics.rs` projects supplied/effective coverage and physical totals; `marks.rs` plans mark primitives and occupied bounds; `preflight.rs` owns structured findings; `plan_render.rs` emits the immutable plan. Rendering consumes the plan's own source snapshots, transforms and marks rather than reconstructing those decisions. Integration regressions live in `tests/production_regressions.rs`.
+
+### Ebook conversion boundary
+
+PDF is the only ebook-to-print handoff. Print Junk does not parse, edit, or
+paginate EPUB files and does not bundle a browser or Python renderer. Direct
+users to export a single-page PDF with Calibre, inspect it, then open it in
+Imposition. Keep this rule centralized through `pj-document` source-format
+classification and its shared handoff guidance; file pickers, drag/drop, CLI,
+and project migrations must agree. Private ebooks and generated PDFs stay
+outside Git.
 
 ### Platform matrix
 

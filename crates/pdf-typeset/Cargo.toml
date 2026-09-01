@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 pj-document = { path = "../pj-document" }
-pj-html = { path = "../pj-html", features = ["publisher"] }
 pdf-units = { path = "../pdf-units" }
 pdf-geometry = { path = "../pdf-geometry" }
 lopdf.workspace = true

@@ -14,9 +14,6 @@ pub async fn worker_task(
     let mut viewer_state = Some(viewer::ViewerState::new());
 
     let mut impose_doc_store = handlers::impose::ImposeDocStore::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    let typeset_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-
     while let Some(job) = command_rx.recv().await {
         if !job.should_execute() {
             continue;
@@ -28,8 +25,6 @@ pub async fn worker_task(
             #[cfg(feature = "pdf-viewer")]
             &mut viewer_state,
             &updates,
-            #[cfg(not(target_arch = "wasm32"))]
-            &typeset_gate,
         )
         .await;
     }
@@ -40,29 +35,17 @@ async fn process_command(
     impose_doc_store: &mut handlers::impose::ImposeDocStore,
     #[cfg(feature = "pdf-viewer")] viewer_state: &mut Option<viewer::ViewerState>,
     update_tx: &pdf_async_runtime::UpdateSender,
-    #[cfg(not(target_arch = "wasm32"))] typeset_gate: &std::sync::Arc<tokio::sync::Semaphore>,
 ) {
     match cmd {
-        #[cfg(not(target_arch = "wasm32"))]
-        PdfCommand::Typeset(command) => {
-            let updates = update_tx.clone();
-            let gate = typeset_gate.clone();
-            tokio::spawn(async move {
-                let Ok(_permit) = gate.acquire_owned().await else {
-                    return;
-                };
-                if updates.should_execute() {
-                    handlers::typesetting::handle_publication(command, &updates).await;
-                }
-                let _ = updates.send(PdfUpdate::JobFinished);
-            });
-            return;
-        }
         PdfCommand::FlashcardsLoadCsv {
             input_path,
             has_headers,
         } => {
             handlers::flashcards::handle_load_csv(input_path, has_headers, update_tx).await;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        PdfCommand::TypesetUsePdfForImpose { path } => {
+            let _ = update_tx.send(PdfUpdate::TypesetReadyForImpose { path });
         }
         PdfCommand::FlashcardsLoadText { text, has_headers } => {
             handlers::flashcards::handle_load_text(&text, has_headers, update_tx);

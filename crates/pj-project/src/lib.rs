@@ -10,7 +10,7 @@ pub use archive::{read_file, write_file};
 pub use migration::{from_json, from_session_ron};
 pub use settings::*;
 pub const PROJECT_EXTENSION: &str = "pjproj";
-pub const PROJECT_VERSION: u32 = 6;
+pub const PROJECT_VERSION: u32 = 7;
 
 #[derive(Serialize)]
 pub struct ProjectRef<'a> {
@@ -43,38 +43,14 @@ impl ProjectSummary {
         let typesetting = project.typesetting;
         if typesetting.source_path.is_some()
             || typesetting.import.is_some()
-            || typesetting.publication.is_some()
+            || typesetting.retired_ebook_source.is_some()
         {
-            modules.push("Typesetting".into());
+            modules.push("Authoring".into());
         }
-        let title = typesetting
-            .publication
-            .as_ref()
-            .and_then(|session| session.publication.as_deref())
-            .and_then(|publication| publication.metadata.title.clone())
-            .or_else(|| {
-                (!typesetting.config.doc_title.trim().is_empty())
-                    .then(|| typesetting.config.doc_title.clone())
-            });
-        if let Some(session) = &typesetting.publication {
-            source_badges.push("EPUB".into());
-            source_badges.push(match session.style_mode {
-                pj_document::StyleMode::Publisher => "Publisher styling".into(),
-                pj_document::StyleMode::Retypeset => "Retypeset".into(),
-            });
-            if let Some(publication) = &session.publication {
-                source_badges.push(if publication.is_mixed_layout() {
-                    "Mixed layout".into()
-                } else if publication
-                    .reading_order
-                    .iter()
-                    .any(|item| item.layout == pj_document::LayoutIntent::Fixed)
-                {
-                    "Fixed layout".into()
-                } else {
-                    "Reflowable".into()
-                });
-            }
+        let title = (!typesetting.config.doc_title.trim().is_empty())
+            .then(|| typesetting.config.doc_title.clone());
+        if typesetting.retired_ebook_source.is_some() {
+            source_badges.push("Ebook conversion retired".into());
         } else if let Some(import) = &typesetting.import {
             source_badges.push(format!("{:?}", import.kind));
         } else if typesetting.source_path.is_some() {
@@ -127,15 +103,8 @@ pub fn input_fingerprint(project: &ProjectRef<'_>) -> u64 {
     let mut hasher = DefaultHasher::new();
     let mut settings = serde_json::to_value(project).expect("project settings are serializable");
     if let Some(typesetting) = settings["typesetting"].as_object_mut() {
-        for key in ["workspace", "preview_visible", "structure_inspector_open"] {
+        for key in ["workspace", "preview_visible"] {
             typesetting.remove(key);
-        }
-        if let Some(publication) = typesetting
-            .get_mut("publication")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            publication.remove("diagnostics");
-            publication.remove("fallback_findings");
         }
         if let Some(import) = typesetting
             .get_mut("import")
@@ -147,9 +116,6 @@ pub fn input_fingerprint(project: &ProjectRef<'_>) -> u64 {
     settings.hash(&mut hasher);
     project.typesetting.source_text.hash(&mut hasher);
     project.flashcards.paste_text.hash(&mut hasher);
-    if let Some(session) = &project.typesetting.publication {
-        std::sync::Arc::as_ptr(&session.source_bytes).hash(&mut hasher);
-    }
     if let Some(import) = &project.typesetting.import {
         std::sync::Arc::as_ptr(&import.payload).hash(&mut hasher);
         std::sync::Arc::as_ptr(&import.raw_assets).hash(&mut hasher);

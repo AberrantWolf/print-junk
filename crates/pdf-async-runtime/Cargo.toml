@@ -22,4 +22,3 @@ pdf-impose = { path = "../pdf-impose" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pdf-typeset = { path = "../pdf-typeset" }
 pdf-import = { path = "../pdf-import" }
-pj-document = { path = "../pj-document" }

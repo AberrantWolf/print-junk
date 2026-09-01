@@ -1,5 +1,5 @@
 //! Validated content-addressed ZIP blobs and atomic archive publication.
-use crate::migration::{migrate_manifest, migrate_structure_edits};
+use crate::migration::{migrate_manifest, normalize_typesetting};
 use crate::{
     AppProject, FlashcardSettings, PROJECT_VERSION, ProjectRef, ProjectSummary,
     TypesettingSettings, from_json, invalid_data,
@@ -29,8 +29,6 @@ struct ArchiveManifest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     embedded_import: Option<EmbeddedImport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    embedded_publication: Option<BlobRef>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     embedded_editable: Option<BlobRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     embedded_flashcards: Option<BlobRef>,
@@ -45,7 +43,6 @@ struct OwnedArchiveManifest {
     impose: ImpositionJobOptions,
     typesetting: TypesettingSettings,
     embedded_import: Option<EmbeddedImport>,
-    embedded_publication: Option<BlobRef>,
     embedded_editable: Option<BlobRef>,
     embedded_flashcards: Option<BlobRef>,
 }
@@ -59,7 +56,6 @@ impl Default for OwnedArchiveManifest {
             impose: ImpositionJobOptions::default(),
             typesetting: TypesettingSettings::default(),
             embedded_import: None,
-            embedded_publication: None,
             embedded_editable: None,
             embedded_flashcards: None,
         }
@@ -154,14 +150,6 @@ pub fn read_file(path: &Path) -> std::io::Result<AppProject> {
             .collect::<std::io::Result<Vec<_>>>()?
             .into();
     }
-    if let Some(blob) = manifest.embedded_publication.take() {
-        let Some(session) = manifest.typesetting.publication.as_mut() else {
-            return Err(invalid_data(
-                "project has an embedded publication but no source descriptor",
-            ));
-        };
-        session.source_bytes = read_blob(&mut archive, &blob)?.into();
-    }
     if let Some(blob) = manifest.embedded_editable.take() {
         manifest.typesetting.source_text =
             String::from_utf8(read_blob(&mut archive, &blob)?).map_err(invalid_data)?;
@@ -178,7 +166,7 @@ pub fn read_file(path: &Path) -> std::io::Result<AppProject> {
         impose: manifest.impose,
         typesetting: manifest.typesetting,
     };
-    migrate_structure_edits(&mut project.typesetting);
+    normalize_typesetting(&mut project.typesetting);
     Ok(project)
 }
 
@@ -215,13 +203,6 @@ pub fn write_file(path: &Path, project: &ProjectRef<'_>) -> std::io::Result<()> 
         embedded_editable: (project.typesetting.include_imported_sources
             && !project.typesetting.source_text.is_empty())
         .then(|| store_blob(&mut blobs, project.typesetting.source_text.as_bytes())),
-        embedded_publication: project
-            .typesetting
-            .include_imported_sources
-            .then_some(project.typesetting.publication.as_ref())
-            .flatten()
-            .filter(|session| !session.source_bytes.is_empty())
-            .map(|session| store_blob(&mut blobs, &session.source_bytes)),
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
     if json.len() as u64 > MAX_MANIFEST_SIZE

@@ -70,13 +70,10 @@ fn session_versions_are_read_before_schema_and_legacy_defaults_are_explicit() {
 }
 
 #[test]
-fn reports_do_not_dirty_inputs_but_approvals_and_editable_text_do() {
+fn workspace_state_does_not_dirty_inputs_but_sources_and_editable_text_do() {
     let flashcards = FlashcardSettings::default();
     let impose = ImpositionJobOptions::default();
-    let mut typesetting = TypesettingSettings {
-        publication: Some(PublicationSource::default()),
-        ..TypesettingSettings::default()
-    };
+    let mut typesetting = TypesettingSettings::default();
     let original = input_fingerprint(&project_ref(&flashcards, &impose, &typesetting));
     typesetting.workspace = TypesettingWorkspace::Output;
     typesetting.preview_visible = !typesetting.preview_visible;
@@ -84,18 +81,13 @@ fn reports_do_not_dirty_inputs_but_approvals_and_editable_text_do() {
         input_fingerprint(&project_ref(&flashcards, &impose, &typesetting)),
         original
     );
-    typesetting
-        .publication
-        .as_mut()
-        .unwrap()
-        .accepted_fallbacks
-        .push("specific-finding".into());
-    let approved = input_fingerprint(&project_ref(&flashcards, &impose, &typesetting));
-    assert_ne!(approved, original);
+    typesetting.retired_ebook_source = Some("book.epub".into());
+    let with_source = input_fingerprint(&project_ref(&flashcards, &impose, &typesetting));
+    assert_ne!(with_source, original);
     typesetting.source_text = "edit during save".into();
     assert_ne!(
         input_fingerprint(&project_ref(&flashcards, &impose, &typesetting)),
-        approved
+        with_source
     );
 }
 
@@ -242,30 +234,23 @@ fn portable_archive_can_leave_imports_as_references() {
 }
 
 #[test]
-fn portable_archive_restores_embedded_publication_source() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("epub.pjproj");
-    let flashcards = FlashcardSettings::default();
-    let impose = ImpositionJobOptions::default();
-    let typesetting = TypesettingSettings {
-        publication: Some(PublicationSource {
-            source: "/missing/book.epub".into(),
-            source_bytes: b"PK EPUB SOURCE".to_vec().into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    write_file(&path, &project_ref(&flashcards, &impose, &typesetting)).unwrap();
-    let loaded = read_file(&path).unwrap();
+fn v6_publication_migrates_to_an_actionable_ebook_reference() {
+    let mut value = serde_json::to_value(AppProject {
+        version: PROJECT_VERSION,
+        ..AppProject::default()
+    })
+    .unwrap();
+    value["version"] = 6.into();
+    value["typesetting"]["workspace"] = "structure".into();
+    value["typesetting"]["publication"] = serde_json::json!({"source": "/missing/book.epub"});
+    value["typesetting"]["edit_plan"] = serde_json::json!({"operations": []});
+    let loaded = from_json(&serde_json::to_string(&value).unwrap()).unwrap();
+    assert_eq!(loaded.version, PROJECT_VERSION);
     assert_eq!(
-        loaded
-            .typesetting
-            .publication
-            .unwrap()
-            .source_bytes
-            .as_slice(),
-        b"PK EPUB SOURCE"
+        loaded.typesetting.retired_ebook_source.as_deref(),
+        Some("/missing/book.epub")
     );
+    assert_eq!(loaded.typesetting.workspace, TypesettingWorkspace::Source);
 }
 
 #[test]

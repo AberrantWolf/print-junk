@@ -19,7 +19,7 @@ impl Mode {
         (Mode::Viewer, "📄", "Viewer"),
         (Mode::Flashcards, "🃏", "Flashcards"),
         (Mode::Impose, "📑", "Impose"),
-        (Mode::Typesetting, "📝", "Typesetting"),
+        (Mode::Typesetting, "📝", "Authoring"),
     ];
 }
 
@@ -78,6 +78,49 @@ pub struct RecentProjectSummary {
 }
 
 impl StartupSettings {
+    /// Remove labels written by the retired publisher workflow. Recent-project
+    /// summaries are cached independently of the project archive, so archive
+    /// migration alone cannot update the Home screen.
+    pub fn normalize_retired_ebook_labels(&mut self) {
+        for summary in self.recent_summaries.values_mut() {
+            for module in &mut summary.modules {
+                if module == "Typesetting" {
+                    *module = "Authoring".into();
+                }
+            }
+            let retired = summary.badges.iter().any(|badge| {
+                matches!(
+                    badge.as_str(),
+                    "EPUB"
+                        | "Publisher styling"
+                        | "Retypeset"
+                        | "Mixed layout"
+                        | "Fixed layout"
+                        | "Reflowable"
+                )
+            });
+            summary.badges.retain(|badge| {
+                !matches!(
+                    badge.as_str(),
+                    "EPUB"
+                        | "Publisher styling"
+                        | "Retypeset"
+                        | "Mixed layout"
+                        | "Fixed layout"
+                        | "Reflowable"
+                )
+            });
+            if retired
+                && !summary
+                    .badges
+                    .iter()
+                    .any(|badge| badge == "Ebook conversion retired")
+            {
+                summary.badges.push("Ebook conversion retired".into());
+            }
+        }
+    }
+
     /// Record a project path as most-recently used (deduped, capped).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn push_recent_project(&mut self, path: std::path::PathBuf, summary: RecentProjectSummary) {
@@ -211,7 +254,7 @@ pub fn show_home(
                             (Mode::Viewer, "📄", "View a PDF"),
                             (Mode::Flashcards, "🃏", "Make flashcards"),
                             (Mode::Impose, "📑", "Impose a book"),
-                            (Mode::Typesetting, "📝", "Typeset a document"),
+                            (Mode::Typesetting, "📝", "Typeset your writing"),
                         ];
                         if ui.available_width() < 480.0 {
                             for (mode, icon, label) in cards {
@@ -307,4 +350,31 @@ fn modified_label(path: &std::path::Path) -> Option<String> {
         format!("{} d ago", seconds / (24 * 60 * 60))
     };
     Some(format!("Last modified {relative}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_publisher_labels_migrate_as_one_actionable_badge() {
+        let path = std::path::PathBuf::from("book.pjproj");
+        let mut settings = StartupSettings::default();
+        settings.recent_summaries.insert(
+            path.clone(),
+            RecentProjectSummary {
+                modules: vec!["Typesetting".into()],
+                badges: vec![
+                    "EPUB".into(),
+                    "Publisher styling".into(),
+                    "Mixed layout".into(),
+                ],
+                ..RecentProjectSummary::default()
+            },
+        );
+        settings.normalize_retired_ebook_labels();
+        let summary = &settings.recent_summaries[&path];
+        assert_eq!(summary.modules, ["Authoring"]);
+        assert_eq!(summary.badges, ["Ebook conversion retired"]);
+    }
 }

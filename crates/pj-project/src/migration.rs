@@ -8,7 +8,7 @@ use serde::Deserialize;
 pub fn from_json(json: &str) -> Result<AppProject, serde_json::Error> {
     let value = migrate_manifest(json)?;
     let mut project: AppProject = serde_json::from_value(value)?;
-    migrate_structure_edits(&mut project.typesetting);
+    normalize_typesetting(&mut project.typesetting);
     Ok(project)
 }
 
@@ -59,7 +59,7 @@ pub fn from_session_ron(ron: &str) -> std::io::Result<AppProject> {
         }
     };
     project.version = PROJECT_VERSION;
-    migrate_structure_edits(&mut project.typesetting);
+    normalize_typesetting(&mut project.typesetting);
     Ok(project)
 }
 
@@ -86,42 +86,47 @@ pub(crate) fn migrate_manifest(json: &str) -> Result<serde_json::Value, serde_js
             "unsupported imposition configuration in project; open and resave in its originating version, then explicitly review finished size and bleed",
         ));
     }
+    if let Some(typesetting) = value
+        .get_mut("typesetting")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let retired_source = typesetting
+            .remove("publication")
+            .and_then(|publication| publication.get("source").cloned())
+            .and_then(|source| source.as_str().map(str::to_owned));
+        typesetting.remove("edit_plan");
+        typesetting.remove("structure_inspector_open");
+        if typesetting
+            .get("workspace")
+            .and_then(serde_json::Value::as_str)
+            == Some("structure")
+        {
+            typesetting.insert("workspace".into(), "source".into());
+        }
+        if typesetting
+            .get("format")
+            .and_then(serde_json::Value::as_str)
+            == Some("Epub")
+        {
+            typesetting.insert("format".into(), "Markdown".into());
+        }
+        if retired_source.is_some()
+            && typesetting
+                .get("retired_ebook_source")
+                .is_none_or(serde_json::Value::is_null)
+        {
+            typesetting.insert(
+                "retired_ebook_source".into(),
+                retired_source.map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+        }
+    }
     value["version"] = PROJECT_VERSION.into();
     Ok(value)
 }
 
-pub(crate) fn migrate_structure_edits(typesetting: &mut TypesettingSettings) {
-    if !typesetting.edit_plan.operations.is_empty() {
-        return;
-    }
-    let overrides = typesetting
-        .publication
-        .as_mut()
-        .map(|session| std::mem::take(&mut session.overrides))
-        .or_else(|| {
-            typesetting
-                .import
-                .as_ref()
-                .map(|session| session.overrides.clone())
-        })
-        .unwrap_or_default();
-    for (id, section) in overrides {
-        let target = pj_document::StructureId::new(id);
-        if section.hidden {
-            typesetting
-                .edit_plan
-                .push(pj_document::PublicationEdit::SetIncluded {
-                    target: target.clone(),
-                    included: false,
-                });
-        }
-        if section.page_start.is_some() {
-            typesetting
-                .edit_plan
-                .push(pj_document::PublicationEdit::SetPageStart {
-                    target,
-                    value: section.page_start,
-                });
-        }
+pub(crate) fn normalize_typesetting(typesetting: &mut TypesettingSettings) {
+    if typesetting.workspace == crate::TypesettingWorkspace::LegacyStructure {
+        typesetting.workspace = crate::TypesettingWorkspace::Source;
     }
 }

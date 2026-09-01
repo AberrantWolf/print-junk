@@ -14,7 +14,6 @@ pdf-impose = { path = "../pdf-impose" }
 pdf-import = { path = "../pdf-import" }
 pdf-typeset = { path = "../pdf-typeset" }
 pdf-units = { path = "../pdf-units" }
-pj-document = { path = "../pj-document" }
 pj-storage = { path = "../pj-storage" }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true

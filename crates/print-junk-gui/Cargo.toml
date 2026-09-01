@@ -36,7 +36,6 @@ pj-project = { path = "../pj-project" }
 junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", optional = true }
 pdf-typeset = { path = "../pdf-typeset" }
 pdf-import = { path = "../pdf-import" }
-pj-document = { path = "../pj-document" }
 base64 = "0.22"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 

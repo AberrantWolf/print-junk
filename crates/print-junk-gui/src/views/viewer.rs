@@ -129,11 +129,6 @@ impl ViewerState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn current_page_index(&self) -> usize {
-        self.current_page
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn navigate_to_page(&mut self, page_index: usize) {
         self.current_page = page_index.min(self.doc.page_count.saturating_sub(1));
     }

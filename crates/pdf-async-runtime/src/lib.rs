@@ -12,11 +12,6 @@ pub use pdf_typeset::{
     ConversionOptions, FRONT_MATTER_ID, ImportStats, InputFormat, OutlineEntry, SectionOverride,
     TypesetConfig, TypesetInput,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use pj_document::{
-    AnchorPlacement, Diagnostic, LayoutIntent as PublicationLayoutIntent, PageLabel, Publication,
-    PublicationEditPlan, Severity, SourceRef, StructureId, StyleMode,
-};
 
 /// Named, in-memory document assets (math SVGs, fetched images) shared across the
 /// UI/worker boundary. `Arc` keeps the per-settings-change recompile messages
@@ -32,96 +27,6 @@ pub type SharedOutline = std::sync::Arc<Vec<OutlineEntry>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type SectionOverrides = std::collections::HashMap<String, SectionOverride>;
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone)]
-pub enum TypesetTarget {
-    Preview,
-    File(PathBuf),
-    Impose,
-}
-
-/// Unified publication command. The publication is shared so settings changes
-/// do not copy an EPUB's complete asset store across the UI/worker boundary.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone)]
-pub enum TypesetCommand {
-    Import {
-        request_id: u64,
-        source: String,
-        source_bytes: Option<std::sync::Arc<Vec<u8>>>,
-        config: TypesetConfig,
-        style_mode: StyleMode,
-        experimental_fixed_layout: bool,
-    },
-    Render {
-        request_id: u64,
-        accepted_fallbacks: Vec<String>,
-        publication: std::sync::Arc<Publication>,
-        edits: std::sync::Arc<PublicationEditPlan>,
-        config: TypesetConfig,
-        style_mode: StyleMode,
-        overrides: SectionOverrides,
-        experimental_fixed_layout: bool,
-        target: TypesetTarget,
-    },
-    /// Fast, source-local proof for structure review. Page numbers are local;
-    /// the accurate whole-book preview continues on the normal render lane.
-    RenderFocus {
-        request_id: u64,
-        accepted_fallbacks: Vec<String>,
-        publication: std::sync::Arc<Publication>,
-        edits: std::sync::Arc<PublicationEditPlan>,
-        overrides: SectionOverrides,
-        focus: StructureId,
-        config: TypesetConfig,
-        style_mode: StyleMode,
-        experimental_fixed_layout: bool,
-    },
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone)]
-pub enum TypesetUpdate {
-    Imported {
-        request_id: u64,
-        fallback_findings: Vec<pj_document::FallbackFinding>,
-        source: String,
-        source_bytes: std::sync::Arc<Vec<u8>>,
-        publication: std::sync::Arc<Publication>,
-        style_mode: StyleMode,
-        diagnostics: Vec<Diagnostic>,
-        anchors: Vec<AnchorPlacement>,
-        page_labels: Vec<PageLabel>,
-        pdf_bytes: Vec<u8>,
-        page_count: usize,
-    },
-    Rendered {
-        request_id: u64,
-        fallback_findings: Vec<pj_document::FallbackFinding>,
-        diagnostics: Vec<Diagnostic>,
-        anchors: Vec<AnchorPlacement>,
-        page_labels: Vec<PageLabel>,
-        pdf_bytes: Vec<u8>,
-        page_count: usize,
-    },
-    Failed {
-        request_id: u64,
-        diagnostics: Vec<Diagnostic>,
-    },
-    FocusRendered {
-        request_id: u64,
-        focus: StructureId,
-        pdf_bytes: Vec<u8>,
-        page_count: usize,
-        focus_page: usize,
-    },
-    FocusFailed {
-        request_id: u64,
-        focus: StructureId,
-        message: String,
-    },
-}
-
 /// Commands sent from UI to worker
 #[derive(Debug)]
 pub enum PdfCommand {
@@ -130,8 +35,12 @@ pub enum PdfCommand {
     TypesetLoadEditable {
         path: PathBuf,
     },
+    /// Hand a Calibre-produced PDF to Imposition without routing it through
+    /// the authoring or renderer pipeline.
     #[cfg(not(target_arch = "wasm32"))]
-    Typeset(TypesetCommand),
+    TypesetUsePdfForImpose {
+        path: PathBuf,
+    },
     FlashcardsLoadCsv {
         input_path: PathBuf,
         /// Whether the first row names the columns (vs. being data).
@@ -265,8 +174,6 @@ pub enum PdfCommand {
 pub enum PdfUpdate {
     /// Final lifecycle event for success, error, or supersession in a job lane.
     JobFinished,
-    #[cfg(not(target_arch = "wasm32"))]
-    Typeset(TypesetUpdate),
     Progress {
         operation: String,
         current: usize,

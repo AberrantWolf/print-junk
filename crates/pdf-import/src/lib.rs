@@ -17,7 +17,9 @@ mod archive;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use pj_document::{AssetResolver, InputFormat};
+use pj_document::{
+    AssetResolver, EPUB_TO_PDF_GUIDANCE, InputFormat, SourceFileKind, classify_source_extension,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -72,8 +74,8 @@ pub struct AssetReport {
 /// `pdf_typeset` importer. The payload is HTML or Markdown per [`Imported::kind`].
 pub struct Imported {
     pub payload: String,
-    /// Which importer the payload feeds (HTML for URLs/arXiv, Markdown for a
-    /// local `.md` file).
+    /// Which importer the payload feeds (HTML for URLs/arXiv, or the format
+    /// selected from a supported local authoring extension).
     pub kind: InputFormat,
     /// The resolved URL the payload came from (`None` for a local file).
     pub source_url: Option<String>,
@@ -119,31 +121,29 @@ enum Base {
 pub fn fetch(source: &str) -> Result<Imported, ImportError> {
     let source = source.trim();
 
-    // 1. Local file. A `.md` file feeds the Markdown importer; anything else is
-    // treated as HTML.
+    // 1. Local file. Route every accepted extension through the same source
+    // classifier used by the GUI and CLI.
     let path = Path::new(source);
     if path.exists() {
-        if path
+        let extension = path
             .extension()
             .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("epub"))
-        {
-            return Err(ImportError::Invalid(
-                "EPUB is binary; use fetch_epub or fetch_publication".into(),
-            ));
-        }
+            .unwrap_or("");
+        let kind = match classify_source_extension(extension) {
+            Some(SourceFileKind::Authoring(kind)) => kind,
+            Some(SourceFileKind::Ebook) => {
+                return Err(ImportError::Invalid(EPUB_TO_PDF_GUIDANCE.into()));
+            }
+            None => {
+                return Err(ImportError::Invalid(format!(
+                    "Unsupported authoring source .{extension}. Use plain text, Markdown, or HTML; open finished PDFs in Imposition."
+                )));
+            }
+        };
         let payload = std::fs::read_to_string(path)?;
         let dir = path
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let kind = match path
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(InputFormat::from_extension)
-        {
-            Some(InputFormat::Markdown) => InputFormat::Markdown,
-            _ => InputFormat::Html,
-        };
         return Ok(Imported::new(payload, kind, None, Base::Dir(dir)));
     }
 
@@ -182,51 +182,6 @@ pub fn fetch(source: &str) -> Result<Imported, ImportError> {
         Some(source.to_string()),
         Base::Url(base),
     ))
-}
-
-/// Acquire and parse a local EPUB publication.
-pub fn fetch_epub(source: &str) -> Result<pj_epub::EpubPublication, ImportError> {
-    let path = Path::new(source.trim());
-    if !path.exists() {
-        return Err(ImportError::Invalid(format!(
-            "EPUB file does not exist: {source}"
-        )));
-    }
-    let bytes = std::fs::read(path)?;
-    pj_epub::import_epub(
-        &bytes,
-        pj_document::SourceRef::Local {
-            path: path.to_string_lossy().into_owned(),
-        },
-    )
-    .map_err(|error| ImportError::Invalid(error.to_string()))
-}
-
-/// Parse already-acquired EPUB bytes. Portable projects use this path so an
-/// embedded source can reopen offline without first being extracted to disk.
-pub fn import_epub_bytes(
-    bytes: &[u8],
-    source: pj_document::SourceRef,
-) -> Result<pj_epub::EpubPublication, ImportError> {
-    pj_epub::import_epub(bytes, source).map_err(|error| ImportError::Invalid(error.to_string()))
-}
-
-/// Production revalidation for a local EPUB snapshot. Embedded portable
-/// projects intentionally use their embedded source and need no original path.
-pub fn validate_local_epub_snapshot(
-    publication: &pj_document::Publication,
-) -> Result<(), ImportError> {
-    let Some(pj_document::SourceRef::Local { path }) = &publication.source else {
-        return Ok(());
-    };
-    let bytes = std::fs::read(path).map_err(|error| ImportError::Invalid(format!("Could not verify source {path}: {error}. Reload the source or open a portable project with embedded content.")))?;
-    let current = import_epub_bytes(&bytes, pj_document::SourceRef::Local { path: path.clone() })?;
-    if current.publication.content_fingerprint() != publication.content_fingerprint() {
-        return Err(ImportError::Invalid(format!(
-            "Source {path} changed since the preview. Reload it and regenerate the preview and presentation approvals before production output."
-        )));
-    }
-    Ok(())
 }
 
 impl Imported {
@@ -333,7 +288,7 @@ impl AssetResolver for Imported {
 #[cfg(test)]
 mod tests {
     use super::{arxiv_id, fetch};
-    use pj_document::InputFormat;
+    use pj_document::{EPUB_TO_PDF_GUIDANCE, InputFormat};
 
     #[test]
     fn recognizes_arxiv_forms() {
@@ -375,6 +330,27 @@ mod tests {
         assert_eq!(
             fetch(html.to_str().unwrap()).unwrap().kind,
             InputFormat::Html
+        );
+
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, "plain notes\n").unwrap();
+        assert_eq!(
+            fetch(text.to_str().unwrap()).unwrap().kind,
+            InputFormat::Plaintext
+        );
+
+        let epub = dir.join("book.epub");
+        std::fs::write(&epub, b"not read by the authoring importer").unwrap();
+        let error = fetch(epub.to_str().unwrap()).err().expect("reject epub");
+        assert!(error.to_string().contains(EPUB_TO_PDF_GUIDANCE));
+
+        let pdf = dir.join("book.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+        let error = fetch(pdf.to_str().unwrap()).err().expect("reject pdf");
+        assert!(
+            error
+                .to_string()
+                .contains("open finished PDFs in Imposition")
         );
 
         std::fs::remove_dir_all(&dir).ok();

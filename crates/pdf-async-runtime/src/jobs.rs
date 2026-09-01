@@ -18,7 +18,6 @@ pub enum DestinationId {
     Flashcards,
     Imposition,
     Typesetting,
-    FocusProof,
     Project,
     ViewerDocument(DocumentId),
 }
@@ -27,7 +26,6 @@ pub enum RequestLane {
     Import,
     Analysis,
     Preview,
-    Focus,
     Export,
     Save,
     ViewerLoad,
@@ -140,10 +138,7 @@ impl CommandSender {
                 latest.destination == context.destination
                     && matches!(
                         latest.lane,
-                        RequestLane::Import
-                            | RequestLane::Preview
-                            | RequestLane::Focus
-                            | RequestLane::ViewerLoad
+                        RequestLane::Import | RequestLane::Preview | RequestLane::ViewerLoad
                     )
                     && latest.request.0 > context.request.0
             })
@@ -180,11 +175,9 @@ impl CommandSender {
         {
             let mut coordinator = self.coordinator.lock().expect("job coordinator poisoned");
             if lane == RequestLane::Import {
-                coordinator.latest.retain(|(target, _), _| {
-                    *target != destination
-                        && !(destination == DestinationId::Typesetting
-                            && *target == DestinationId::FocusProof)
-                });
+                coordinator
+                    .latest
+                    .retain(|(target, _), _| *target != destination);
             }
             coordinator.next_request = coordinator
                 .next_request
@@ -296,33 +289,14 @@ impl PdfCommand {
             }
             Self::ViewerClose { doc_id } => (D::ViewerDocument(*doc_id), L::Close, None),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Typeset(command) => match command {
-                crate::TypesetCommand::Import { request_id, .. } => {
-                    (D::Typesetting, L::Import, Some(*request_id))
-                }
-                crate::TypesetCommand::Render {
-                    request_id, target, ..
-                } => (
-                    D::Typesetting,
-                    if matches!(target, crate::TypesetTarget::Preview) {
-                        L::Preview
-                    } else {
-                        L::Export
-                    },
-                    Some(*request_id),
-                ),
-                crate::TypesetCommand::RenderFocus { request_id, .. } => {
-                    (D::FocusProof, L::Focus, Some(*request_id))
-                }
-            },
-            #[cfg(not(target_arch = "wasm32"))]
             Self::TypesetGeneratePreview { .. } | Self::TypesetCompileImported { .. } => {
                 (D::Typesetting, L::Preview, None)
             }
             #[cfg(not(target_arch = "wasm32"))]
             Self::TypesetImport { .. }
             | Self::TypesetReconvert { .. }
-            | Self::TypesetLoadEditable { .. } => (D::Typesetting, L::Import, None),
+            | Self::TypesetLoadEditable { .. }
+            | Self::TypesetUsePdfForImpose { .. } => (D::Typesetting, L::Import, None),
             #[cfg(not(target_arch = "wasm32"))]
             Self::TypesetGenerate { .. }
             | Self::TypesetSendToImpose { .. }

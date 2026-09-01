@@ -6,8 +6,9 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-serde = { workspace = true, features = ["derive", "rc"] }
-sha2.workspace = true
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
 serde_json.workspace = true
 
 [lints]

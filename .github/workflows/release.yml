@@ -24,10 +24,10 @@ jobs:
             runner: ubuntu-latest
             display_name: linux-x64
           - target: x86_64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             display_name: macos-x64
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15
             display_name: macos-arm64
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
@@ -121,8 +121,6 @@ jobs:
           mkdir -p "$APP/Contents/MacOS"
           mkdir -p "$APP/Contents/Resources"
 
-          # The render engine is pure Rust (junk-libs-platen) — the binary is
-          # self-contained, nothing to bundle into Frameworks.
           cp "target/${{ matrix.target }}/release/print-junk-gui" "$APP/Contents/MacOS/"
           cp "crates/print-junk-gui/assets/icon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
@@ -139,7 +137,7 @@ jobs:
         run: |
           ENTITLEMENTS="crates/print-junk-gui/assets/entitlements.plist"
 
-          # Sign the binary, then the bundle (no bundled libraries to sign).
+          # Sign the GUI executable, then its bundle.
           codesign --force --options runtime --timestamp \
             --entitlements "$ENTITLEMENTS" \
             --sign "$MACOS_SIGN_IDENTITY" \
@@ -186,8 +184,6 @@ jobs:
 
           mkdir -p "$APPDIR/usr/bin"
 
-          # The render engine is pure Rust (junk-libs-platen) — the binary is
-          # self-contained, no usr/lib payload or rpath fixes needed.
           cp "target/${{ matrix.target }}/release/print-junk-gui" "$APPDIR/usr/bin/"
           cp "crates/print-junk-gui/assets/print-junk-gui.desktop" "$APPDIR/"
           cp "crates/print-junk-gui/assets/icon-256.png" "$APPDIR/print-junk-gui.png"
@@ -210,8 +206,6 @@ jobs:
           $Version = "$env:GITHUB_REF_NAME"
           $GuiDir = "Print-Junk-${Version}-${{ matrix.display_name }}"
           New-Item -ItemType Directory -Path $GuiDir
-          # The render engine is pure Rust (junk-libs-platen) — the .exe is
-          # self-contained, no DLL to ship alongside it.
           Copy-Item "target\${{ matrix.target }}\release\print-junk-gui.exe" "$GuiDir\"
           Compress-Archive -Path "$GuiDir\*" -DestinationPath "${GuiDir}.zip"
           echo "GUI_ARCHIVE=${GuiDir}.zip" | Out-File -FilePath $env:GITHUB_ENV -Append

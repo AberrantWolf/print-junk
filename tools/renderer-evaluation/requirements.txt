@@ -1,3 +1,0 @@
-# Output QA only, not application runtime dependencies.
-pypdf==6.16.2
-Pillow==12.3.0

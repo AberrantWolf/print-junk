@@ -2,40 +2,47 @@
 
 ## From a release
 
-Download from the [Releases page](https://github.com/AberrantWolf/print-junk/releases). The GUI and CLI are separate downloads.
+Download the GUI or CLI from the [Releases page](https://github.com/AberrantWolf/print-junk/releases).
 
-### GUI (Print Junk)
+### GUI
 
 | Platform | Download | Install |
-|----------|----------|---------|
-| macOS (Apple Silicon) | `Print-Junk-vX.Y.Z-macos-arm64.zip` | Unzip, drag **Print Junk.app** to Applications |
-| macOS (Intel) | `Print-Junk-vX.Y.Z-macos-x64.zip` | Unzip, drag **Print Junk.app** to Applications |
-| Linux (x64) | `Print-Junk-vX.Y.Z-linux-x64.AppImage` | `chmod +x` the file, then double-click or run it |
-| Windows (x64) | `Print-Junk-vX.Y.Z-windows-x64.zip` | Unzip, run `print-junk-gui.exe` |
+|---|---|---|
+| macOS Apple Silicon | `Print-Junk-vX.Y.Z-macos-arm64.zip` | Unzip and drag **Print Junk.app** to Applications. |
+| macOS Intel | `Print-Junk-vX.Y.Z-macos-x64.zip` | Unzip and drag **Print Junk.app** to Applications. |
+| Linux x64 | `Print-Junk-vX.Y.Z-linux-x64.AppImage` | `chmod +x` the file, then run it. |
+| Windows x64 | `Print-Junk-vX.Y.Z-windows-x64.zip` | Unzip and run `print-junk-gui.exe`. |
 
-### CLI (pdft)
+### CLI
 
 | Platform | Download |
-|----------|----------|
-| macOS (Apple Silicon) | `pdft-vX.Y.Z-macos-arm64.tar.gz` |
-| macOS (Intel) | `pdft-vX.Y.Z-macos-x64.tar.gz` |
-| Linux (x64) | `pdft-vX.Y.Z-linux-x64.tar.gz` |
-| Windows (x64) | `pdft-vX.Y.Z-windows-x64.zip` |
+|---|---|
+| macOS Apple Silicon | `pdft-vX.Y.Z-macos-arm64.tar.gz` |
+| macOS Intel | `pdft-vX.Y.Z-macos-x64.tar.gz` |
+| Linux x64 | `pdft-vX.Y.Z-linux-x64.tar.gz` |
+| Windows x64 | `pdft-vX.Y.Z-windows-x64.zip` |
 
-Extract and place `pdft` somewhere on your PATH.
+Extract `pdft` somewhere on your `PATH`. It has no bundled Python or publisher-renderer runtime.
 
-### Platform notes
+## Ebook input
 
-#### macOS Gatekeeper
+Print Junk accepts PDF as the ebook-to-print handoff. It does not open EPUB files.
 
-Since the app isn't signed yet, macOS may block it. To allow it:
+Install [Calibre](https://calibre-ebook.com/download) separately if you need to convert an ebook. Export a single-page PDF at the intended finished size, inspect it, then open that PDF in Print Junk's Imposition mode. Do not pre-impose spreads or add printer marks in Calibre.
 
-- Right-click the app and select "Open", or
-- Run `xattr -cr "Print Junk.app"` in Terminal
+## Platform notes
 
-#### Linux dependencies
+### macOS Gatekeeper
 
-The AppImage bundles its dependencies, but if you run the binary directly you may need:
+If the unsigned app is blocked, right-click the app and select **Open**, or run:
+
+```bash
+xattr -cr "Print Junk.app"
+```
+
+### Linux runtime dependencies
+
+The AppImage bundles its dependencies. A directly installed binary may need:
 
 ```bash
 # Debian/Ubuntu
@@ -48,38 +55,25 @@ sudo dnf install libxcb libxkbcommon mesa-libGL gtk3
 sudo pacman -S libxcb libxkbcommon mesa gtk3
 ```
 
-#### Windows
+### Windows
 
-You may need the [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) if it isn't already installed.
+Install the [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) if it is not already present.
 
 ## From source
 
-### Supported platforms
-
-| Platform | Architectures |
-|----------|---------------|
-| macOS | Intel (x64), Apple Silicon (arm64) |
-| Linux | x64, arm64 |
-| Windows | x64, x86, arm64 |
-
-### Building
+Supported release targets are macOS Intel/Apple Silicon, Linux x64, and Windows x64.
 
 ```bash
-cargo build --release
+cargo build --release --locked
 ```
-
-PDF rendering is pure Rust (the shared `junk-libs-platen` crate) — no binary
-downloads, no bundled libraries, no manual setup.
 
 To build without the PDF viewer:
 
 ```bash
-cargo build --release --no-default-features
+cargo build --release --no-default-features --locked
 ```
 
-### Linux build dependencies
-
-In addition to the runtime libraries above, you need development headers:
+Linux GUI development headers:
 
 ```bash
 # Debian/Ubuntu
@@ -89,6 +83,4 @@ sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
 
 ## Troubleshooting
 
-### Getting help
-
-Open an issue with your OS, architecture (`uname -m`), and the full error message.
+When reporting a problem, include the operating system, architecture (`uname -m` where available), the complete error, and whether the input is an authored source or a finished PDF.

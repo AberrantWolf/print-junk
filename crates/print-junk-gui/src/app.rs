@@ -1,6 +1,6 @@
 use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
-use pdf_async_runtime::{ImpositionJobOptions, TypesetCommand, TypesetUpdate};
+use pdf_async_runtime::ImpositionJobOptions;
 use pdf_async_runtime::{PdfCommand, PdfUpdate};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -121,14 +121,17 @@ impl PrintJunkApp {
 
         log::info!("Print Junk GUI started");
 
-        let startup = cc
+        let mut startup = cc
             .storage
             .and_then(|s| eframe::get_value::<StartupSettings>(s, STARTUP_KEY))
             .unwrap_or_default();
+        startup.normalize_retired_ebook_labels();
 
-        let current_project_path = cc
-            .storage
-            .and_then(|s| eframe::get_value::<PathBuf>(s, CURRENT_PROJECT_KEY));
+        let current_project_path = cc.storage.and_then(|storage| {
+            eframe::get_value::<Option<PathBuf>>(storage, CURRENT_PROJECT_KEY)
+                .flatten()
+                .or_else(|| eframe::get_value::<PathBuf>(storage, CURRENT_PROJECT_KEY))
+        });
         let previous_result = cc
             .storage
             .and_then(|s| s.get_string(PREVIOUS_PROJECT_KEY))
@@ -199,10 +202,11 @@ impl PrintJunkApp {
 
         log::info!("Print Junk GUI started");
 
-        let startup = cc
+        let mut startup = cc
             .storage
             .and_then(|s| eframe::get_value::<StartupSettings>(s, STARTUP_KEY))
             .unwrap_or_default();
+        startup.normalize_retired_ebook_labels();
 
         Self {
             mode: startup.initial_mode(),
@@ -288,13 +292,13 @@ impl PrintJunkApp {
         // Imposition: options carry the input PDF paths; refresh stats + preview.
         self.impose_state.options = if legacy {
             log::warn!(
-                "Legacy project loaded: flashcard and typesetting settings were retained, but imposition settings were reset because professional finished-size and bleed choices require explicit review"
+                "Legacy project loaded: flashcard and authoring settings were retained, but imposition settings were reset because professional finished-size and bleed choices require explicit review"
             );
             ImpositionJobOptions::default()
         } else {
             project.impose
         };
-        self.impose_state.migration_notice = legacy.then(|| "This legacy project’s flashcard and typesetting settings were retained. Imposition settings were reset because finished-size and bleed choices now require explicit review.".to_string());
+        self.impose_state.migration_notice = legacy.then(|| "This legacy project’s flashcard and authoring settings were retained. Imposition settings were reset because finished-size and bleed choices now require explicit review.".to_string());
         self.impose_state.invalidate_preview();
         let _ = self.command_tx.send(PdfCommand::ImposeCalculateStats {
             revision: self.impose_state.preview_revision,
@@ -305,25 +309,37 @@ impl PrintJunkApp {
         let available_fonts = std::mem::take(&mut self.typesetting_state.available_fonts);
         self.typesetting_state = project.typesetting.into();
         self.typesetting_state.available_fonts = available_fonts;
-        if let Some(session) = &self.typesetting_state.publication {
-            self.typesetting_state.importing = true;
-            self.typesetting_state.publication_request_id = self
+        if self
+            .typesetting_state
+            .source_path
+            .as_ref()
+            .and_then(|path| path.extension())
+            .and_then(|extension| extension.to_str())
+            .and_then(pdf_typeset::classify_source_extension)
+            == Some(pdf_typeset::SourceFileKind::Ebook)
+        {
+            let source = self
                 .typesetting_state
-                .publication_request_id
-                .wrapping_add(1);
-            let source_bytes =
-                (!session.source_bytes.is_empty()).then(|| session.source_bytes.clone());
-            let _ = self
-                .command_tx
-                .send(PdfCommand::Typeset(TypesetCommand::Import {
-                    request_id: self.typesetting_state.publication_request_id,
-                    source: session.source.clone(),
-                    source_bytes,
-                    config: self.typesetting_state.config.clone(),
-                    style_mode: session.style_mode,
-                    experimental_fixed_layout: session.experimental_fixed_layout,
-                }));
-        } else if let Some(import) = &self.typesetting_state.import
+                .source_path
+                .take()
+                .expect("checked source path")
+                .to_string_lossy()
+                .into_owned();
+            self.typesetting_state.retired_ebook_source = Some(source.clone());
+            self.typesetting_state.import_error = Some(format!(
+                "This session referenced {source}. {}",
+                pdf_typeset::EPUB_TO_PDF_GUIDANCE
+            ));
+            self.typesetting_state.workspace = crate::views::TypesettingWorkspace::Source;
+        }
+        if let Some(source) = &self.typesetting_state.retired_ebook_source {
+            self.typesetting_state.import_error = Some(format!(
+                "This project referenced {source}. {}",
+                pdf_typeset::EPUB_TO_PDF_GUIDANCE
+            ));
+            self.typesetting_state.workspace = crate::views::TypesettingWorkspace::Source;
+        }
+        if let Some(import) = &self.typesetting_state.import
             && import.payload.is_empty()
         {
             self.typesetting_state.importing = true;
@@ -612,19 +628,7 @@ impl eframe::App for PrintJunkApp {
                         .send(PdfCommand::FlashcardsLoadConfig { path });
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                Mode::Typesetting
-                    if matches!(
-                        ext,
-                        "md" | "markdown"
-                            | "mdown"
-                            | "mkd"
-                            | "txt"
-                            | "text"
-                            | "html"
-                            | "htm"
-                            | "xhtml"
-                    ) =>
-                {
+                Mode::Typesetting if pdf_typeset::classify_source_extension(ext).is_some() => {
                     log::info!("Loading typesetting source: {}", path.display());
                     self.typesetting_state
                         .load_source_file(path, &self.command_tx);
@@ -731,10 +735,6 @@ impl eframe::App for PrintJunkApp {
                             pdf_async_runtime::DestinationId::Typesetting,
                             pdf_async_runtime::RequestLane::Import,
                         ) => self.typesetting_state.importing = false,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        (pdf_async_runtime::DestinationId::FocusProof, _) => {
-                            self.typesetting_state.focus_preview_rendering = false;
-                        }
                         _ => {}
                     }
                 }
@@ -842,176 +842,6 @@ impl eframe::App for PrintJunkApp {
                     self.impose_state.plan = Some(*plan);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                PdfUpdate::Typeset(update) => match update {
-                    TypesetUpdate::Imported {
-                        request_id,
-                        fallback_findings,
-                        source,
-                        source_bytes,
-                        publication,
-                        style_mode,
-                        diagnostics,
-                        anchors,
-                        page_labels,
-                        pdf_bytes,
-                        page_count,
-                    } => {
-                        self.typesetting_state.importing = false;
-                        self.typesetting_state.preview_rendering = false;
-                        self.typesetting_state.preview_rendered_revision = request_id;
-                        self.typesetting_state.import_error = None;
-                        self.typesetting_state.preview_page_count = page_count;
-                        self.typesetting_state.preview_anchors = anchors;
-                        self.typesetting_state.preview_page_labels = page_labels;
-                        self.typesetting_state.import = None;
-                        let experimental_fixed_layout = self
-                            .typesetting_state
-                            .publication
-                            .as_ref()
-                            .filter(|session| session.source == source)
-                            .is_some_and(|session| session.experimental_fixed_layout);
-                        let accepted_fallbacks = self
-                            .typesetting_state
-                            .publication
-                            .as_ref()
-                            .filter(|session| session.source == source)
-                            .map(|session| session.accepted_fallbacks.clone())
-                            .unwrap_or_default();
-                        self.typesetting_state.publication =
-                            Some(crate::views::PublicationSession {
-                                source,
-                                style_mode,
-                                experimental_fixed_layout,
-                                overrides: std::collections::HashMap::new(),
-                                diagnostics,
-                                fallback_findings,
-                                accepted_fallbacks,
-                                source_bytes,
-                                publication: Some(publication),
-                            });
-                        if let Some(publication) = self
-                            .typesetting_state
-                            .publication
-                            .as_ref()
-                            .and_then(|session| session.publication.as_deref())
-                        {
-                            let reconciled =
-                                self.typesetting_state.edit_plan.reconciled_for(publication);
-                            if reconciled != self.typesetting_state.edit_plan {
-                                self.typesetting_state.edit_plan = reconciled;
-                                self.typesetting_state.needs_regeneration = true;
-                            }
-                            self.typesetting_state.structure_suggestions =
-                                pj_document::analyze_structure(publication);
-                        }
-                        if !self.typesetting_state.edit_plan.operations.is_empty() {
-                            self.typesetting_state.needs_regeneration = true;
-                            self.typesetting_state.preview_rendered_revision = 0;
-                            self.typesetting_state.last_full_preview_pdf = None;
-                            self.typesetting_state.last_full_preview_context = None;
-                            self.typesetting_state.preview_anchors.clear();
-                            continue;
-                        }
-                        self.typesetting_state.last_full_preview_page_count = page_count;
-                        self.typesetting_state.last_full_preview_pdf =
-                            (!pdf_bytes.is_empty()).then(|| pdf_bytes.clone());
-                        self.typesetting_state.last_full_preview_context = Some(context);
-                        if !pdf_bytes.is_empty() {
-                            let _ = self.command_tx.followup(
-                                context,
-                                PdfCommand::ViewerLoadBytes {
-                                    pdf_bytes,
-                                    page_count,
-                                },
-                            );
-                        }
-                    }
-                    TypesetUpdate::Rendered {
-                        request_id,
-                        fallback_findings,
-                        diagnostics,
-                        anchors,
-                        page_labels,
-                        pdf_bytes,
-                        page_count,
-                    } => {
-                        self.typesetting_state.preview_rendering = false;
-                        self.typesetting_state.preview_rendered_revision = request_id;
-                        if let Some(session) = self.typesetting_state.publication.as_mut() {
-                            session.diagnostics = diagnostics;
-                            session.fallback_findings = fallback_findings;
-                        }
-                        self.typesetting_state.preview_page_count = page_count;
-                        self.typesetting_state.preview_anchors = anchors;
-                        self.typesetting_state.preview_page_labels = page_labels;
-                        self.typesetting_state.last_full_preview_page_count = page_count;
-                        self.typesetting_state.last_full_preview_pdf = Some(pdf_bytes.clone());
-                        self.typesetting_state.last_full_preview_context = Some(context);
-                        if self.typesetting_state.focused_preview.is_none() {
-                            let _ = self.command_tx.followup(
-                                context,
-                                PdfCommand::ViewerLoadBytes {
-                                    pdf_bytes,
-                                    page_count,
-                                },
-                            );
-                        }
-                    }
-                    TypesetUpdate::Failed {
-                        request_id: _,
-                        diagnostics,
-                    } => {
-                        self.typesetting_state.preview_rendering = false;
-                        if let Some(session) = self.typesetting_state.publication.as_mut() {
-                            session.diagnostics = diagnostics;
-                        }
-                    }
-                    TypesetUpdate::FocusRendered {
-                        request_id,
-                        focus,
-                        pdf_bytes,
-                        page_count,
-                        focus_page,
-                    } => {
-                        if request_id != self.typesetting_state.focus_preview_request_id {
-                            continue;
-                        }
-                        self.typesetting_state.focus_preview_rendering = false;
-                        self.typesetting_state.focus_preview_error = None;
-                        if let Some(preview) = self.typesetting_state.focused_preview.as_mut()
-                            && preview.focus == focus
-                        {
-                            preview.page_count = page_count;
-                            self.typesetting_state.pending_preview_page = Some(focus_page);
-                            let _ = self.command_tx.followup(
-                                context,
-                                PdfCommand::ViewerLoadBytes {
-                                    pdf_bytes,
-                                    page_count,
-                                },
-                            );
-                        }
-                    }
-                    TypesetUpdate::FocusFailed {
-                        request_id,
-                        focus,
-                        message,
-                    } => {
-                        if request_id != self.typesetting_state.focus_preview_request_id {
-                            continue;
-                        }
-                        self.typesetting_state.focus_preview_rendering = false;
-                        if self
-                            .typesetting_state
-                            .focused_preview
-                            .as_ref()
-                            .is_some_and(|preview| preview.focus == focus)
-                        {
-                            self.typesetting_state.focus_preview_error = Some(message);
-                        }
-                    }
-                },
-                #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetEditableLoaded { path, text } => {
                     if self.typesetting_state.source_path.as_ref() == Some(&path) {
                         if self.typesetting_state.source_text.is_empty() {
@@ -1056,7 +886,6 @@ impl eframe::App for PrintJunkApp {
                     self.typesetting_state.importing = false;
                     self.typesetting_state.import_error = None;
                     self.typesetting_state.preview_page_count = page_count;
-                    self.typesetting_state.publication = None;
                     // Mirror the worker's title defaulting (the preview was compiled
                     // with it), so the Document section shows the effective title and
                     // later recompiles agree with what's on screen.
@@ -1161,27 +990,14 @@ impl eframe::App for PrintJunkApp {
                         let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
                         continue;
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if (context.destination == DestinationId::FocusProof
-                        && (self.typesetting_state.focused_preview.is_none()
-                            || context.revision.0
-                                != self.typesetting_state.focus_preview_request_id))
-                        || (context.destination == DestinationId::Typesetting
-                            && self.typesetting_state.focused_preview.is_some())
-                    {
-                        let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
-                        continue;
-                    }
                     let is_standalone_viewer = context.destination == DestinationId::Viewer;
                     #[cfg(not(target_arch = "wasm32"))]
-                    let pending_typeset_page = if matches!(
-                        context.destination,
-                        DestinationId::Typesetting | DestinationId::FocusProof
-                    ) {
-                        self.typesetting_state.pending_preview_page.take()
-                    } else {
-                        None
-                    };
+                    let pending_typeset_page =
+                        if matches!(context.destination, DestinationId::Typesetting) {
+                            self.typesetting_state.pending_preview_page.take()
+                        } else {
+                            None
+                        };
                     // Cloned up front so we can hand it to a new ViewerState without
                     // a second borrow of `self` while `viewer_ref` is held.
                     let command_tx = self.command_tx.clone();
@@ -1191,9 +1007,7 @@ impl eframe::App for PrintJunkApp {
                         DestinationId::Flashcards => &mut self.flashcard_state.preview_viewer,
                         DestinationId::Imposition => &mut self.impose_state.preview_viewer,
                         #[cfg(not(target_arch = "wasm32"))]
-                        DestinationId::Typesetting | DestinationId::FocusProof => {
-                            &mut self.typesetting_state.preview_viewer
-                        }
+                        DestinationId::Typesetting => &mut self.typesetting_state.preview_viewer,
                         // Typesetting can't run on wasm, so it never loads a preview;
                         // map to the standalone viewer to keep the match exhaustive.
                         _ => &mut self.viewer_state,
@@ -1536,7 +1350,7 @@ impl eframe::App for PrintJunkApp {
                     show_typesetting(ui, &mut self.typesetting_state, &self.command_tx);
                     #[cfg(target_arch = "wasm32")]
                     ui.centered_and_justified(|ui| {
-                        ui.label("Typesetting is only available in the desktop app.");
+                        ui.label("Authoring is only available in the desktop app.");
                     });
                 }
             }
@@ -1587,11 +1401,11 @@ impl eframe::App for PrintJunkApp {
             PROJECT_KEY,
             &crate::project::session_settings(&self.project_ref()),
         );
-        // Remember which `.pjproj` is being edited so Cmd+S re-saves it.
+        // Remember which `.pjproj` is being edited so Cmd+S re-saves it. Store
+        // `None` too; otherwise a new project inherits the previous launch's
+        // path because eframe Storage has no remove operation.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(path) = &self.current_project_path {
-            eframe::set_value(storage, CURRENT_PROJECT_KEY, path);
-        }
+        eframe::set_value(storage, CURRENT_PROJECT_KEY, &self.current_project_path);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(project) = &self.previous_project {
             eframe::set_value(storage, PREVIOUS_PROJECT_KEY, project);

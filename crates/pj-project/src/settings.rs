@@ -3,7 +3,6 @@
 use pdf_flashcards::{ColumnRole, Duplex, MeasurementSystem};
 use pdf_typeset::{InputFormat, TypesetConfig};
 use pdf_units::PaperSize;
-use pj_document::{Diagnostic, FallbackFinding, Publication, PublicationEditPlan, StyleMode};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
@@ -74,7 +73,9 @@ impl Default for FlashcardSettings {
 pub enum TypesettingWorkspace {
     #[default]
     Source,
-    Structure,
+    /// Reads the retired v6 structure workspace and is normalized to Source.
+    #[serde(rename = "structure")]
+    LegacyStructure,
     Style,
     Output,
 }
@@ -113,22 +114,6 @@ pub fn deserialize_legacy_assets<'de, D: serde::Deserializer<'de>>(
         .map(Arc::new)
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PublicationSource {
-    pub source: String,
-    pub style_mode: StyleMode,
-    pub experimental_fixed_layout: bool,
-    pub overrides: SectionOverrides,
-    pub diagnostics: Vec<Diagnostic>,
-    pub fallback_findings: Vec<FallbackFinding>,
-    pub accepted_fallbacks: Vec<String>,
-    #[serde(skip_serializing)]
-    pub source_bytes: Arc<Vec<u8>>,
-    #[serde(skip)]
-    pub publication: Option<Arc<Publication>>,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TypesettingSettings {
@@ -138,12 +123,13 @@ pub struct TypesettingSettings {
     pub format: InputFormat,
     pub config: TypesetConfig,
     pub include_imported_sources: bool,
-    pub edit_plan: PublicationEditPlan,
     pub workspace: TypesettingWorkspace,
     pub preview_visible: bool,
-    pub structure_inspector_open: bool,
     pub import: Option<ImportedSource>,
-    pub publication: Option<PublicationSource>,
+    /// Source path retained when a v6 project used the retired EPUB workflow.
+    /// The UI presents the Calibre-to-PDF recovery path and never interprets it
+    /// as an authoring source.
+    pub retired_ebook_source: Option<String>,
 }
 impl Default for TypesettingSettings {
     fn default() -> Self {
@@ -153,12 +139,10 @@ impl Default for TypesettingSettings {
             format: InputFormat::Markdown,
             config: TypesetConfig::default(),
             include_imported_sources: true,
-            edit_plan: PublicationEditPlan::default(),
             workspace: TypesettingWorkspace::Source,
             preview_visible: true,
-            structure_inspector_open: false,
             import: None,
-            publication: None,
+            retired_ebook_source: None,
         }
     }
 }

@@ -26,8 +26,7 @@ fn main() {
     }
 
     // This build script only generates icon assets and embeds Windows
-    // resources. PDF rendering is pure Rust (junk-libs-platen) — nothing to
-    // download or link.
+    // resources. The PDF viewer and authoring pipeline need no bundled runtime.
 }
 
 fn generate_icons(workspace_root: &Path, manifest_dir: &Path) {

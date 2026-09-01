@@ -1,7 +1,7 @@
 //! UI ↔ project DTO adapters. No archive I/O or migration policy lives here.
 use crate::views::flashcards::SizingMode;
-use crate::views::{FlashcardState, ImportSession, PublicationSession, TypesettingState};
-use pj_project::{FlashcardSettings, ImportedSource, PublicationSource, TypesettingSettings};
+use crate::views::{FlashcardState, ImportSession, TypesettingState};
+use pj_project::{FlashcardSettings, ImportedSource, TypesettingSettings};
 
 pub(super) fn flashcard_settings(
     state: &FlashcardState,
@@ -76,17 +76,15 @@ pub(super) fn typesetting_settings(
         format: state.format,
         config: state.config.clone(),
         include_imported_sources: state.include_imported_sources,
-        edit_plan: state.edit_plan.clone(),
         workspace: state.workspace,
         preview_visible: state.preview_visible,
-        structure_inspector_open: state.structure_inspector_open,
         source_text: if include_editable {
             state.source_text.clone()
         } else {
             String::new()
         },
         import: state.import.as_ref().map(ImportedSource::from),
-        publication: state.publication.as_ref().map(PublicationSource::from),
+        retired_ebook_source: state.retired_ebook_source.clone(),
     }
 }
 impl From<TypesettingSettings> for TypesettingState {
@@ -96,13 +94,11 @@ impl From<TypesettingSettings> for TypesettingState {
             format: settings.format,
             config: settings.config,
             include_imported_sources: settings.include_imported_sources,
-            edit_plan: settings.edit_plan,
             workspace: settings.workspace,
             preview_visible: settings.preview_visible,
-            structure_inspector_open: settings.structure_inspector_open,
             source_text: settings.source_text,
             import: settings.import.map(ImportSession::from),
-            publication: settings.publication.map(PublicationSession::from),
+            retired_ebook_source: settings.retired_ebook_source,
             needs_regeneration: true,
             ..Self::with_fonts(Vec::new())
         }
@@ -130,36 +126,6 @@ impl From<ImportedSource> for ImportSession {
             overrides: settings.overrides,
             asset_report: settings.asset_report,
             ..Self::default()
-        }
-    }
-}
-impl From<&PublicationSession> for PublicationSource {
-    fn from(state: &PublicationSession) -> Self {
-        Self {
-            source: state.source.clone(),
-            style_mode: state.style_mode,
-            experimental_fixed_layout: state.experimental_fixed_layout,
-            overrides: state.overrides.clone(),
-            diagnostics: state.diagnostics.clone(),
-            fallback_findings: state.fallback_findings.clone(),
-            accepted_fallbacks: state.accepted_fallbacks.clone(),
-            source_bytes: state.source_bytes.clone(),
-            publication: state.publication.clone(),
-        }
-    }
-}
-impl From<PublicationSource> for PublicationSession {
-    fn from(settings: PublicationSource) -> Self {
-        Self {
-            source: settings.source,
-            style_mode: settings.style_mode,
-            experimental_fixed_layout: settings.experimental_fixed_layout,
-            overrides: settings.overrides,
-            diagnostics: settings.diagnostics,
-            fallback_findings: settings.fallback_findings,
-            accepted_fallbacks: settings.accepted_fallbacks,
-            source_bytes: settings.source_bytes,
-            publication: settings.publication,
         }
     }
 }

@@ -14,7 +14,6 @@ mod html;
 mod markup;
 mod math;
 mod outline;
-mod publication;
 mod template;
 mod typst_table;
 
@@ -27,16 +26,11 @@ pub use math::{
     MathAsset, MathPipeline, MathProfile, MathRender, MathSource, Tex2TypstRs, TexMathEngine, Tier,
 };
 pub use outline::{FRONT_MATTER_ID, OutlineEntry, SectionOverride, assemble_body};
-pub use pj_document::{AssetResolver, CapturingResolver, MapResolver, NoAssets};
 pub use pj_document::{
-    Diagnostic, FixedLayoutClass, Publication, PublicationEditPlan, Severity, StructureId,
-    StyleMode,
-};
-pub use publication::{
-    TypesetOutput, TypesetRequest, typeset_publication, typeset_publication_focus,
+    AssetResolver, CapturingResolver, EPUB_TO_PDF_GUIDANCE, MapResolver, NoAssets, SourceFileKind,
+    classify_source_extension,
 };
 
-use lopdf::dictionary;
 use typst::layout::PagedDocument;
 use typst_as_lib::typst_kit_options::TypstKitFontOptions;
 use typst_as_lib::{TypstEngine, TypstTemplateMainFile};
@@ -50,10 +44,6 @@ pub enum TypesetError {
     Pdf(String),
     #[error("generated PDF page geometry is invalid: {0}")]
     Geometry(#[from] pdf_geometry::GeometryError),
-    #[error("publication cannot be rendered safely: {0}")]
-    Unsupported(String),
-    #[error("publisher layout failed: {0}")]
-    Publisher(String),
 }
 
 /// Preferred body fonts, in order, used when no font is chosen. The first one
@@ -91,10 +81,6 @@ pub fn prepare(
             let html = markup::pagebreak_html(&input.text, &options.page_breaks);
             html::import(&html, resolver)
         }
-        InputFormat::Epub => markup::prepare_plaintext(
-            "EPUB input must be imported through pj-epub before typesetting.",
-            &options.page_breaks,
-        ),
     };
     let s = doc.stats;
     log::info!(
@@ -207,155 +193,6 @@ pub(crate) fn finalize_pdf(bytes: &[u8]) -> Result<Vec<u8>, TypesetError> {
     Ok(output)
 }
 
-/// Add folios after layout so Publisher output does not depend on a browser
-/// backend's generated-content font machinery. The standard PDF font keeps the
-/// result deterministic and avoids malformed `ToUnicode` maps from page counters.
-pub(crate) fn add_page_numbers(
-    bytes: &[u8],
-    config: &TypesetConfig,
-) -> Result<Vec<u8>, TypesetError> {
-    if !config.page_numbers {
-        return Ok(bytes.to_vec());
-    }
-
-    let mut pdf =
-        lopdf::Document::load_mem(bytes).map_err(|error| TypesetError::Pdf(error.to_string()))?;
-    let font_id = pdf.add_object(lopdf::dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
-    let geometries = pdf_geometry::analyze_document(&pdf)?;
-    let footer_offset = (config.margin_bottom_mm * 72.0 / 25.4 * 0.45).max(6.0);
-    let pages: Vec<_> = pdf.get_pages().into_iter().collect();
-    for ((physical_page, page_id), geometry) in pages.into_iter().zip(geometries) {
-        let existing = pdf
-            .get_page_content(page_id)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?;
-        if existing.is_empty() {
-            continue;
-        }
-        install_page_number_font(&mut pdf, page_id, font_id)?;
-        let label = physical_page.to_string();
-        let approximate_width = label.len() as f64 * 5.004;
-        let x = geometry.media_box.min.x.points() + geometry.media_box.width().points() / 2.0
-            - approximate_width / 2.0;
-        let footer_y = geometry.media_box.min.y.points() + f64::from(footer_offset);
-        let content = lopdf::content::Content {
-            operations: vec![
-                lopdf::content::Operation::new("q", vec![]),
-                lopdf::content::Operation::new("BT", vec![]),
-                lopdf::content::Operation::new(
-                    "Tf",
-                    vec![lopdf::Object::Name(b"PJPageNumber".to_vec()), 9.0.into()],
-                ),
-                lopdf::content::Operation::new("rg", vec![0.0.into(), 0.0.into(), 0.0.into()]),
-                lopdf::content::Operation::new("Td", vec![x.into(), footer_y.into()]),
-                lopdf::content::Operation::new("Tj", vec![lopdf::Object::string_literal(label)]),
-                lopdf::content::Operation::new("ET", vec![]),
-                lopdf::content::Operation::new("Q", vec![]),
-            ],
-        }
-        .encode()
-        .map_err(|error| TypesetError::Pdf(error.to_string()))?;
-        pdf.add_page_contents(page_id, content)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?;
-    }
-    let mut output = Vec::new();
-    pdf.save_to(&mut output)
-        .map_err(|error| TypesetError::Pdf(error.to_string()))?;
-    Ok(output)
-}
-
-fn install_page_number_font(
-    pdf: &mut lopdf::Document,
-    page_id: lopdf::ObjectId,
-    font_id: lopdf::ObjectId,
-) -> Result<(), TypesetError> {
-    let direct_resource = pdf
-        .get_dictionary(page_id)
-        .ok()
-        .and_then(|page| page.get(b"Resources").ok())
-        .and_then(|resources| match resources {
-            lopdf::Object::Reference(id) => Some((false, Some(*id))),
-            lopdf::Object::Dictionary(_) => Some((true, None)),
-            _ => None,
-        });
-    let inherited_resource = if direct_resource.is_none() {
-        pdf.get_page_resources(page_id)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?
-            .1
-            .first()
-            .copied()
-    } else {
-        None
-    };
-
-    let font_dictionary = if direct_resource.is_some_and(|(inline, _)| inline) {
-        let resources = pdf
-            .get_object_mut(page_id)
-            .and_then(lopdf::Object::as_dict_mut)
-            .and_then(|page| page.get_mut(b"Resources"))
-            .and_then(lopdf::Object::as_dict_mut)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?;
-        insert_font_resource(resources, font_id)
-    } else if let Some(resource_id) = direct_resource
-        .and_then(|(_, id)| id)
-        .or(inherited_resource)
-    {
-        let resources = pdf
-            .get_object_mut(resource_id)
-            .and_then(lopdf::Object::as_dict_mut)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?;
-        insert_font_resource(resources, font_id)
-    } else {
-        let resources = lopdf::dictionary! {
-            "Font" => lopdf::dictionary! {
-                "PJPageNumber" => lopdf::Object::Reference(font_id),
-            },
-        };
-        pdf.get_object_mut(page_id)
-            .and_then(lopdf::Object::as_dict_mut)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?
-            .set("Resources", resources);
-        None
-    };
-
-    if let Some(font_dictionary) = font_dictionary {
-        pdf.get_object_mut(font_dictionary)
-            .and_then(lopdf::Object::as_dict_mut)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?
-            .set("PJPageNumber", lopdf::Object::Reference(font_id));
-    }
-    Ok(())
-}
-
-fn insert_font_resource(
-    resources: &mut lopdf::Dictionary,
-    font_id: lopdf::ObjectId,
-) -> Option<lopdf::ObjectId> {
-    match resources.get_mut(b"Font") {
-        Ok(lopdf::Object::Dictionary(fonts)) => {
-            fonts.set("PJPageNumber", lopdf::Object::Reference(font_id));
-            None
-        }
-        Ok(lopdf::Object::Reference(id)) => Some(*id),
-        _ => {
-            resources.set(
-                "Font",
-                lopdf::dictionary! {
-                    "PJPageNumber" => lopdf::Object::Reference(font_id),
-                },
-            );
-            None
-        }
-    }
-}
-
-/// Typst emits a tagged pagination artifact on a parity-created otherwise-empty
-/// page. Strip content only when every operation belongs to pagination marked
-/// content, leaving ordinary pages and deliberately drawn blanks untouched.
 fn clear_pagination_only_pages(pdf: &mut lopdf::Document) -> Result<(), TypesetError> {
     let pages: Vec<_> = pdf.get_pages().into_values().collect();
     for page_id in pages {
@@ -428,6 +265,7 @@ pub fn available_font_families() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::dictionary;
 
     fn md(text: &str) -> TypesetInput {
         TypesetInput {
@@ -522,63 +360,6 @@ mod tests {
         };
         let pdf = typeset(&input, &TypesetConfig::default()).expect("typeset");
         assert!(pdf.starts_with(b"%PDF"));
-    }
-
-    #[test]
-    fn post_layout_folios_use_a_pdf_font_resource() {
-        let without_folios = TypesetConfig {
-            page_numbers: false,
-            ..TypesetConfig::default()
-        };
-        let pdf = compile_body("A publisher page.", &[], &without_folios).unwrap();
-        let with_folios = TypesetConfig {
-            page_numbers: true,
-            ..without_folios
-        };
-        let numbered = add_page_numbers(&pdf, &with_folios).unwrap();
-        let document = lopdf::Document::load_mem(&numbered).unwrap();
-        let page_id = document.get_pages()[&1];
-        let content = lopdf::content::Content::decode(
-            &document.get_page_content(page_id).expect("page content"),
-        )
-        .expect("decodable content");
-        assert!(content.operations.iter().any(|operation| {
-            operation.operator == "Tf"
-                && operation.operands.first()
-                    == Some(&lopdf::Object::Name(b"PJPageNumber".to_vec()))
-        }));
-        assert!(content.operations.iter().any(|operation| {
-            operation.operator == "Tj"
-                && operation
-                    .operands
-                    .first()
-                    .is_some_and(|operand| operand.as_str().is_ok_and(|text| text == b"1"))
-        }));
-    }
-
-    #[test]
-    fn post_layout_folios_skip_parity_blanks() {
-        let without_folios = TypesetConfig {
-            page_numbers: false,
-            ..TypesetConfig::default()
-        };
-        let pdf = compile_body(
-            "First page.\n#pagebreak(to: \"odd\")\n= Recto chapter\n",
-            &[],
-            &without_folios,
-        )
-        .unwrap();
-        let with_folios = TypesetConfig {
-            page_numbers: true,
-            ..without_folios
-        };
-        let numbered = add_page_numbers(&pdf, &with_folios).unwrap();
-        let document = lopdf::Document::load_mem(&numbered).unwrap();
-        let pages = document.get_pages();
-        assert_eq!(pages.len(), 3);
-        assert!(document.get_page_content(pages[&2]).unwrap().is_empty());
-        assert!(!document.get_page_content(pages[&1]).unwrap().is_empty());
-        assert!(!document.get_page_content(pages[&3]).unwrap().is_empty());
     }
 
     #[test]
