@@ -681,6 +681,10 @@ fn vector_mirror_commands(
     source: Rect,
     base: AffineTransform,
 ) -> String {
+    // Clips and enabled edges are in sheet coordinates. Reflect the placed
+    // source bounds in that same space, otherwise rotated pages send artwork
+    // toward a different edge and the intended bleed strip clips it away.
+    let source = base.transform_rect(source);
     let t = p.trim_rect;
     let b = p.bleed_rect;
     let strips = [
@@ -774,7 +778,7 @@ fn vector_mirror_commands(
     let mut out = String::new();
     for (index, (clip, reflection)) in strips.into_iter().zip(reflections).enumerate() {
         if clip.is_valid() && repair_region_enabled(index, p.synthetic_bleed_edges) {
-            let m = reflection.then(base);
+            let m = base.then(reflection);
             let _ = writeln!(
                 out,
                 "q {} {} {} {} re W n {} cm /{} Do Q",
@@ -896,6 +900,70 @@ mod tests {
         );
         assert_eq!(c.matches(" re W n ").count(), 8);
         assert_eq!(c.matches("/P0 Do").count(), 8);
+    }
+
+    #[test]
+    fn mirrored_artwork_reaches_each_sheet_edge_after_rotation() {
+        let source = Rect::from_points(10.0, 20.0, 110.0, 220.0);
+        for turns in 0..4 {
+            let base = AffineTransform::translate(-10.0, -20.0)
+                .then(AffineTransform::quarter_turn_clockwise(
+                    turns,
+                    source.size(),
+                ))
+                .then(AffineTransform::scale(0.8, 1.2))
+                .then(AffineTransform::translate(30.0, 40.0));
+            let trim = base.transform_rect(source);
+            let p = PlannedPlacement {
+                source_page: Some(0),
+                trim_rect: trim,
+                bleed_rect: Rect::from_points(
+                    trim.min.x.points() - 3.0,
+                    trim.min.y.points() - 3.0,
+                    trim.max.x.points() + 3.0,
+                    trim.max.y.points() + 3.0,
+                ),
+                clip_rect: trim,
+                source_reference_rect: source,
+                source_bleed_rect: source,
+                transform: base,
+                rotation_degrees: i32::from(turns) * 90,
+                edge_roles: [crate::EdgeRole::TrimCut; 4],
+                available_bleed: Insets::default(),
+                effective_bleed: Insets::uniform(Length::from_points(3.0)),
+                synthetic_bleed_edges: [true; 4],
+                scale_percent: (80.0, 120.0),
+                creep: Length::ZERO,
+            };
+            let commands = vector_mirror_commands("P0", &p, source, base);
+            for line in commands.lines() {
+                let values: Vec<_> = line.split_whitespace().collect();
+                let number = |index: usize| values[index].parse::<f64>().unwrap();
+                let sample = Point::new(
+                    Length::from_points(number(1) + number(3) / 2.0),
+                    Length::from_points(number(2) + number(4) / 2.0),
+                );
+                let matrix = AffineTransform::new(
+                    number(8),
+                    number(9),
+                    number(10),
+                    number(11),
+                    number(12),
+                    number(13),
+                );
+                // Every bleed strip/corner must sample artwork inside the source,
+                // even when the corresponding source edge rotates onto another side.
+                let sampled = matrix.inverse().unwrap().transform_point(sample);
+                assert!(
+                    sampled.x >= source.min.x
+                        && sampled.x <= source.max.x
+                        && sampled.y >= source.min.y
+                        && sampled.y <= source.max.y,
+                    "rotation {} samples outside source: {sampled:?}",
+                    i32::from(turns) * 90,
+                );
+            }
+        }
     }
 
     #[test]
