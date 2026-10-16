@@ -338,13 +338,15 @@ fn show_input_section(
     }
 
     ui.add_space(8.0);
-    ui.label("Or paste cards (one per line, e.g. front,back):");
+    ui.label("Or paste CSV/TSV cards (front,back):");
     ui.add(
         egui::TextEdit::multiline(&mut state.paste_text)
             .desired_rows(4)
             .desired_width(f32::INFINITY)
-            .hint_text("apple,a fruit\nchien,dog"),
+            .hint_text("日本語\\nにほんご,Japanese\\nlanguage\napple,a fruit"),
     );
+    ui.small(r"Use \n for a new line on either side; use \\ for a literal backslash.");
+    ui.small("Quoted CSV cells can also contain line breaks. The first line is larger; later lines are smaller.");
     if ui
         .add_enabled(
             !state.paste_text.trim().is_empty(),

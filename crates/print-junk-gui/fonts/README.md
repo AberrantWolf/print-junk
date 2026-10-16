@@ -14,5 +14,9 @@ embedded **unmodified under their original names**, so the Reserved Font Names
 | IBM Plex Serif (SemiBold) | headings / wordmark | IBM Corp. | `OFL-IBMPlex.txt` |
 | IBM Plex Mono (Regular) | measurement values (tabular) | IBM Corp. | `OFL-IBMPlex.txt` |
 
+Japanese glyphs in every UI font family fall back to the bundled
+`NotoSansJP-Bold.ttf` shared with `pdf-flashcards`. Its font and OFL license are
+in `../../pdf-flashcards/fonts/`.
+
 Sources: [Noto](https://github.com/notofonts), [IBM Plex](https://github.com/IBM/plex),
 retrieved via [google/fonts](https://github.com/google/fonts).

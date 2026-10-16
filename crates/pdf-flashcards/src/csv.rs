@@ -135,6 +135,40 @@ mod tests {
     }
 
     #[test]
+    fn escaped_line_breaks_work_on_both_sides_in_csv_and_tsv() {
+        for delimiter in [',', '\t'] {
+            let text = format!(
+                r"日本語\nにほんご{delimiter}Japanese\nlanguage
+猫\nねこ{delimiter}cat\nfeline"
+            );
+            let (table, warnings) = parse_pasted_table(&text, false);
+            assert!(warnings.is_empty());
+            let cards = table.to_cards(&table.default_roles(), "\n");
+            assert_eq!(cards.len(), 2);
+            assert_eq!(cards[0].front, "日本語\nにほんご");
+            assert_eq!(cards[0].back, "Japanese\nlanguage");
+            assert_eq!(cards[1].front, "猫\nねこ");
+            assert_eq!(cards[1].back, "cat\nfeline");
+            assert_eq!(table.rows[0][0], r"日本語\nにほんご");
+        }
+    }
+
+    #[test]
+    fn quoted_multiline_cells_stay_in_one_card_with_file_headers() {
+        let (table, warnings) = parse_table(
+            "front,back\r\n\"日本語\r\nにほんご\",\"Japanese\nlanguage\"\r\n猫,cat",
+            b',',
+            true,
+        );
+        assert!(warnings.is_empty());
+        let cards = table.to_cards(&table.default_roles(), "\n");
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].front, "日本語\r\nにほんご");
+        assert_eq!(cards[0].back, "Japanese\nlanguage");
+        assert_eq!(cards[1].front, "猫");
+    }
+
+    #[test]
     fn empty_input_warns() {
         let (table, warnings) = parse_table("", b',', true);
         assert!(table.rows.is_empty());

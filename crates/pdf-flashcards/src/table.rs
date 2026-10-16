@@ -44,6 +44,9 @@ impl CsvTable {
     /// Build flashcards by joining, with `separator`, the columns assigned to
     /// each side. `roles` is indexed by column; columns beyond its length (or
     /// cells beyond a short row) contribute nothing.
+    /// Within each cell, `\n` inserts a line break and `\\` a literal backslash;
+    /// other backslash sequences and actual line breaks are preserved. Source
+    /// cells remain unchanged so re-mapping never decodes escapes twice.
     pub fn to_cards(&self, roles: &[ColumnRole], separator: &str) -> Vec<Flashcard> {
         self.rows
             .iter()
@@ -62,9 +65,34 @@ fn join_side(row: &[String], roles: &[ColumnRole], want: ColumnRole, separator: 
         .enumerate()
         .filter(|&(_, &role)| role == want)
         .filter_map(|(col, _)| row.get(col))
-        .map(String::as_str)
+        .map(|cell| decode_cell(cell))
         .collect::<Vec<_>>()
         .join(separator)
+}
+
+/// Interpret card-text escapes after CSV parsing, so they cannot create rows.
+fn decode_cell(cell: &str) -> String {
+    let mut decoded = String::with_capacity(cell.len());
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek() {
+                Some('n') => {
+                    chars.next();
+                    decoded.push('\n');
+                    continue;
+                }
+                Some('\\') => {
+                    chars.next();
+                    decoded.push('\\');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        decoded.push(ch);
+    }
+    decoded
 }
 
 #[cfg(test)]
@@ -100,6 +128,33 @@ mod tests {
         let cards = t.to_cards(&roles, "\n");
         assert_eq!(cards[0].front, "chien\nʃjɛ̃");
         assert_eq!(cards[0].back, "dog");
+    }
+
+    #[test]
+    fn escapes_are_decoded_once_per_cell_before_joining_columns() {
+        let t = CsvTable {
+            columns: vec!["word".into(), "reading".into(), "meaning".into()],
+            rows: vec![vec![
+                r"日本語\nにほんご".into(),
+                r"literal \\n; path C:\temp\".into(),
+                "Japanese\nlanguage".into(),
+            ]],
+        };
+        let roles = [ColumnRole::Front, ColumnRole::Front, ColumnRole::Back];
+        for _ in 0..2 {
+            let cards = t.to_cards(&roles, "\n");
+            assert_eq!(
+                cards[0].front,
+                "日本語\nにほんご\nliteral \\n; path C:\\temp\\"
+            );
+            assert_eq!(cards[0].back, "Japanese\nlanguage");
+        }
+        let remapped = t.to_cards(
+            &[ColumnRole::Back, ColumnRole::Ignore, ColumnRole::Front],
+            "\n",
+        );
+        assert_eq!(remapped[0].front, "Japanese\nlanguage");
+        assert_eq!(remapped[0].back, "日本語\nにほんご");
     }
 
     #[test]

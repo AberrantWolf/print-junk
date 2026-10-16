@@ -55,6 +55,17 @@ fn setup_fonts(ctx: &egui::Context) {
         FontData::from_static(include_bytes!("../fonts/IBMPlexSerif-SemiBold.ttf")),
         vec![fam(Name("display".into()), Highest)],
     ));
+
+    // Reuse the PDF font for Japanese text in inputs, labels, and headings.
+    ctx.add_font(FontInsert::new(
+        "noto_sans_jp",
+        FontData::from_static(pdf_flashcards::NOTO_SANS_JP_BOLD),
+        vec![
+            fam(Proportional, Lowest),
+            fam(Monospace, Lowest),
+            fam(Name("display".into()), Lowest),
+        ],
+    ));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -127,4 +138,27 @@ fn main() {
             .await
             .expect("Failed to start eframe");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_fonts_cover_japanese_in_inputs_labels_and_headings() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts_mut(|fonts| {
+                for family in [
+                    egui::FontFamily::Proportional,
+                    egui::FontFamily::Monospace,
+                    egui::FontFamily::Name("display".into()),
+                ] {
+                    let font = egui::FontId::new(14.0, family);
+                    assert!(fonts.has_glyphs(&font, "日本語ひらがなカタカナ漢字"));
+                }
+            });
+        });
+    }
 }

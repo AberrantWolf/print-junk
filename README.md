@@ -53,6 +53,12 @@ Download the latest release for your platform from the [Releases page](https://g
   --binding saddle-stitch --arrangement folio
 ```
 
+Flashcard CSV files and pasted CSV/TSV accept `\n` within a cell for a new line on
+either side. For example, `日本語\nにほんご,Japanese\nlanguage` makes one card with
+two lines on each side. Use `\\` for a literal backslash (so `\\n` prints `\n`).
+Standard quoted CSV cells with actual line breaks also work. The first line on
+each side uses the base font size; later lines use the smaller detail size.
+
 New imposition jobs balance signatures across the book. Use `--signature-policy pad-to-size` for fixed-size padded signatures or `short-final` for a smaller final signature. Balanced jobs also accept `--balance-last-signatures N` and `--minimum-signature-sheets N`.
 
 Preflight requires an explicit finished-size choice when the source has no TrimBox. Manual press margins are non-printable sheet areas: artwork, bleed, and marks must fit inside them.

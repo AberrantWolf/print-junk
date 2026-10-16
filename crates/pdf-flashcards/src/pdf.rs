@@ -416,7 +416,7 @@ fn generate_flashcard_pdf_bytes(
     cards: &[Flashcard],
     options: &FlashcardOptions,
 ) -> Result<Vec<u8>> {
-    let font_bytes: &[u8] = include_bytes!("../fonts/NotoSansJP-Bold.ttf");
+    let font_bytes = crate::NOTO_SANS_JP_BOLD;
     let face = ttf_parser::Face::parse(font_bytes, 0)
         .map_err(|e| FlashcardError::Pdf(format!("Failed to parse font: {e}")))?;
 
@@ -582,7 +582,7 @@ mod tests {
     }
 
     fn test_face() -> ttf_parser::Face<'static> {
-        ttf_parser::Face::parse(include_bytes!("../fonts/NotoSansJP-Bold.ttf"), 0).unwrap()
+        ttf_parser::Face::parse(crate::NOTO_SANS_JP_BOLD, 0).unwrap()
     }
 
     #[test]
@@ -602,6 +602,31 @@ mod tests {
         assert_eq!(lines[0].text, "word");
         assert!((lines[0].size_pt - 24.0).abs() < 1e-3);
         assert!(lines[1].size_pt < lines[0].size_pt);
+    }
+
+    #[test]
+    fn pasted_japanese_multiline_card_prints_each_line_on_its_side() {
+        let (table, _) = crate::parse_pasted_table(r"日本語\nにほんご,Japanese\nlanguage", false);
+        let cards = table.to_cards(&table.default_roles(), "\n");
+        let bytes = generate_flashcard_pdf_bytes(&cards, &opts()).unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        for (page, expected) in [(1, ["日本語", "にほんご"]), (2, ["Japanese", "language"])]
+        {
+            let page_id = doc.get_pages()[&page];
+            let content = doc.get_and_decode_page_content(page_id).unwrap();
+            assert_eq!(
+                content
+                    .operations
+                    .iter()
+                    .filter(|op| op.operator == "Tj")
+                    .count(),
+                2
+            );
+            let text = doc.extract_text(&[page]).unwrap();
+            for line in expected {
+                assert!(text.contains(line), "page {page}: {text:?}");
+            }
+        }
     }
 
     #[test]
