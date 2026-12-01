@@ -14,7 +14,6 @@ pdf-units = { path = "../pdf-units" }
 pdf-geometry = { path = "../pdf-geometry" }
 lopdf.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 typst = "0.14"
 typst-pdf = "0.14"
 # embed-fonts bundles typst-assets (incl. New Computer Modern Math) so math

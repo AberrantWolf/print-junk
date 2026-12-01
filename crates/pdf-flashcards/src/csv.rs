@@ -58,8 +58,7 @@ pub fn parse_table(
     let mut columns: Vec<String> = if has_headers {
         reader
             .headers()
-            .map(|h| h.iter().map(str::to_string).collect())
-            .unwrap_or_default()
+            .map_or_default(|h| h.iter().map(str::to_string).collect())
     } else {
         Vec::new()
     };
@@ -142,7 +141,7 @@ mod tests {
 猫\nねこ{delimiter}cat\nfeline"
             );
             let (table, warnings) = parse_pasted_table(&text, false);
-            assert!(warnings.is_empty());
+            assert_eq!(warnings.len(), 0, "{warnings:?}");
             let cards = table.to_cards(&table.default_roles(), "\n");
             assert_eq!(cards.len(), 2);
             assert_eq!(cards[0].front, "日本語\nにほんご");
@@ -160,7 +159,7 @@ mod tests {
             b',',
             true,
         );
-        assert!(warnings.is_empty());
+        assert_eq!(warnings.len(), 0, "{warnings:?}");
         let cards = table.to_cards(&table.default_roles(), "\n");
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].front, "日本語\r\nにほんご");
@@ -171,7 +170,7 @@ mod tests {
     #[test]
     fn empty_input_warns() {
         let (table, warnings) = parse_table("", b',', true);
-        assert!(table.rows.is_empty());
+        assert_eq!(table.rows.len(), 0);
         assert!(
             warnings
                 .iter()

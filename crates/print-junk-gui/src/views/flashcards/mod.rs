@@ -7,8 +7,9 @@ use pdf_units::PaperSize;
 
 use super::ViewerState;
 use crate::ui_components::{
-    STANDARD_PAPER_SIZES, button_group, enum_combo, form, form_row, form_row_enabled,
-    form_row_info, num_field, section, section_heading,
+    OptionSpec, STANDARD_PAPER_SIZES, SectionSpec, button_group, enum_combo, form, form_row,
+    form_row_enabled, num_field, option_row, options_form, options_section, section,
+    section_heading,
 };
 
 /// Multiple columns assigned to one side are stacked on separate lines.
@@ -262,35 +263,107 @@ pub fn show_flashcards(
                 ui.heading("Flashcards");
                 ui.add_space(2.0);
 
-                section(ui, "fc_input_sec", "Input", true, |ui| {
-                    show_input_section(ui, state, command_tx);
-                });
+                options_section(
+                    ui,
+                    SectionSpec::core(
+                        "fc_input_sec",
+                        "Input",
+                        "Load card content from a CSV file or pasted rows.",
+                    ),
+                    |ui| {
+                        show_input_section(ui, state, command_tx);
+                    },
+                );
                 if state.csv_table.is_some() {
-                    section(ui, "fc_columns_sec", "Columns", true, |ui| {
-                        show_columns_section(ui, state);
-                    });
+                    options_section(
+                        ui,
+                        SectionSpec::core(
+                            "fc_columns_sec",
+                            "Columns",
+                            "Assign each source column to the front, back, or neither side.",
+                        ),
+                        |ui| {
+                            show_columns_section(ui, state);
+                        },
+                    );
                 }
-                section(ui, "fc_page_sec", "Page", true, |ui| {
-                    show_paper_section(ui, state);
-                });
-                section(ui, "fc_margins_sec", "Margins", true, |ui| {
-                    show_margins_section(ui, state);
-                });
-                section(ui, "fc_layout_sec", "Layout", true, |ui| {
-                    show_sizing_section(ui, state);
-                });
-                section(ui, "fc_spacing_sec", "Spacing", false, |ui| {
-                    show_spacing_section(ui, state);
-                });
-                section(ui, "fc_text_sec", "Text", false, |ui| {
-                    show_font_section(ui, state);
-                });
-                section(ui, "fc_duplex_sec", "Two-sided", false, |ui| {
-                    show_duplex_section(ui, state);
-                });
-                section(ui, "fc_summary_sec", "Summary", true, |ui| {
-                    show_summary_section(ui, state);
-                });
+                options_section(
+                    ui,
+                    SectionSpec::core(
+                        "fc_page_sec",
+                        "Page",
+                        "Match the paper loaded in the printer and the preferred unit system.",
+                    ),
+                    |ui| {
+                        show_paper_section(ui, state);
+                    },
+                );
+                options_section(
+                    ui,
+                    SectionSpec::core(
+                        "fc_margins_sec",
+                        "Margins",
+                        "Reserve the printer's non-printable area around the card grid.",
+                    ),
+                    |ui| {
+                        show_margins_section(ui, state);
+                    },
+                );
+                options_section(
+                    ui,
+                    SectionSpec::core(
+                        "fc_layout_sec",
+                        "Layout",
+                        "Choose a fixed grid or a physical card size and calculate the fit.",
+                    ),
+                    |ui| {
+                        show_sizing_section(ui, state);
+                    },
+                );
+                options_section(
+                    ui,
+                    SectionSpec::advanced(
+                        "fc_spacing_sec",
+                        "Spacing",
+                        "Set gutters and internal padding for cutting and handling.",
+                    ),
+                    |ui| {
+                        show_spacing_section(ui, state);
+                    },
+                );
+                options_section(
+                    ui,
+                    SectionSpec::advanced(
+                        "fc_text_sec",
+                        "Text",
+                        "Tune type size and alignment inside each card.",
+                    ),
+                    |ui| {
+                        show_font_section(ui, state);
+                    },
+                );
+                options_section(
+                    ui,
+                    SectionSpec::advanced(
+                        "fc_duplex_sec",
+                        "Two-sided printing",
+                        "Match the printer's duplex flip and back-side ordering.",
+                    ),
+                    |ui| {
+                        show_duplex_section(ui, state);
+                    },
+                );
+                options_section(
+                    ui,
+                    SectionSpec::core(
+                        "fc_summary_sec",
+                        "Production summary",
+                        "Verify card size, grid capacity, sheet count, and duplex output.",
+                    ),
+                    |ui| {
+                        show_summary_section(ui, state);
+                    },
+                );
                 show_cards_peek(ui, state);
 
                 section_heading(ui, "Output");
@@ -396,8 +469,7 @@ fn show_columns_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
     let columns = state
         .csv_table
         .as_ref()
-        .map(|t| t.columns.clone())
-        .unwrap_or_default();
+        .map_or_default(|t| t.columns.clone());
 
     let mut roles_changed = false;
     form(ui, "fc_columns", |ui| {
@@ -511,24 +583,34 @@ fn show_sizing_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
     let mut mode_changed = false;
     let mut grid_changed = false;
     let mut card_changed = false;
-    form(ui, "fc_layout", |ui| {
-        mode_changed |= form_row_info(
+    options_form(ui, "fc_layout", |ui| {
+        mode_changed |= option_row(ui, OptionSpec::new("fc_sizing", "Sizing")
+            .help("Fix either the grid or the physical card size; the other value is calculated to fill the sheet."), |ui| {
+            enum_combo(ui, "fc_sizing", &mut state.sizing_mode, &sizing_modes)
+        });
+        grid_changed |= option_row(
             ui,
-            "Sizing",
-            "Pick which to fix; the other is computed to fill the page. \
-             Standard index cards are 2.5 × 3.5 in (poker size).",
-            |ui| enum_combo(ui, "fc_sizing", &mut state.sizing_mode, &sizing_modes),
+            OptionSpec::new("fc_rows", "Rows")
+                .enabled(grid_mode)
+                .dependent(),
+            |ui| num_field(ui, &mut state.rows, 1..=MAX_GRID_DIM, ""),
         );
-        grid_changed |= form_row_enabled(ui, "Rows", grid_mode, |ui| {
-            num_field(ui, &mut state.rows, 1..=MAX_GRID_DIM, "")
-        });
-        grid_changed |= form_row_enabled(ui, "Columns", grid_mode, |ui| {
-            num_field(ui, &mut state.columns, 1..=MAX_GRID_DIM, "")
-        });
-        card_changed |= form_row_enabled(ui, "Width", !grid_mode, |ui| {
-            measurement_field(ui, &mut state.card_width, state.measurement_system, max)
-        });
-        card_changed |= form_row_enabled(ui, "Height", !grid_mode, |ui| {
+        grid_changed |= option_row(
+            ui,
+            OptionSpec::new("fc_columns", "Columns")
+                .enabled(grid_mode)
+                .dependent(),
+            |ui| num_field(ui, &mut state.columns, 1..=MAX_GRID_DIM, ""),
+        );
+        card_changed |= option_row(
+            ui,
+            OptionSpec::new("fc_card_width", "Width")
+                .enabled(!grid_mode)
+                .dependent(),
+            |ui| measurement_field(ui, &mut state.card_width, state.measurement_system, max),
+        );
+        card_changed |= option_row(ui, OptionSpec::new("fc_card_height", "Height").enabled(!grid_mode).dependent()
+            .help("Standard index cards are 2.5 × 3.5 in; verify the final cut size in the summary."), |ui| {
             measurement_field(ui, &mut state.card_height, state.measurement_system, max)
         });
     });
@@ -818,9 +900,9 @@ fn show_preview_area(
             ui.heading("No cards yet");
             ui.label("Load a CSV, paste rows, or open a deck");
         } else {
-            ui.heading("Ready to Generate");
+            ui.heading("Generating preview…");
             ui.label(format!("{card_count} flashcards loaded"));
-            ui.label("Click 'Generate Preview' to see the result");
+            ui.label("Preview updates automatically as settings change.");
         }
     });
 }

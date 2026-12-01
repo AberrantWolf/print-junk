@@ -5,7 +5,10 @@ use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "pdf-viewer")]
 use std::path::PathBuf;
 #[cfg(feature = "pdf-viewer")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 // Page rendering lives in the shared `junk-libs-platen` crate (driven from
 // `handlers::viewer`). This module keeps only the UI-agnostic render *cache*
@@ -13,42 +16,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Cached page data
 #[cfg(feature = "pdf-viewer")]
+#[derive(Clone)]
 pub struct CachedPage {
-    pub rgba_data: Vec<u8>,
-    pub width: usize,
-    pub height: usize,
+    pub image: Arc<image::RgbaImage>,
     pub native_size: (f32, f32),
+}
+
+#[cfg(feature = "pdf-viewer")]
+impl CachedPage {
+    fn byte_len(&self) -> usize {
+        self.image.as_raw().len()
+    }
 }
 
 /// Cache key: (document, page index, quantized zoom percentage)
 #[cfg(feature = "pdf-viewer")]
 type CacheKey = (DocumentId, usize, u32);
 
-/// Maximum number of pages to cache
+/// Keep enough neighboring pages for fast flipping without allowing a handful
+/// of high-resolution spreads to consume unbounded memory.
 #[cfg(feature = "pdf-viewer")]
-const MAX_CACHED_PAGES: usize = 50;
-
-/// Quantize a zoom fraction to a discrete percentage for cache keys.
-/// Steps: every 25% from 25-100, every 50% from 100-400.
+const MAX_CACHED_PAGES: usize = 64;
 #[cfg(feature = "pdf-viewer")]
-pub fn quantize_zoom(zoom: f32) -> u32 {
-    let percent = (zoom * 100.0).round() as i32;
-    let clamped = percent.clamp(25, 400);
-    if clamped <= 100 {
-        // Round to nearest 25
-        ((clamped + 12) / 25 * 25) as u32
-    } else {
-        // Round to nearest 50
-        ((clamped + 25) / 50 * 50) as u32
-    }
-}
+const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// A document source: either a file path or in-memory PDF bytes
 #[cfg(feature = "pdf-viewer")]
 #[derive(Clone)]
 pub enum DocumentSource {
     File(PathBuf),
-    Bytes(Vec<u8>),
+    Bytes(Arc<[u8]>),
 }
 
 /// State for PDF viewer functionality
@@ -57,6 +54,7 @@ pub struct ViewerState {
     documents: HashMap<DocumentId, DocumentSource>,
     page_cache: HashMap<CacheKey, CachedPage>,
     cache_order: VecDeque<CacheKey>,
+    cache_bytes: usize,
     next_doc_id: AtomicU64,
 }
 
@@ -67,6 +65,7 @@ impl ViewerState {
             documents: HashMap::new(),
             page_cache: HashMap::new(),
             cache_order: VecDeque::new(),
+            cache_bytes: 0,
             next_doc_id: AtomicU64::new(0),
         }
     }
@@ -79,7 +78,7 @@ impl ViewerState {
         self.documents.insert(doc_id, DocumentSource::File(path));
     }
 
-    pub fn add_document_bytes(&mut self, doc_id: DocumentId, bytes: Vec<u8>) {
+    pub fn add_document_shared_bytes(&mut self, doc_id: DocumentId, bytes: Arc<[u8]>) {
         self.documents.insert(doc_id, DocumentSource::Bytes(bytes));
     }
 
@@ -89,18 +88,30 @@ impl ViewerState {
 
     pub fn add_to_cache(&mut self, key: CacheKey, page: CachedPage) {
         // Remove if already exists (update LRU)
-        if self.page_cache.contains_key(&key) {
+        if let Some(old) = self.page_cache.remove(&key) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.byte_len());
             self.cache_order.retain(|k| k != &key);
         }
 
-        // Evict LRU if full
-        while self.cache_order.len() >= MAX_CACHED_PAGES {
-            if let Some(old_key) = self.cache_order.pop_front() {
-                self.page_cache.remove(&old_key);
+        let page_bytes = page.byte_len();
+        // Evict by both count and resident bitmap bytes. A single oversize page
+        // is returned to the UI but deliberately not retained.
+        while !self.cache_order.is_empty()
+            && (self.cache_order.len() >= MAX_CACHED_PAGES
+                || self.cache_bytes.saturating_add(page_bytes) > MAX_CACHE_BYTES)
+        {
+            if let Some(old_key) = self.cache_order.pop_front()
+                && let Some(old) = self.page_cache.remove(&old_key)
+            {
+                self.cache_bytes = self.cache_bytes.saturating_sub(old.byte_len());
             }
         }
 
+        if page_bytes > MAX_CACHE_BYTES {
+            return;
+        }
         // Add to cache
+        self.cache_bytes += page_bytes;
         self.page_cache.insert(key, page);
         self.cache_order.push_back(key);
     }
@@ -120,6 +131,38 @@ impl ViewerState {
         self.documents.remove(&doc_id);
         // Remove all cached pages for this document
         self.cache_order.retain(|(id, _, _)| *id != doc_id);
-        self.page_cache.retain(|(id, _, _), _| *id != doc_id);
+        self.page_cache.retain(|(id, _, _), page| {
+            let keep = *id != doc_id;
+            if !keep {
+                self.cache_bytes = self.cache_bytes.saturating_sub(page.byte_len());
+            }
+            keep
+        });
+    }
+}
+
+#[cfg(all(test, feature = "pdf-viewer"))]
+mod tests {
+    use super::*;
+
+    fn cached_page() -> CachedPage {
+        CachedPage {
+            image: Arc::new(image::RgbaImage::new(1, 1)),
+            native_size: (1.0, 1.0),
+        }
+    }
+
+    #[test]
+    fn cache_evicts_by_lru_page_limit() {
+        let mut state = ViewerState::new();
+        for page in 0..=MAX_CACHED_PAGES {
+            state.add_to_cache((DocumentId(1), page, 100), cached_page());
+        }
+        assert!(state.get_from_cache(&(DocumentId(1), 0, 100)).is_none());
+        assert!(
+            state
+                .get_from_cache(&(DocumentId(1), MAX_CACHED_PAGES, 100))
+                .is_some()
+        );
     }
 }

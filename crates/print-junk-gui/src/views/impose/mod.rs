@@ -2,6 +2,7 @@ mod state;
 
 pub use state::ImposeState;
 
+use crate::ui_components::{NoticeKind, SectionSpec, notice, options_section};
 use eframe::egui;
 use pdf_async_runtime::{PdfCommand, PreflightIssue};
 use pdf_impose::{
@@ -25,25 +26,56 @@ pub fn show_impose(
             egui::CentralPanel::default().show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Professional imposition");
-                    if let Some(notice) = state.migration_notice.take() {
-                        ui.colored_label(egui::Color32::YELLOW, notice);
+                    if let Some(notice) = state.migration_notice.as_deref() {
+                        crate::ui_components::notice(ui, NoticeKind::Warning, notice);
+                        if ui.small_button("Dismiss notice").clicked() {
+                            state.migration_notice = None;
+                        }
                     }
                     let mut changed = false;
-                    section(ui, "Preflight", |ui| input_and_preflight(ui, state, tx));
-                    section(ui, "Finished size and scaling", |ui| {
+                    options_section(ui, SectionSpec::core(
+                        "impose_preflight",
+                        "Preflight",
+                        "Choose source PDFs and resolve production problems before imposing.",
+                    ), |ui| input_and_preflight(ui, state, tx));
+                    options_section(ui, SectionSpec::core(
+                        "impose_finish",
+                        "Finished size and scaling",
+                        "Set the trimmed book-page size and how source pages fit it.",
+                    ), |ui| {
                         changed |= finish_scaling(ui, state);
                     });
-                    section(ui, "Bleed and page spacing", |ui| {
+                    options_section(ui, SectionSpec::advanced(
+                        "impose_bleed",
+                        "Bleed and page spacing",
+                        "Control repaired bleed, gaps, and placement tolerances around book pages.",
+                    ), |ui| {
                         changed |= bleed_spacing(ui, state);
                     });
-                    section(ui, "Sheet and duplex output", |ui| {
+                    options_section(ui, SectionSpec::core(
+                        "impose_sheet",
+                        "Sheet and duplex output",
+                        "Match the press sheet, printer feed, and duplex flip direction.",
+                    ), |ui| {
                         changed |= sheet_output(ui, state);
                     });
-                    section(ui, "Binding and creep", |ui| {
+                    options_section(ui, SectionSpec::core(
+                        "impose_binding",
+                        "Binding and creep",
+                        "Choose the binding structure and compensate folded signatures for creep.",
+                    ), |ui| {
                         changed |= binding_creep(ui, state);
                     });
-                    section(ui, "Marks", |ui| changed |= marks(ui, state));
-                    section(ui, "Statistics / output files", |ui| statistics(ui, state));
+                    options_section(ui, SectionSpec::advanced(
+                        "impose_marks",
+                        "Printer marks",
+                        "Add production marks only when the cutter, folder, or press workflow needs them.",
+                    ), |ui| changed |= marks(ui, state));
+                    options_section(ui, SectionSpec::core(
+                        "impose_statistics",
+                        "Production summary",
+                        "Review printer pages, sheets, signatures, and generated output files.",
+                    ), |ui| statistics(ui, state));
                     if changed {
                         state.invalidate_preview();
                         state.plan = None;
@@ -118,23 +150,19 @@ fn show_impose_actions(
             "Raster previews use 72 ppi edge strips; final output uses the selected resolution.",
         );
     } else if state.preview_viewer.is_some() && state.needs_regeneration {
-        ui.colored_label(
-            egui::Color32::YELLOW,
+        notice(
+            ui,
+            NoticeKind::Warning,
             "Preview is out of date. Regenerate it to show the current settings.",
         );
     }
     if blocked {
-        ui.colored_label(
-            egui::Color32::RED,
+        notice(
+            ui,
+            NoticeKind::Warning,
             "PDF generation is disabled until blocking preflight items are corrected or explicitly accepted.",
         );
     }
-}
-
-fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::CollapsingHeader::new(title)
-        .default_open(true)
-        .show(ui, body);
 }
 
 fn input_and_preflight(
@@ -176,8 +204,8 @@ fn input_and_preflight(
 
 fn issue_label(ui: &mut egui::Ui, issue: &PreflightIssue) {
     let color = match issue.severity {
-        pdf_impose::PreflightSeverity::Blocking => egui::Color32::RED,
-        pdf_impose::PreflightSeverity::Warning => egui::Color32::YELLOW,
+        pdf_impose::PreflightSeverity::Blocking => crate::theme::VERMILION,
+        pdf_impose::PreflightSeverity::Warning => crate::theme::BRASS,
     };
     ui.colored_label(
         color,
@@ -310,7 +338,17 @@ fn finish_scaling(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         _ => unreachable!(),
     };
     egui::ComboBox::from_label("Alignment")
-        .selected_text(format!("{:?}", p.alignment))
+        .selected_text(match p.alignment {
+            PageAlignment::TopLeft => "Top left",
+            PageAlignment::Top => "Top",
+            PageAlignment::TopRight => "Top right",
+            PageAlignment::Left => "Left",
+            PageAlignment::Center => "Center",
+            PageAlignment::Right => "Right",
+            PageAlignment::BottomLeft => "Bottom left",
+            PageAlignment::Bottom => "Bottom",
+            PageAlignment::BottomRight => "Bottom right",
+        })
         .show_ui(ui, |ui| {
             for (value, label) in [
                 (PageAlignment::TopLeft, "Top left"),
@@ -414,7 +452,12 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         .changed();
     let mut repair = p.bleed.repair;
     egui::ComboBox::from_label("Repair")
-        .selected_text(format!("{repair:?}"))
+        .selected_text(match repair {
+            BleedRepair::None => "None",
+            BleedRepair::VectorMirror => "Vector mirror",
+            BleedRepair::RasterMirror => "Raster mirror",
+            BleedRepair::RasterRepeatEdge => "Raster repeat edge",
+        })
         .show_ui(ui, |ui| {
             changed |= ui
                 .selectable_value(&mut repair, BleedRepair::None, "None")
@@ -450,7 +493,7 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
             )
             .changed();
         ui.colored_label(
-            egui::Color32::YELLOW,
+            crate::theme::BRASS,
             "Synthetic strips are embedded as lossless RGB raster content.",
         );
     }
@@ -556,7 +599,7 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     }
     if p.press_margins_need_review {
         ui.colored_label(
-            egui::Color32::YELLOW,
+            crate::theme::BRASS,
             "Migrated margins need review under the non-printable-area rule.",
         );
         if ui.button("Accept reviewed press margins").clicked() {
@@ -565,7 +608,11 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         }
     }
     egui::ComboBox::from_label("Output organization")
-        .selected_text(format!("{:?}", p.output))
+        .selected_text(match p.output {
+            OutputPlan::DuplexInterleaved => "Duplex interleaved",
+            OutputPlan::SeparateFrontBack => "Separate front/back files",
+            OutputPlan::Simplex => "Simplex",
+        })
         .show_ui(ui, |ui| {
             changed |= ui
                 .selectable_value(
@@ -803,7 +850,14 @@ fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     let p = &mut state.options.production;
     let mut changed = false;
     egui::ComboBox::from_label("Binding")
-        .selected_text(format!("{:?}", p.binding))
+        .selected_text(match p.binding {
+            BindingType::SaddleStitch => "Saddle stitch",
+            BindingType::SewnCase => "Sewn / case",
+            BindingType::GatheredPerfect => "Gathered perfect binding",
+            BindingType::LoosePerfect => "Loose-leaf perfect binding",
+            BindingType::SideStitch => "Side stitch",
+            BindingType::SpiralCoil => "Spiral / coil",
+        })
         .show_ui(ui, |ui| {
             for (v, n) in [
                 (BindingType::SaddleStitch, "Saddle stitch"),
@@ -818,7 +872,11 @@ fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
         });
     if p.binding.uses_signatures() {
         egui::ComboBox::from_label("Arrangement")
-            .selected_text(format!("{:?}", p.arrangement))
+            .selected_text(match p.arrangement {
+                PageArrangement::Folio => "Folio",
+                PageArrangement::Quarto => "Quarto",
+                PageArrangement::Octavo => "Octavo",
+            })
             .show_ui(ui, |ui| {
                 changed |= ui
                     .selectable_value(&mut p.arrangement, PageArrangement::Folio, "Folio")
@@ -838,7 +896,11 @@ fn binding_creep(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
             )
             .changed();
         egui::ComboBox::from_label("Signature policy")
-            .selected_text(format!("{:?}", p.signatures.policy))
+            .selected_text(match p.signatures.policy {
+                pdf_impose::SignaturePolicy::Balanced => "Balance signatures",
+                pdf_impose::SignaturePolicy::PadToSize => "Pad every signature to size",
+                pdf_impose::SignaturePolicy::ShortFinal => "Short final signature",
+            })
             .show_ui(ui, |ui| {
                 for (policy, label) in [
                     (pdf_impose::SignaturePolicy::Balanced, "Balance signatures"),

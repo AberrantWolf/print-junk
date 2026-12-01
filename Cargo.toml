@@ -26,6 +26,8 @@ authors = ["Scott Harper <scott@rynban.net>"]
 lopdf = { version = "0.40", default-features = false }
 # PDF rendering lives in the shared `junk-libs-platen` crate (a git dep of
 # print-junk-gui and pdf-import) — pure Rust, no binary to vendor or bundle.
+junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", rev = "f7b410b60998cc85dfdbcfad471eae411a6d5730" }
+junk-libs-egui-docview = { git = "https://github.com/AberrantWolf/junk-libs", rev = "f7b410b60998cc85dfdbcfad471eae411a6d5730" }
 
 # GUI
 egui = "0.34"
@@ -80,13 +82,10 @@ must_use_candidate = "allow"
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-cast_possible_wrap = "allow"
 similar_names = "allow"
 too_many_lines = "allow"
 too_many_arguments = "allow"
 struct_excessive_bools = "allow"
-return_self_not_must_use = "allow"
-enum_variant_names = "allow"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

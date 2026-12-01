@@ -6,7 +6,7 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 
 # Valid identifiers that shouldn't trigger warnings
-doc-valid-idents = ["lopdf", "printpdf", "egui", "eframe", "WASM", "PDF", "CSV"]
+doc-valid-idents = ["lopdf", "egui", "eframe", "WASM", "PDF", "CSV", "Typst"]
 
 # Cognitive complexity threshold
 cognitive-complexity-threshold = 30

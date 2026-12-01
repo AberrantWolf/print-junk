@@ -8,8 +8,11 @@ pub async fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub async fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
-    std::future::ready(std::fs::read(path)).await
+pub async fn read(_path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "path-based filesystem reads are not supported on wasm32",
+    ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,6 +21,9 @@ pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::i
 }
 
 #[cfg(target_arch = "wasm32")]
-pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
-    std::future::ready(std::fs::write(path, contents)).await
+pub async fn write(_path: impl AsRef<Path>, _contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "path-based filesystem writes are not supported on wasm32",
+    ))
 }

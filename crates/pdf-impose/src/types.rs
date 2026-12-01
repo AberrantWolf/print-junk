@@ -14,6 +14,8 @@ pub enum ImposeError {
     Geometry(#[from] pdf_geometry::GeometryError),
     #[error("no pages to impose")]
     NoPages,
+    #[error("imposition render cancelled")]
+    Cancelled,
 }
 pub type Result<T> = std::result::Result<T, ImposeError>;
 
@@ -82,6 +84,7 @@ impl Rotation {
     }
 
     /// Compose this rotation with another clockwise rotation.
+    #[must_use]
     pub fn then(self, next: Self) -> Self {
         match (self.degrees() + next.degrees()).rem_euclid(360) {
             0 => Self::None,

@@ -1,6 +1,6 @@
 use chrono::{DateTime, Local};
 use log::{Level, LevelFilter, Metadata, Record};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Clone)]
 pub struct LogEntry {
@@ -31,7 +31,10 @@ impl AppLogger {
     }
 
     pub fn get_entries(&self) -> Vec<LogEntry> {
-        self.entries.lock().unwrap().clone()
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn latest_message(&self) -> Option<String> {
@@ -43,7 +46,10 @@ impl AppLogger {
     }
 
     pub fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 }
 
@@ -61,7 +67,7 @@ impl log::Log for AppLogger {
                 message: format!("{}", record.args()),
             };
 
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             entries.push(entry);
 
             // Keep only the most recent entries

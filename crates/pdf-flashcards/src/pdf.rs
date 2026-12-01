@@ -128,9 +128,10 @@ fn embed_font(
 
     // FontFile2: the raw TTF data, compressed
     let mut font_stream = Stream::new(Dictionary::new(), font_bytes.to_vec());
-    font_stream
-        .dict
-        .set("Length1", Object::Integer(font_bytes.len() as i64));
+    font_stream.dict.set(
+        "Length1",
+        Object::Integer(i64::try_from(font_bytes.len()).unwrap_or(i64::MAX)),
+    );
     let _ = font_stream.compress();
     let font_file2_id = doc.add_object(font_stream);
 
@@ -504,7 +505,7 @@ fn generate_flashcard_pdf_bytes(
     }
 
     // Finalize document structure
-    let count = page_refs.len() as i64;
+    let count = i64::try_from(page_refs.len()).unwrap_or(i64::MAX);
     let pages_dict = Dictionary::from_iter(vec![
         ("Type", Object::Name(b"Pages".to_vec())),
         ("Kids", Object::Array(page_refs)),

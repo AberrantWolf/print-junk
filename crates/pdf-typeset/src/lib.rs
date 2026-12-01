@@ -59,11 +59,26 @@ const DEFAULT_SERIF_PREFERENCES: &[&str] = &[
     "DejaVu Serif",
 ];
 
+/// Compiled PDF output along with its finalized page count.
+#[derive(Debug, Clone)]
+pub struct TypesetOutput {
+    pub pdf_bytes: Vec<u8>,
+    pub page_count: usize,
+}
+
 /// Typeset `input` into PDF bytes according to `config`.
 pub fn typeset(input: &TypesetInput, config: &TypesetConfig) -> Result<Vec<u8>, TypesetError> {
+    typeset_with_pages(input, config).map(|out| out.pdf_bytes)
+}
+
+/// Typeset `input` into PDF bytes and finalized page count according to `config`.
+pub fn typeset_with_pages(
+    input: &TypesetInput,
+    config: &TypesetConfig,
+) -> Result<TypesetOutput, TypesetError> {
     let options = ConversionOptions::from_config(config);
     let doc = prepare(input, &NoAssets, &options);
-    compile_prepared(&doc, config)
+    compile_prepared_with_pages(&doc, config)
 }
 
 /// Convert any supported source format into Typst body markup and required
@@ -104,7 +119,15 @@ pub fn compile_prepared(
     doc: &PreparedDocument,
     config: &TypesetConfig,
 ) -> Result<Vec<u8>, TypesetError> {
-    compile_body(&doc.body, &doc.assets, config)
+    compile_prepared_with_pages(doc, config).map(|out| out.pdf_bytes)
+}
+
+/// Compile an already-prepared document to PDF bytes and finalized page count.
+pub fn compile_prepared_with_pages(
+    doc: &PreparedDocument,
+    config: &TypesetConfig,
+) -> Result<TypesetOutput, TypesetError> {
+    compile_body_with_pages(&doc.body, &doc.assets, config)
 }
 
 /// Compile pre-converted Typst `body` markup plus its named `assets` to PDF under
@@ -115,10 +138,36 @@ pub fn compile_body(
     assets: &[(String, Vec<u8>)],
     config: &TypesetConfig,
 ) -> Result<Vec<u8>, TypesetError> {
+    compile_body_with_pages(body, assets, config).map(|out| out.pdf_bytes)
+}
+
+/// Compile pre-converted Typst `body` markup plus its named `assets` to PDF bytes
+/// and finalized page count under `config`.
+pub fn compile_body_with_pages(
+    body: &str,
+    assets: &[(String, Vec<u8>)],
+    config: &TypesetConfig,
+) -> Result<TypesetOutput, TypesetError> {
     let effective = effective_config(config);
     let source = template::build_source(&effective, body);
     let engine = build_engine(source, TypstKitFontOptions::default(), assets);
     engine_to_pdf(&engine)
+}
+
+/// Escape a string for a `Typst` double-quoted string literal.
+pub(crate) fn typst_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Resolve a sensible default serif when no body font is chosen, so output isn't
@@ -153,8 +202,10 @@ pub(crate) fn build_engine(
         .build()
 }
 
-/// Compile a built engine to PDF bytes.
-fn engine_to_pdf(engine: &TypstEngine<TypstTemplateMainFile>) -> Result<Vec<u8>, TypesetError> {
+/// Compile a built engine to PDF bytes and finalized page count.
+fn engine_to_pdf(
+    engine: &TypstEngine<TypstTemplateMainFile>,
+) -> Result<TypesetOutput, TypesetError> {
     let compiled = engine.compile::<PagedDocument>();
     for warning in &compiled.warnings {
         log::debug!("typst warning: {}", warning.message);
@@ -171,10 +222,15 @@ fn engine_to_pdf(engine: &TypstEngine<TypstTemplateMainFile>) -> Result<Vec<u8>,
             .join("; ");
         TypesetError::Pdf(msg)
     })?;
-    finalize_pdf(&bytes)
+    finalize_pdf_with_pages(&bytes)
 }
 
+#[cfg(test)]
 pub(crate) fn finalize_pdf(bytes: &[u8]) -> Result<Vec<u8>, TypesetError> {
+    finalize_pdf_with_pages(bytes).map(|out| out.pdf_bytes)
+}
+
+fn finalize_pdf_with_pages(bytes: &[u8]) -> Result<TypesetOutput, TypesetError> {
     let mut pdf = lopdf::Document::load_mem(bytes).map_err(|e| TypesetError::Pdf(e.to_string()))?;
     if let Some(issue) = pdf_geometry::pathological_text_maps(&pdf)?
         .into_iter()
@@ -187,10 +243,14 @@ pub(crate) fn finalize_pdf(bytes: &[u8]) -> Result<Vec<u8>, TypesetError> {
     }
     clear_pagination_only_pages(&mut pdf)?;
     pdf_geometry::make_media_box_explicit_finish(&mut pdf)?;
+    let page_count = pdf.get_pages().len();
     let mut output = Vec::new();
     pdf.save_to(&mut output)
         .map_err(|e| TypesetError::Pdf(e.to_string()))?;
-    Ok(output)
+    Ok(TypesetOutput {
+        pdf_bytes: output,
+        page_count,
+    })
 }
 
 fn clear_pagination_only_pages(pdf: &mut lopdf::Document) -> Result<(), TypesetError> {

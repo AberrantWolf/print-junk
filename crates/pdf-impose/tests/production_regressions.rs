@@ -22,7 +22,7 @@ fn source(pages: usize) -> pdf_impose::PdfSourceSnapshot {
     doc.objects.insert(
         root,
         Object::Dictionary(dictionary! {
-            "Type" => "Pages", "Kids" => kids, "Count" => pages as i64,
+            "Type" => "Pages", "Kids" => kids, "Count" => i64::try_from(pages).unwrap_or(i64::MAX),
         }),
     );
     let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => root});
@@ -212,7 +212,9 @@ async fn replacing_a_source_at_the_same_path_invalidates_the_snapshot() {
     assert_eq!(plan.snapshots[0].geometry().len(), 4);
     assert_eq!(changed[0].geometry().len(), 8);
     assert_eq!(
-        pdf_impose::render_imposition(&plan).unwrap().documents[0]
+        pdf_impose::render_imposition(&plan, &pdf_impose::RenderControl::never_cancelled())
+            .unwrap()
+            .documents[0]
             .document
             .get_pages()
             .len(),

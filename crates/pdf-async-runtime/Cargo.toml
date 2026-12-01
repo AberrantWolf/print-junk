@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 tokio = { workspace = true, features = ["sync"] }
-thiserror.workspace = true
+image.workspace = true
 
 # Re-export types from library crates
 pdf-flashcards = { path = "../pdf-flashcards" }

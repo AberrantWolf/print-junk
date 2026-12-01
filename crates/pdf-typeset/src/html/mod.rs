@@ -47,9 +47,7 @@ pub fn import(html: &str, resolver: &dyn AssetResolver) -> PreparedDocument {
             .map(String::from)
             .collect();
     }
-    let raw = content_root(&doc)
-        .map(|root| imp.render_children(root))
-        .unwrap_or_default();
+    let raw = content_root(&doc).map_or_default(|root| imp.render_children(root));
     let mut outline = imp.outline;
     let body = strip_markers(&raw, &mut outline);
 
@@ -121,13 +119,20 @@ struct Importer<'r> {
     /// One entry per emitted heading, in document order. Offsets are filled in
     /// by [`strip_markers`] once the recursive render has assembled the body.
     outline: Vec<OutlineEntry>,
-    annotation_sel: Selector,
-    note_content_sel: Selector,
-    tr_sel: Selector,
-    cell_sel: Selector,
-    math_sel: Selector,
-    eqn_tag_sel: Selector,
 }
+
+static ANNOTATION_SEL: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse("annotation").expect("static selector"));
+static NOTE_CONTENT_SEL: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse(".ltx_note_content").expect("static selector"));
+static TR_SEL: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse("tr").expect("static selector"));
+static CELL_SEL: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse("td, th").expect("static selector"));
+static MATH_SEL: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse("math").expect("static selector"));
+static EQN_TAG_SEL: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse(".ltx_tag_equation").expect("static selector"));
 
 impl<'r> Importer<'r> {
     fn new(resolver: &'r dyn AssetResolver) -> Self {
@@ -138,12 +143,6 @@ impl<'r> Importer<'r> {
             stats: ImportStats::default(),
             bib_ids: HashSet::new(),
             outline: Vec::new(),
-            annotation_sel: Selector::parse("annotation").unwrap(),
-            note_content_sel: Selector::parse(".ltx_note_content").unwrap(),
-            tr_sel: Selector::parse("tr").unwrap(),
-            cell_sel: Selector::parse("td, th").unwrap(),
-            math_sel: Selector::parse("math").unwrap(),
-            eqn_tag_sel: Selector::parse(".ltx_tag_equation").unwrap(),
         }
     }
 
@@ -307,7 +306,7 @@ impl<'r> Importer<'r> {
 
     fn render_math(&mut self, el: ElementRef<'_>) -> String {
         let display = el.value().attr("display") == Some("block");
-        let Some(tex) = self.tex_of(el) else {
+        let Some(tex) = Self::tex_of(el) else {
             return String::new();
         };
         let typst = self.render_tex(&tex, display);
@@ -319,8 +318,8 @@ impl<'r> Importer<'r> {
     }
 
     /// The `TeX` source of a `<math>` element, from its `LaTeXML` annotation.
-    fn tex_of(&self, el: ElementRef<'_>) -> Option<String> {
-        el.select(&self.annotation_sel)
+    fn tex_of(el: ElementRef<'_>) -> Option<String> {
+        el.select(&ANNOTATION_SEL)
             .find(|a| a.value().attr("encoding") == Some("application/x-tex"))
             .map(|a| a.text().collect::<String>())
     }
@@ -379,7 +378,7 @@ impl<'r> Importer<'r> {
 
     fn render_footnote(&mut self, el: ElementRef<'_>) -> String {
         self.stats.footnotes += 1;
-        let content = el.select(&self.note_content_sel).next();
+        let content = el.select(&NOTE_CONTENT_SEL).next();
         let body = match content {
             Some(c) => self.render_children(c),
             None => self.render_children(el),
@@ -409,18 +408,18 @@ impl<'r> Importer<'r> {
         // Collect each row's TeX and number first — the row walk borrows `self`'s
         // selectors, while rendering needs `&mut self`.
         let rows: Vec<(String, Option<String>)> = el
-            .select(&self.tr_sel)
+            .select(&TR_SEL)
             .filter_map(|tr| {
                 let tex = tr
-                    .select(&self.math_sel)
-                    .filter_map(|m| self.tex_of(m))
+                    .select(&MATH_SEL)
+                    .filter_map(|m| Self::tex_of(m))
                     .collect::<Vec<_>>()
                     .join(" ");
                 if tex.trim().is_empty() {
                     return None; // spacer row
                 }
                 let number = tr
-                    .select(&self.eqn_tag_sel)
+                    .select(&EQN_TAG_SEL)
                     .next()
                     .map(|t| {
                         collapse_ws(&t.text().collect::<String>())
@@ -462,10 +461,10 @@ impl<'r> Importer<'r> {
             align: Option<Align>,
         }
         let raw_rows: Vec<(bool, Vec<RawCell<'_>>)> = el
-            .select(&self.tr_sel)
+            .select(&TR_SEL)
             .map(|tr| {
                 let cells = tr
-                    .select(&self.cell_sel)
+                    .select(&CELL_SEL)
                     .map(|c| RawCell {
                         el: c,
                         colspan: span_attr(c, "colspan"),
@@ -644,9 +643,8 @@ fn heading_text(el: ElementRef<'_>) -> String {
             }
         }
     }
-    let annotation_sel = Selector::parse("annotation").expect("static selector");
     let mut s = String::new();
-    collect(el, &annotation_sel, &mut s);
+    collect(el, &ANNOTATION_SEL, &mut s);
     collapse_ws(&s)
         .chars()
         .filter(|&c| c != SECTION_MARK)
@@ -655,21 +653,7 @@ fn heading_text(el: ElementRef<'_>) -> String {
         .to_string()
 }
 
-/// Escape a string for a `Typst` double-quoted string literal.
-fn typst_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push(' '),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+use crate::typst_string;
 
 #[cfg(test)]
 mod tests {

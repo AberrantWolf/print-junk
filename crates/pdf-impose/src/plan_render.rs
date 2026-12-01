@@ -3,12 +3,18 @@ use std::fmt::Write as _;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 use pdf_geometry::create_page_form;
-#[cfg(any(test, all(feature = "raster-bleed", not(target_arch = "wasm32"))))]
-use pdf_units::Length;
-use pdf_units::{AffineTransform, Rect};
+use pdf_units::AffineTransform;
+#[cfg(test)]
+use pdf_units::{Length, Rect};
 
+#[cfg(test)]
+use crate::bleed_repair::checked_raster_size;
+#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
+use crate::bleed_repair::{RasterRepairForm, create_raster_form, raster_repeat_commands};
+use crate::bleed_repair::{matrix, vector_mirror_commands};
 use crate::{
-    BleedRepair, ImposeError, ImpositionPlan, OutputRole, PlannedPlacement, ProductionMarks, Result,
+    BleedRepair, ImposeError, ImpositionPlan, OutputRole, PlannedPlacement, ProductionMarks,
+    RenderControl, Result,
 };
 
 pub struct RoleDocument {
@@ -48,37 +54,40 @@ fn output_path(base: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     base.with_file_name(name)
 }
 
-#[cfg(any(test, all(feature = "raster-bleed", not(target_arch = "wasm32"))))]
-fn checked_raster_size(size: pdf_units::Size, ppi: u16) -> Result<(u32, u32)> {
-    let scale = f64::from(ppi) / 72.0;
-    let width = (size.width.points() * scale).ceil();
-    let height = (size.height.points() * scale).ceil();
-    if !width.is_finite()
-        || !height.is_finite()
-        || width < 1.0
-        || height < 1.0
-        || width > f64::from(u32::MAX)
-        || height > f64::from(u32::MAX)
-        || width * height * 8.0 > 512.0 * 1024.0 * 1024.0
-    {
-        return Err(ImposeError::Config(
-            "raster bleed page exceeds the 512 MiB safety limit; lower the repair resolution"
-                .into(),
-        ));
+/// Render an imposition plan into a single interleaved 72-DPI preview PDF in memory.
+/// Returns `Ok(None)` when the plan produces no output pages.
+pub fn render_preview_bytes(
+    plan: &ImpositionPlan,
+    render_control: &RenderControl,
+) -> Result<Option<(Vec<u8>, usize)>> {
+    let mut preview_plan = plan.clone();
+    if matches!(
+        preview_plan.options.bleed.repair,
+        BleedRepair::RasterMirror | BleedRepair::RasterRepeatEdge
+    ) {
+        preview_plan.options.bleed.raster_resolution = crate::RasterResolution(72);
     }
-    Ok((width as u32, height as u32))
-}
-
-#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
-#[derive(Clone, Copy)]
-struct RasterRepairForm {
-    id: ObjectId,
-    pixel_width: f64,
-    pixel_height: f64,
+    preview_plan.outputs = vec![crate::PlannedOutput {
+        role: crate::OutputRole::Interleaved,
+        printer_pages: (0..preview_plan.printer_pages.len()).collect(),
+        filename_suffix: "",
+    }];
+    let mut rendered = render_imposition(&preview_plan, render_control)?;
+    let Some(mut preview_document) = rendered.documents.pop().map(|output| output.document) else {
+        return Ok(None);
+    };
+    let page_count = preview_document.get_pages().len();
+    let mut pdf_bytes = Vec::new();
+    preview_document.save_to(&mut pdf_bytes)?;
+    Ok(Some((pdf_bytes, page_count)))
 }
 
 /// Render exactly the already-validated geometry in `plan`; no layout is recalculated here.
-pub fn render_imposition(plan: &ImpositionPlan) -> Result<ImpositionOutput> {
+pub fn render_imposition(
+    plan: &ImpositionPlan,
+    render_control: &RenderControl,
+) -> Result<ImpositionOutput> {
+    render_control.check()?;
     let sources = &plan.snapshots;
     if plan.has_blocking_errors() {
         return Err(ImposeError::Config(
@@ -96,6 +105,7 @@ pub fn render_imposition(plan: &ImpositionPlan) -> Result<ImpositionOutput> {
     }
     let mut documents = Vec::new();
     for output in &plan.outputs {
+        render_control.check()?;
         let mut doc = Document::with_version("1.7");
         let pages_id = doc.new_object_id();
         let mut refs = Vec::new();
@@ -105,10 +115,12 @@ pub fn render_imposition(plan: &ImpositionPlan) -> Result<ImpositionOutput> {
         #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
         let mut raster_forms: HashMap<usize, RasterRepairForm> = HashMap::new();
         for page_index in &output.printer_pages {
+            render_control.check()?;
             let planned = &plan.printer_pages[*page_index];
             let mut xobjects = Dictionary::new();
             let mut content = String::new();
             for (index, placement) in planned.placements.iter().enumerate() {
+                render_control.check()?;
                 let Some(source_index) = placement.source_page else {
                     continue;
                 };
@@ -165,6 +177,7 @@ pub fn render_imposition(plan: &ImpositionPlan) -> Result<ImpositionOutput> {
                                 placement,
                                 plan.options.bleed.repair,
                                 plan.options.bleed.raster_resolution.0,
+                                render_control,
                             )?;
                             raster_forms.insert(source_index, form);
                             form
@@ -243,571 +256,6 @@ fn source_placement_transform(p: &PlannedPlacement) -> AffineTransform {
     p.transform
 }
 
-#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
-fn create_raster_form(
-    output: &mut Document,
-    source_doc: &crate::PdfSourceSnapshot,
-    source: &crate::PlannedSourcePage,
-    placement: &PlannedPlacement,
-    repair: BleedRepair,
-    ppi: u16,
-) -> Result<RasterRepairForm> {
-    if !(72..=2400).contains(&ppi) {
-        return Err(ImposeError::Config(
-            "raster bleed resolution must be between 72 and 2400 ppi".into(),
-        ));
-    }
-    // Check before serialization and, critically, before the raster allocation.
-    // RGBA plus conversion/scratch surfaces are conservatively budgeted at 8 B/px.
-    checked_raster_size(source.geometry.normalized_size, ppi)?;
-    let scale = f32::from(ppi) / 72.0;
-    let (image, _) = junk_libs_platen::render_page_bitmap_from_bytes(
-        source_doc.bytes(),
-        source.geometry.page_number - 1,
-        scale,
-    )
-    .map_err(|e| ImposeError::Config(format!("raster bleed rendering failed: {e}")))?;
-    let (width, height) = image.dimensions();
-    let required = usize::try_from(width)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(usize::try_from(height).unwrap_or(usize::MAX))
-        .saturating_mul(3);
-    if required > 512 * 1024 * 1024 {
-        return Err(ImposeError::Config(
-            "raster bleed page exceeds the 512 MiB safety limit; lower the repair resolution"
-                .into(),
-        ));
-    }
-    let size = source.geometry.normalized_size;
-    let pixel_width = size.width.points() / f64::from(width);
-    let pixel_height = size.height.points() / f64::from(height);
-    let finish = source.finish_rect;
-    let finish_left = point_to_pixel(finish.min.x.points(), size.width.points(), width);
-    let finish_right = point_to_pixel(finish.max.x.points(), size.width.points(), width);
-    let finish_top = point_to_row(finish.max.y.points(), size.height.points(), height);
-    let finish_bottom = point_to_row(finish.min.y.points(), size.height.points(), height);
-    let finish_pixel_width = finish_right.saturating_sub(finish_left).max(1);
-    let finish_pixel_height = finish_bottom.saturating_sub(finish_top).max(1);
-
-    let base = source_placement_transform(placement);
-    let scale_x = base.a.hypot(base.b).max(f64::EPSILON);
-    let scale_y = base.c.hypot(base.d).max(f64::EPSILON);
-    let output_band_x = (placement.trim_rect.min.x - placement.bleed_rect.min.x)
-        .points()
-        .max((placement.bleed_rect.max.x - placement.trim_rect.max.x).points());
-    let output_band_y = (placement.trim_rect.min.y - placement.bleed_rect.min.y)
-        .points()
-        .max((placement.bleed_rect.max.y - placement.trim_rect.max.y).points());
-    let (band_x, band_y) = if repair == BleedRepair::RasterRepeatEdge {
-        (1, 1)
-    } else {
-        (
-            ((output_band_x / scale_x / pixel_width).ceil() as u32 + 1)
-                .clamp(1, finish_pixel_width),
-            ((output_band_y / scale_y / pixel_height).ceil() as u32 + 1)
-                .clamp(1, finish_pixel_height),
-        )
-    };
-    // Sample one pixel inside the finished page. Artwork that terminates at trim
-    // can leave its boundary pixel blended with white by the source renderer.
-    let maximum_x_start = finish_right.saturating_sub(band_x);
-    let maximum_y_start = finish_bottom.saturating_sub(band_y);
-    let left_sample_x = finish_left.saturating_add(1).min(maximum_x_start);
-    let right_sample_x = maximum_x_start.saturating_sub(1).max(finish_left);
-    let top_sample_y = finish_top.saturating_add(1).min(maximum_y_start);
-    let bottom_sample_y = maximum_y_start.saturating_sub(1).max(finish_top);
-
-    let mut resources = Dictionary::new();
-    let mut xobjects = Dictionary::new();
-    let mut content = String::new();
-    let [top, bottom, left, right] = placement.synthetic_bleed_edges;
-    if left {
-        let id = add_raster_band(
-            output,
-            &image,
-            left_sample_x,
-            finish_top,
-            band_x,
-            finish_pixel_height,
-        )?;
-        xobjects.set("Left", Object::Reference(id));
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /Left Do Q",
-            pixel_width * f64::from(band_x),
-            finish.height().points(),
-            finish.min.x.points(),
-            finish.min.y.points()
-        );
-    }
-    if right {
-        let id = add_raster_band(
-            output,
-            &image,
-            right_sample_x,
-            finish_top,
-            band_x,
-            finish_pixel_height,
-        )?;
-        xobjects.set("Right", Object::Reference(id));
-        let band_width = pixel_width * f64::from(band_x);
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /Right Do Q",
-            band_width,
-            finish.height().points(),
-            finish.max.x.points() - band_width,
-            finish.min.y.points()
-        );
-    }
-    if top {
-        let id = add_raster_band(
-            output,
-            &image,
-            finish_left,
-            top_sample_y,
-            finish_pixel_width,
-            band_y,
-        )?;
-        xobjects.set("Top", Object::Reference(id));
-        let band_height = pixel_height * f64::from(band_y);
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /Top Do Q",
-            finish.width().points(),
-            band_height,
-            finish.min.x.points(),
-            finish.max.y.points() - band_height
-        );
-    }
-    if bottom {
-        let id = add_raster_band(
-            output,
-            &image,
-            finish_left,
-            bottom_sample_y,
-            finish_pixel_width,
-            band_y,
-        )?;
-        xobjects.set("Bottom", Object::Reference(id));
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /Bottom Do Q",
-            finish.width().points(),
-            pixel_height * f64::from(band_y),
-            finish.min.x.points(),
-            finish.min.y.points()
-        );
-    }
-    // Dedicated corner samples are painted after the edge bands. Reusing only
-    // horizontal and vertical bands for a doubly transformed corner leaves two
-    // independently clipped images meeting at the trim axes, which can expose
-    // renderer stitching lines. Repeat-edge corners become one nearest-corner
-    // pixel; mirror corners retain a small two-dimensional source patch.
-    if left && bottom {
-        let id = add_raster_band(
-            output,
-            &image,
-            left_sample_x,
-            bottom_sample_y,
-            band_x,
-            band_y,
-        )?;
-        xobjects.set("BottomLeft", Object::Reference(id));
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /BottomLeft Do Q",
-            pixel_width * f64::from(band_x),
-            pixel_height * f64::from(band_y),
-            finish.min.x.points(),
-            finish.min.y.points()
-        );
-    }
-    if right && bottom {
-        let id = add_raster_band(
-            output,
-            &image,
-            right_sample_x,
-            bottom_sample_y,
-            band_x,
-            band_y,
-        )?;
-        let width = pixel_width * f64::from(band_x);
-        xobjects.set("BottomRight", Object::Reference(id));
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /BottomRight Do Q",
-            width,
-            pixel_height * f64::from(band_y),
-            finish.max.x.points() - width,
-            finish.min.y.points()
-        );
-    }
-    if left && top {
-        let id = add_raster_band(output, &image, left_sample_x, top_sample_y, band_x, band_y)?;
-        let height = pixel_height * f64::from(band_y);
-        xobjects.set("TopLeft", Object::Reference(id));
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /TopLeft Do Q",
-            pixel_width * f64::from(band_x),
-            height,
-            finish.min.x.points(),
-            finish.max.y.points() - height
-        );
-    }
-    if right && top {
-        let id = add_raster_band(output, &image, right_sample_x, top_sample_y, band_x, band_y)?;
-        let width = pixel_width * f64::from(band_x);
-        let height = pixel_height * f64::from(band_y);
-        xobjects.set("TopRight", Object::Reference(id));
-        let _ = writeln!(
-            content,
-            "q {} 0 0 {} {} {} cm /TopRight Do Q",
-            width,
-            height,
-            finish.max.x.points() - width,
-            finish.max.y.points() - height
-        );
-    }
-    resources.set("XObject", xobjects);
-    let dict = dictionary! {"Type"=>"XObject","Subtype"=>"Form","FormType"=>1,"BBox"=>vec![Object::Integer(0),Object::Integer(0),Object::Real(size.width.points()as f32),Object::Real(size.height.points()as f32)],"Resources"=>resources};
-    Ok(RasterRepairForm {
-        id: output.add_object(Stream::new(dict, content.into_bytes())),
-        pixel_width,
-        pixel_height,
-    })
-}
-
-#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
-fn point_to_pixel(point: f64, extent: f64, pixels: u32) -> u32 {
-    ((point / extent) * f64::from(pixels))
-        .round()
-        .clamp(0.0, f64::from(pixels)) as u32
-}
-
-#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
-fn point_to_row(point: f64, extent: f64, pixels: u32) -> u32 {
-    (((extent - point) / extent) * f64::from(pixels))
-        .round()
-        .clamp(0.0, f64::from(pixels)) as u32
-}
-
-#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
-fn add_raster_band(
-    output: &mut Document,
-    image: &image::RgbaImage,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> Result<ObjectId> {
-    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    for row in y..y + height {
-        for column in x..x + width {
-            let pixel = image.get_pixel(column, row);
-            let alpha = f32::from(pixel[3]) / 255.0;
-            for channel in &pixel.0[..3] {
-                rgb.push((f32::from(*channel) * alpha + 255.0 * (1.0 - alpha)).round() as u8);
-            }
-        }
-    }
-    let dict = dictionary! {
-        "Type" => "XObject",
-        "Subtype" => "Image",
-        "Width" => i64::from(width),
-        "Height" => i64::from(height),
-        "ColorSpace" => "DeviceRGB",
-        "BitsPerComponent" => 8,
-        "Interpolate" => false,
-    };
-    let mut stream = Stream::new(dict, rgb);
-    stream.compress()?;
-    Ok(output.add_object(stream))
-}
-
-#[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]
-fn raster_repeat_commands(
-    name: &str,
-    p: &PlannedPlacement,
-    source: Rect,
-    base: AffineTransform,
-    pixel_x: f64,
-    pixel_y: f64,
-) -> String {
-    let t = p.trim_rect;
-    let b = p.bleed_rect;
-    let left = (t.min.x - b.min.x).points();
-    let right = (b.max.x - t.max.x).points();
-    let bottom = (t.min.y - b.min.y).points();
-    let top = (b.max.y - t.max.y).points();
-    let sx = base.a.abs().max(base.b.abs()).max(f64::EPSILON);
-    let sy = base.c.abs().max(base.d.abs()).max(f64::EPSILON);
-    // Extend each repeated edge one source raster pixel into the finished page.
-    // Exact abutments between independently painted PDF XObjects can otherwise
-    // expose a light stitching line in renderers, even though their coordinates
-    // meet mathematically.
-    // A source raster pixel at production resolution is much smaller than a
-    // preview/display pixel (300 ppi is only 0.24 pt). Keep a device-independent
-    // overlay and expose the source artwork's antialiased boundary.
-    let overlap_x = 0.0;
-    let overlap_y = 0.0;
-    let left_extent = left + overlap_x;
-    let right_extent = right + overlap_x;
-    let bottom_extent = bottom + overlap_y;
-    let top_extent = top + overlap_y;
-    let x_transforms = [
-        AffineTransform::new(
-            -left_extent / (pixel_x * sx),
-            0.0,
-            0.0,
-            1.0,
-            source.min.x.points() * (1.0 + left_extent / (pixel_x * sx)) + overlap_x / sx,
-            0.0,
-        ),
-        AffineTransform::new(
-            -right_extent / (pixel_x * sx),
-            0.0,
-            0.0,
-            1.0,
-            source.max.x.points() * (1.0 + right_extent / (pixel_x * sx)) - overlap_x / sx,
-            0.0,
-        ),
-    ];
-    let y_transforms = [
-        AffineTransform::new(
-            1.0,
-            0.0,
-            0.0,
-            -bottom_extent / (pixel_y * sy),
-            0.0,
-            source.min.y.points() * (1.0 + bottom_extent / (pixel_y * sy)) + overlap_y / sy,
-        ),
-        AffineTransform::new(
-            1.0,
-            0.0,
-            0.0,
-            -top_extent / (pixel_y * sy),
-            0.0,
-            source.max.y.points() * (1.0 + top_extent / (pixel_y * sy)) - overlap_y / sy,
-        ),
-    ];
-    let clips = [
-        Rect::from_points(
-            b.min.x.points(),
-            t.min.y.points(),
-            (t.min.x + Length::from_points(overlap_x)).points(),
-            t.max.y.points(),
-        ),
-        Rect::from_points(
-            (t.max.x - Length::from_points(overlap_x)).points(),
-            t.min.y.points(),
-            b.max.x.points(),
-            t.max.y.points(),
-        ),
-        Rect::from_points(
-            t.min.x.points(),
-            b.min.y.points(),
-            t.max.x.points(),
-            (t.min.y + Length::from_points(overlap_y)).points(),
-        ),
-        Rect::from_points(
-            t.min.x.points(),
-            (t.max.y - Length::from_points(overlap_y)).points(),
-            t.max.x.points(),
-            b.max.y.points(),
-        ),
-        Rect::from_points(
-            b.min.x.points(),
-            b.min.y.points(),
-            (t.min.x + Length::from_points(overlap_x)).points(),
-            (t.min.y + Length::from_points(overlap_y)).points(),
-        ),
-        Rect::from_points(
-            (t.max.x - Length::from_points(overlap_x)).points(),
-            b.min.y.points(),
-            b.max.x.points(),
-            (t.min.y + Length::from_points(overlap_y)).points(),
-        ),
-        Rect::from_points(
-            b.min.x.points(),
-            (t.max.y - Length::from_points(overlap_y)).points(),
-            (t.min.x + Length::from_points(overlap_x)).points(),
-            b.max.y.points(),
-        ),
-        Rect::from_points(
-            (t.max.x - Length::from_points(overlap_x)).points(),
-            (t.max.y - Length::from_points(overlap_y)).points(),
-            b.max.x.points(),
-            b.max.y.points(),
-        ),
-    ];
-    let transforms = [
-        x_transforms[0],
-        x_transforms[1],
-        y_transforms[0],
-        y_transforms[1],
-        x_transforms[0].then(y_transforms[0]),
-        x_transforms[1].then(y_transforms[0]),
-        x_transforms[0].then(y_transforms[1]),
-        x_transforms[1].then(y_transforms[1]),
-    ];
-    let mut out = String::new();
-    for (index, (clip, transform)) in clips.into_iter().zip(transforms).enumerate() {
-        if clip.is_valid() && repair_region_enabled(index, p.synthetic_bleed_edges) {
-            let m = transform.then(base);
-            let _ = writeln!(
-                out,
-                "q {} {} {} {} re W n {} cm /{} Do Q",
-                clip.min.x.points(),
-                clip.min.y.points(),
-                clip.width().points(),
-                clip.height().points(),
-                matrix(m),
-                name
-            );
-        }
-    }
-    out
-}
-fn matrix(m: AffineTransform) -> String {
-    format!("{} {} {} {} {} {}", m.a, m.b, m.c, m.d, m.e, m.f)
-}
-
-/// Reflect the same Form through independently clipped edge strips and corners.
-fn vector_mirror_commands(
-    name: &str,
-    p: &PlannedPlacement,
-    source: Rect,
-    base: AffineTransform,
-) -> String {
-    // Clips and enabled edges are in sheet coordinates. Reflect the placed
-    // source bounds in that same space, otherwise rotated pages send artwork
-    // toward a different edge and the intended bleed strip clips it away.
-    let source = base.transform_rect(source);
-    let t = p.trim_rect;
-    let b = p.bleed_rect;
-    let strips = [
-        Rect::from_points(
-            b.min.x.points(),
-            t.min.y.points(),
-            t.min.x.points(),
-            t.max.y.points(),
-        ),
-        Rect::from_points(
-            t.max.x.points(),
-            t.min.y.points(),
-            b.max.x.points(),
-            t.max.y.points(),
-        ),
-        Rect::from_points(
-            t.min.x.points(),
-            b.min.y.points(),
-            t.max.x.points(),
-            t.min.y.points(),
-        ),
-        Rect::from_points(
-            t.min.x.points(),
-            t.max.y.points(),
-            t.max.x.points(),
-            b.max.y.points(),
-        ),
-        Rect::from_points(
-            b.min.x.points(),
-            b.min.y.points(),
-            t.min.x.points(),
-            t.min.y.points(),
-        ),
-        Rect::from_points(
-            t.max.x.points(),
-            b.min.y.points(),
-            b.max.x.points(),
-            t.min.y.points(),
-        ),
-        Rect::from_points(
-            b.min.x.points(),
-            t.max.y.points(),
-            t.min.x.points(),
-            b.max.y.points(),
-        ),
-        Rect::from_points(
-            t.max.x.points(),
-            t.max.y.points(),
-            b.max.x.points(),
-            b.max.y.points(),
-        ),
-    ];
-    let reflections = [
-        AffineTransform::new(-1.0, 0.0, 0.0, 1.0, 2.0 * source.min.x.points(), 0.0),
-        AffineTransform::new(-1.0, 0.0, 0.0, 1.0, 2.0 * source.max.x.points(), 0.0),
-        AffineTransform::new(1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * source.min.y.points()),
-        AffineTransform::new(1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * source.max.y.points()),
-        AffineTransform::new(
-            -1.0,
-            0.0,
-            0.0,
-            -1.0,
-            2.0 * source.min.x.points(),
-            2.0 * source.min.y.points(),
-        ),
-        AffineTransform::new(
-            -1.0,
-            0.0,
-            0.0,
-            -1.0,
-            2.0 * source.max.x.points(),
-            2.0 * source.min.y.points(),
-        ),
-        AffineTransform::new(
-            -1.0,
-            0.0,
-            0.0,
-            -1.0,
-            2.0 * source.min.x.points(),
-            2.0 * source.max.y.points(),
-        ),
-        AffineTransform::new(
-            -1.0,
-            0.0,
-            0.0,
-            -1.0,
-            2.0 * source.max.x.points(),
-            2.0 * source.max.y.points(),
-        ),
-    ];
-    let mut out = String::new();
-    for (index, (clip, reflection)) in strips.into_iter().zip(reflections).enumerate() {
-        if clip.is_valid() && repair_region_enabled(index, p.synthetic_bleed_edges) {
-            let m = base.then(reflection);
-            let _ = writeln!(
-                out,
-                "q {} {} {} {} re W n {} cm /{} Do Q",
-                clip.min.x.points(),
-                clip.min.y.points(),
-                clip.width().points(),
-                clip.height().points(),
-                matrix(m),
-                name
-            );
-        }
-    }
-    out
-}
-fn repair_region_enabled(index: usize, edges: [bool; 4]) -> bool {
-    let [top, bottom, left, right] = edges;
-    match index {
-        0 => left,
-        1 => right,
-        2 => bottom,
-        3 => top,
-        4 => left || bottom,
-        5 => right || bottom,
-        6 => left || top,
-        7 => right || top,
-        _ => false,
-    }
-}
-
 fn mark_commands(page: &crate::PlannedPrinterPage, marks: &ProductionMarks) -> String {
     let mut out = format!("q {} G {} w\n", marks.gray, marks.weight.points());
     for line in &page.marks {
@@ -843,9 +291,11 @@ fn add_page(
 fn finish_document(doc: &mut Document, pages: ObjectId, kids: &[Object]) {
     doc.objects.insert(
         pages,
-        Object::Dictionary(
-            dictionary! {"Type"=>"Pages","Kids"=>kids.to_owned(),"Count"=>kids.len()as i64},
-        ),
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids.to_owned(),
+            "Count" => i64::try_from(kids.len()).unwrap_or(i64::MAX),
+        }),
     );
     let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
     doc.trailer.set("Root", catalog);
@@ -1214,7 +664,7 @@ mod tests {
         )
         .unwrap();
         let plan = crate::analyze_imposition(&[source], &options).unwrap();
-        let rendered = render_imposition(&plan).unwrap();
+        let rendered = render_imposition(&plan, &RenderControl::never_cancelled()).unwrap();
         let images = rendered.documents[0]
             .document
             .objects
@@ -1305,7 +755,7 @@ mod tests {
             .find(|placement| placement.source_page.is_some())
             .unwrap()
             .clone();
-        let mut rendered = render_imposition(&plan).unwrap();
+        let mut rendered = render_imposition(&plan, &RenderControl::never_cancelled()).unwrap();
         let raster = rendered.documents[0]
             .document
             .objects
@@ -1325,7 +775,9 @@ mod tests {
         let raster_height = raster.dict.get(b"Height").unwrap().as_i64().unwrap() as usize;
         assert!(
             raster_bytes
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .any(|pixel| pixel[1] > 100 && pixel[2] > 100 && pixel[0] < 150),
             "source raster unexpectedly contains no cyan pixels"
         );

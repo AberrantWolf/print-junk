@@ -1,87 +1,93 @@
-//! The PDF preview, built on the shared `junk-libs-egui-docview` widget in
-//! display-only mode.
+//! Reusable PDF preview/viewer state over `junk-libs-egui-docview`.
 //!
-//! Rendering itself stays on the async worker (`handlers::viewer`, behind the
-//! `pdf-viewer` feature): [`PreviewDoc`] is a UI-side [`PageModel`] adapter whose
-//! `rerender_page` just sends a [`PdfCommand`], and the decoded result is handed
-//! back via [`ViewerState::set_rendered_page`]. So the UI thread never renders,
-//! the worker keeps its LRU page cache, and `DocView` provides zoom/pan/nav.
+//! A regenerated PDF is installed transactionally: the active document remains
+//! visible while the worker loads and renders the logically corresponding page
+//! of a pending document. Only that completed raster promotes the pending
+//! document, so a preview never flashes blank or mixes metadata and pixels from
+//! different revisions.
+
+use std::{collections::HashMap, sync::Arc};
 
 use eframe::egui;
-use pdf_async_runtime::{DocumentId, PdfCommand};
+use junk_libs_egui_docview::{DocView, PageModel, Rect, RegionId, ViewState};
+use pdf_async_runtime::{DocumentId, PdfCommand, ViewerDocumentMetadata, ViewerOutlineItem};
 
-use junk_libs_egui_docview::{DocView, PageModel, Rect, RegionId};
-
-/// Page size (US Letter, points) assumed before a document's first render lands,
-/// so the widget can lay out and request that render. Replaced by the real size
-/// as soon as any page renders.
 const DEFAULT_PAGE_SIZE: (f32, f32) = (612.0, 792.0);
 
-/// UI-side [`PageModel`] for the preview: a thin adapter over the async worker.
-/// It never renders — `rerender_page` sends a command and the result arrives via
-/// [`ViewerState::set_rendered_page`]. Display-only, so the region methods are
-/// no-ops.
-pub struct PreviewDoc {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerLoadPolicy {
+    ResetToStart,
+    PreserveLogicalLocation,
+}
+
+struct PreviewDoc {
     doc_id: DocumentId,
-    page_count: usize,
+    metadata: ViewerDocumentMetadata,
     command_tx: pdf_async_runtime::CommandSender,
-    /// The one page held for display: `(index, RGBA bitmap)`. `DocView` only ever
-    /// asks for the current page, so a single slot suffices — the worker keeps the
-    /// LRU cache of the rest. `None` until the page's render arrives.
-    slot: Option<(usize, image::RgbaImage)>,
-    /// Native size for each page. Unknown pages use a provisional default until
-    /// their own render arrives; one page never changes another page's geometry.
+    slot: Option<(usize, Arc<image::RgbaImage>)>,
     page_sizes: Vec<Option<(f32, f32)>>,
 }
 
 impl PreviewDoc {
     fn new(
         doc_id: DocumentId,
-        page_count: usize,
+        metadata: ViewerDocumentMetadata,
         command_tx: pdf_async_runtime::CommandSender,
     ) -> Self {
+        let page_count = metadata.page_count;
         Self {
             doc_id,
-            page_count,
+            metadata,
             command_tx,
             slot: None,
             page_sizes: vec![None; page_count],
         }
     }
+
+    fn set_page(&mut self, page_index: usize, image: Arc<image::RgbaImage>, size_pts: (f32, f32)) {
+        if size_pts.0 > 0.0
+            && size_pts.1 > 0.0
+            && let Some(page_size) = self.page_sizes.get_mut(page_index)
+        {
+            *page_size = Some(size_pts);
+        }
+        self.slot = Some((page_index, image));
+    }
+
+    fn request_page(&self, page_index: usize, render_scale: f32) {
+        let _ = self.command_tx.send(PdfCommand::ViewerRenderPage {
+            doc_id: self.doc_id,
+            page_index,
+            render_scale,
+        });
+    }
 }
 
 impl PageModel for PreviewDoc {
     fn page_count(&self) -> usize {
-        self.page_count
+        self.metadata.page_count
+    }
+
+    fn page_label(&self, page: usize) -> Option<&str> {
+        self.metadata.page_labels.get(page).map(String::as_str)
     }
 
     fn page_size(&self, page: usize) -> Option<(f32, f32)> {
-        // Always known (the real size once anything has rendered, else a default),
-        // so DocView lays out and drives the render request even before the first
-        // bitmap arrives. `None` only when the document is empty.
-        (page < self.page_count).then(|| self.page_sizes[page].unwrap_or(DEFAULT_PAGE_SIZE))
+        (page < self.metadata.page_count)
+            .then(|| self.page_sizes[page].unwrap_or(DEFAULT_PAGE_SIZE))
     }
 
     fn page_bitmap(&self, page: usize) -> Option<&image::RgbaImage> {
-        // Only return the bitmap when it is *this* page's, so a stale slot (after
-        // navigating before the new page renders) never textures the wrong page.
         match &self.slot {
-            Some((p, img)) if *p == page => Some(img),
+            Some((slot_page, image)) if *slot_page == page => Some(image),
             _ => None,
         }
     }
 
-    fn rerender_page(&mut self, page: usize, scale: f32) {
-        // Fire-and-forget: ask the worker to render this page. The worker maps
-        // `zoom_level` straight to the render scale (pixels per point).
-        let _ = self.command_tx.send(PdfCommand::ViewerRenderPage {
-            doc_id: self.doc_id,
-            page_index: page,
-            zoom_level: scale,
-        });
+    fn rerender_page(&mut self, page: usize, render_scale: f32) {
+        self.request_page(page, render_scale);
     }
 
-    // Display-only: no regions.
     fn regions_on(&self, _page: usize) -> Vec<(RegionId, Rect)> {
         Vec::new()
     }
@@ -94,100 +100,227 @@ impl PageModel for PreviewDoc {
     fn remove_region(&mut self, _id: RegionId) {}
 }
 
-/// State for one preview/viewer instance: the document adapter, the widget's view
-/// state, the current page, and whether to offer a Close button.
+struct PendingDocument {
+    doc: PreviewDoc,
+    target_state: ViewState,
+}
+
 pub struct ViewerState {
     doc: PreviewDoc,
+    pending: Option<PendingDocument>,
     view: DocView,
-    current_page: usize,
+    view_state: ViewState,
+    last_render_scale: f32,
     show_close_button: bool,
 }
 
 impl ViewerState {
     pub fn new(
         doc_id: DocumentId,
-        page_count: usize,
+        metadata: ViewerDocumentMetadata,
         show_close_button: bool,
         command_tx: pdf_async_runtime::CommandSender,
     ) -> Self {
         Self {
-            doc: PreviewDoc::new(doc_id, page_count, command_tx),
+            doc: PreviewDoc::new(doc_id, metadata, command_tx),
+            pending: None,
             view: DocView::default(),
-            current_page: 0,
+            view_state: ViewState::default(),
+            last_render_scale: 1.0,
             show_close_button,
         }
     }
 
-    /// The document this viewer is showing (for routing worker updates).
     pub fn current_doc_id(&self) -> DocumentId {
         self.doc.doc_id
     }
 
-    /// Total pages in the document (for prefetch bounds).
-    pub fn total_pages(&self) -> usize {
-        self.doc.page_count
+    pub fn owns_document(&self, doc_id: DocumentId) -> bool {
+        self.doc.doc_id == doc_id
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.doc.doc_id == doc_id)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn navigate_to_page(&mut self, page_index: usize) {
-        self.current_page = page_index.min(self.doc.page_count.saturating_sub(1));
+    pub fn total_pages_for(&self, doc_id: DocumentId) -> Option<usize> {
+        if self.doc.doc_id == doc_id {
+            Some(self.doc.metadata.page_count)
+        } else {
+            self.pending
+                .as_ref()
+                .filter(|pending| pending.doc.doc_id == doc_id)
+                .map(|pending| pending.doc.metadata.page_count)
+        }
     }
 
-    /// Store a freshly rendered page from the worker. `width`/`height` are the
-    /// raster size; `size_pts` is the page's native point size (or `(0, 0)` for a
-    /// cache hit, in which case the previously known size is kept). Only the
-    /// current page is held — the worker caches the rest.
+    pub fn document_ids(&self) -> impl Iterator<Item = DocumentId> + '_ {
+        std::iter::once(self.doc.doc_id)
+            .chain(self.pending.as_ref().map(|pending| pending.doc.doc_id))
+    }
+
+    pub fn begin_document(
+        &mut self,
+        doc_id: DocumentId,
+        metadata: ViewerDocumentMetadata,
+        policy: ViewerLoadPolicy,
+    ) -> Option<DocumentId> {
+        let mut target_state = self.view_state;
+        match policy {
+            ViewerLoadPolicy::ResetToStart => target_state.navigate_to(0, 0.0),
+            ViewerLoadPolicy::PreserveLogicalLocation => {
+                let location = capture_location(&self.doc.metadata, self.view_state);
+                restore_location(&metadata, &location, &mut target_state);
+            }
+        }
+        let pending = PendingDocument {
+            doc: PreviewDoc::new(doc_id, metadata, self.doc.command_tx.clone()),
+            target_state,
+        };
+        pending
+            .doc
+            .request_page(target_state.page_index, self.last_render_scale);
+        self.pending.replace(pending).map(|old| old.doc.doc_id)
+    }
+
+    /// Install a worker raster. Returns the old active document when a pending
+    /// document has been atomically promoted and can be closed in the worker.
     pub fn set_rendered_page(
         &mut self,
+        doc_id: DocumentId,
         page_index: usize,
-        width: usize,
-        height: usize,
-        rgba: Vec<u8>,
+        image: Arc<image::RgbaImage>,
         size_pts: (f32, f32),
-    ) {
-        if size_pts.0 > 0.0
-            && size_pts.1 > 0.0
-            && let Some(page_size) = self.doc.page_sizes.get_mut(page_index)
+    ) -> Option<DocumentId> {
+        if let Some(pending) = self.pending.as_mut()
+            && pending.doc.doc_id == doc_id
         {
-            *page_size = Some(size_pts);
+            pending.doc.set_page(page_index, image, size_pts);
+            if page_index == pending.target_state.page_index {
+                let pending = self.pending.take().expect("pending document exists");
+                let old_doc_id = self.doc.doc_id;
+                self.doc = pending.doc;
+                self.view_state = pending.target_state;
+                self.view.invalidate_document();
+                return Some(old_doc_id);
+            }
+            return None;
         }
-        if let Some(img) = image::RgbaImage::from_raw(width as u32, height as u32, rgba) {
-            self.doc.slot = Some((page_index, img));
+        if self.doc.doc_id == doc_id {
+            self.doc.set_page(page_index, image, size_pts);
         }
+        None
     }
 
-    /// Point this viewer at a new document (e.g. a re-imposed preview), keeping
-    /// the user's page position where it is still valid. Returns the previous doc
-    /// id so the caller can free it in the worker.
-    pub fn update_for_new_document(
-        &mut self,
-        new_doc_id: DocumentId,
-        new_page_count: usize,
-    ) -> DocumentId {
-        let old = self.doc.doc_id;
-        self.doc.doc_id = new_doc_id;
-        self.doc.page_count = new_page_count;
-        // Keep the previous page bitmap as a visual proof until the replacement
-        // document's requested page arrives. The slot is UI-owned, so closing the
-        // old worker document cannot invalidate it.
+    pub fn fail_document(&mut self, doc_id: DocumentId) -> bool {
         if self
-            .doc
-            .slot
+            .pending
             .as_ref()
-            .is_some_and(|(page, _)| *page >= new_page_count)
+            .is_some_and(|pending| pending.doc.doc_id == doc_id)
         {
-            self.doc.slot = None;
+            self.pending = None;
+            true
+        } else {
+            false
         }
-        self.doc.page_sizes = vec![None; new_page_count];
-        self.view.reset();
-        self.current_page = self.current_page.min(new_page_count.saturating_sub(1));
-        old
     }
 }
 
-/// Render the preview pane. With a document loaded it shows the display-only
-/// `DocView`; otherwise it shows an open prompt (the standalone Viewer tab —
-/// embedded previews show their own placeholder before calling this).
+#[derive(Debug, Clone)]
+struct LogicalLocation {
+    preceding: Option<String>,
+    following: Option<String>,
+    progress: f32,
+    document_fraction: f32,
+}
+
+fn keyed_outline(metadata: &ViewerDocumentMetadata) -> Vec<(String, &ViewerOutlineItem)> {
+    let mut ancestors = Vec::<String>::new();
+    let mut occurrences = HashMap::<String, usize>::new();
+    metadata
+        .outline
+        .iter()
+        .map(|item| {
+            let depth = item.level.max(1) - 1;
+            ancestors.truncate(depth);
+            let title = item
+                .title
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let mut path = ancestors.join("/");
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&title);
+            let occurrence = occurrences.entry(path.clone()).or_default();
+            let key = format!("{path}#{occurrence}");
+            *occurrence += 1;
+            ancestors.push(title);
+            (key, item)
+        })
+        .collect()
+}
+
+fn outline_position(item: &ViewerOutlineItem) -> f32 {
+    item.page_index as f32 + item.top_fraction.unwrap_or(0.0).clamp(0.0, 1.0)
+}
+
+fn capture_location(metadata: &ViewerDocumentMetadata, state: ViewState) -> LogicalLocation {
+    let position = state.page_index as f32 + state.viewport_anchor.y;
+    let keyed = keyed_outline(metadata);
+    let preceding_index = keyed
+        .iter()
+        .rposition(|(_, item)| outline_position(item) <= position);
+    let following_index = keyed
+        .iter()
+        .position(|(_, item)| outline_position(item) > position);
+    let preceding = preceding_index.map(|index| keyed[index].0.clone());
+    let following = following_index.map(|index| keyed[index].0.clone());
+    let progress = match (preceding_index, following_index) {
+        (Some(before), Some(after)) => {
+            let start = outline_position(keyed[before].1);
+            let end = outline_position(keyed[after].1);
+            if end > start {
+                ((position - start) / (end - start)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    };
+    LogicalLocation {
+        preceding,
+        following,
+        progress,
+        document_fraction: (position / metadata.page_count.max(1) as f32).clamp(0.0, 1.0),
+    }
+}
+
+fn restore_location(
+    metadata: &ViewerDocumentMetadata,
+    location: &LogicalLocation,
+    state: &mut ViewState,
+) {
+    let keyed = keyed_outline(metadata);
+    let find = |key: &Option<String>| {
+        key.as_ref()
+            .and_then(|key| keyed.iter().find(|(candidate, _)| candidate == key))
+            .map(|(_, item)| outline_position(item))
+    };
+    let position = match (find(&location.preceding), find(&location.following)) {
+        (Some(start), Some(end)) if end > start => {
+            start + (end - start) * location.progress.clamp(0.0, 1.0)
+        }
+        (Some(start), _) => start,
+        _ => location.document_fraction * metadata.page_count.max(1) as f32,
+    };
+    let max_page = metadata.page_count.saturating_sub(1);
+    let page_index = (position.floor().max(0.0) as usize).min(max_page);
+    state.navigate_to(page_index, position.fract());
+}
+
 pub fn show_viewer(
     ui: &mut egui::Ui,
     viewer_state: &mut Option<ViewerState>,
@@ -203,7 +336,7 @@ pub fn show_viewer(
             {
                 ui.label("Drop a PDF file here or click to open");
                 ui.add_space(10.0);
-                if ui.button("Open PDF...").clicked()
+                if ui.button("Open PDF…").clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("PDF", &["pdf"])
                         .pick_file()
@@ -214,31 +347,61 @@ pub fn show_viewer(
             }
 
             #[cfg(not(feature = "pdf-viewer"))]
-            {
-                ui.label("PDF viewing not available in this build");
-            }
+            ui.label("PDF viewing not available in this build");
         });
         return;
     };
 
-    // The Close button (standalone viewer only) goes in the widget's control bar.
+    let outline = state.doc.metadata.outline.clone();
+    let current_outline = outline
+        .iter()
+        .rfind(|item| item.page_index <= state.view_state.page_index)
+        .map_or("Outline", |item| item.title.as_str());
+    let mut outline_jump = None;
     let mut close_clicked = false;
     let show_close = state.show_close_button;
-    state
+    let output = state
         .view
-        .show_readonly(ui, &mut state.doc, &mut state.current_page, |ui| {
-            if show_close {
-                ui.separator();
-                if ui.button("Close PDF").clicked() {
-                    close_clicked = true;
-                }
+        .show_readonly(ui, &mut state.doc, &mut state.view_state, |ui| {
+            if !outline.is_empty() {
+                egui::ComboBox::from_id_salt("pdf_outline")
+                    .selected_text(current_outline)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for item in &outline {
+                            let indent = "  ".repeat(item.level.saturating_sub(1));
+                            if ui
+                                .selectable_label(false, format!("{indent}{}", item.title))
+                                .clicked()
+                            {
+                                outline_jump =
+                                    Some((item.page_index, item.top_fraction.unwrap_or(0.0)));
+                                ui.close();
+                            }
+                        }
+                    });
+            }
+            if show_close && ui.button("Close PDF").clicked() {
+                close_clicked = true;
             }
         });
+    state.last_render_scale = output.render_scale;
+    if let Some((page_index, top_fraction)) = outline_jump {
+        state.view_state.navigate_to(page_index, top_fraction);
+    }
+
+    if state.pending.is_some() {
+        crate::ui_components::notice(
+            ui,
+            crate::ui_components::NoticeKind::Info,
+            "Updating preview… The current PDF remains available until the replacement is ready.",
+        );
+    }
 
     if close_clicked {
-        let _ = command_tx.send(PdfCommand::ViewerClose {
-            doc_id: state.doc.doc_id,
-        });
+        for doc_id in state.document_ids() {
+            let _ = command_tx.send(PdfCommand::ViewerClose { doc_id });
+        }
     }
 }
 
@@ -246,72 +409,53 @@ pub fn show_viewer(
 mod tests {
     use super::*;
 
-    fn rgba(w: usize, h: usize) -> Vec<u8> {
-        vec![0u8; w * h * 4]
-    }
-
-    /// `page_size` must be known before any render (so `DocView` lays out and
-    /// drives the first request), then track real sizes, and survive cache hits.
-    #[test]
-    fn page_size_defaults_then_tracks_renders() {
-        let (tx, _rx) = pdf_async_runtime::command_channel();
-        let mut v = ViewerState::new(DocumentId(1), 3, false, tx);
-        assert_eq!(v.doc.page_size(0), Some(DEFAULT_PAGE_SIZE));
-        v.set_rendered_page(0, 100, 200, rgba(100, 200), (300.0, 600.0));
-        assert_eq!(v.doc.page_size(0), Some((300.0, 600.0)));
-        v.set_rendered_page(1, 100, 200, rgba(100, 200), (600.0, 300.0));
-        assert_eq!(v.doc.page_size(0), Some((300.0, 600.0)));
-        assert_eq!(v.doc.page_size(1), Some((600.0, 300.0)));
-    }
-
-    /// The single slot must only texture its own page — never a stale one after
-    /// navigating before the new page's render arrives.
-    #[test]
-    fn page_bitmap_only_for_current_slot_page() {
-        let (tx, _rx) = pdf_async_runtime::command_channel();
-        let mut v = ViewerState::new(DocumentId(1), 3, false, tx);
-        assert!(v.doc.page_bitmap(0).is_none());
-        v.set_rendered_page(2, 10, 10, rgba(10, 10), (300.0, 600.0));
-        assert!(v.doc.page_bitmap(2).is_some());
-        assert!(
-            v.doc.page_bitmap(0).is_none(),
-            "a stale slot must not texture another page"
-        );
-    }
-
-    /// `rerender_page` is the fire-and-forget seam: it sends one render command
-    /// with the page and scale `DocView` asked for.
-    #[test]
-    fn rerender_sends_a_render_command() {
-        let (tx, mut rx) = pdf_async_runtime::command_channel();
-        let mut v = ViewerState::new(DocumentId(7), 3, false, tx);
-        v.doc.rerender_page(2, 3.5);
-        match rx.try_recv().map(|job| job.command) {
-            Ok(PdfCommand::ViewerRenderPage {
-                doc_id,
-                page_index,
-                zoom_level,
-            }) => {
-                assert_eq!(doc_id, DocumentId(7));
-                assert_eq!(page_index, 2);
-                assert!((zoom_level - 3.5).abs() < f32::EPSILON);
-            }
-            _ => panic!("expected a ViewerRenderPage command"),
+    fn metadata(page_count: usize, outline: &[(&str, usize)]) -> ViewerDocumentMetadata {
+        ViewerDocumentMetadata {
+            page_count,
+            outline: outline
+                .iter()
+                .map(|(title, page_index)| ViewerOutlineItem {
+                    level: 1,
+                    title: (*title).into(),
+                    page_index: *page_index,
+                    top_fraction: None,
+                })
+                .collect(),
+            page_labels: (1..=page_count).map(|page| page.to_string()).collect(),
+            warnings: Vec::new(),
         }
     }
 
-    /// Switching documents resets the slot and clamps the page into range.
+    fn image() -> Arc<image::RgbaImage> {
+        Arc::new(image::RgbaImage::new(10, 10))
+    }
+
     #[test]
-    fn update_for_new_document_resets_and_clamps() {
+    fn document_swap_promotes_only_after_target_page_arrives() {
         let (tx, _rx) = pdf_async_runtime::command_channel();
-        let mut v = ViewerState::new(DocumentId(1), 10, false, tx);
-        v.current_page = 8;
-        v.set_rendered_page(8, 10, 10, rgba(10, 10), (300.0, 600.0));
-        let old = v.update_for_new_document(DocumentId(2), 3);
-        assert_eq!(old, DocumentId(1));
-        assert_eq!(v.current_doc_id(), DocumentId(2));
-        assert_eq!(v.total_pages(), 3);
-        assert_eq!(v.current_page, 2, "page clamped to the new last page");
-        assert!(v.doc.slot.is_none(), "slot cleared for the new document");
+        let mut viewer = ViewerState::new(DocumentId(1), metadata(10, &[]), false, tx);
+        viewer.view_state.navigate_to(8, 0.25);
+        viewer.set_rendered_page(DocumentId(1), 8, image(), (300.0, 600.0));
+        viewer.begin_document(
+            DocumentId(2),
+            metadata(3, &[]),
+            ViewerLoadPolicy::PreserveLogicalLocation,
+        );
+        assert_eq!(viewer.current_doc_id(), DocumentId(1));
+        assert!(viewer.owns_document(DocumentId(2)));
+        let old = viewer.set_rendered_page(DocumentId(2), 2, image(), (300.0, 600.0));
+        assert_eq!(old, Some(DocumentId(1)));
+        assert_eq!(viewer.current_doc_id(), DocumentId(2));
+    }
+
+    #[test]
+    fn logical_location_uses_heading_progress_after_repagination() {
+        let old = metadata(20, &[("One", 0), ("Two", 10)]);
+        let new = metadata(30, &[("One", 2), ("Two", 22)]);
+        let mut state = ViewState::default();
+        state.navigate_to(5, 0.0);
+        let location = capture_location(&old, state);
+        restore_location(&new, &location, &mut state);
+        assert_eq!(state.page_index, 12);
     }
 }

@@ -261,6 +261,7 @@ impl AffineTransform {
             _ => Self::IDENTITY,
         }
     }
+    #[must_use]
     pub fn then(self, next: Self) -> Self {
         Self::new(
             next.a * self.a + next.c * self.b,
@@ -387,6 +388,7 @@ impl Orientation {
     }
 
     /// Returns the opposite orientation
+    #[must_use]
     pub fn flip(self) -> Self {
         match self {
             Orientation::Portrait => Orientation::Landscape,
@@ -747,5 +749,57 @@ mod tests {
             assert_eq!(PaperSize::from_dimensions_mm(width, height), paper);
         }
         assert_ne!(PaperSize::A3Nobi, PaperSize::SuperB);
+    }
+
+    #[test]
+    fn affine_transform_composition_and_inverse_round_trip() {
+        let size = Size::new(Length::from_points(100.0), Length::from_points(200.0));
+        let t = AffineTransform::translate(12.0, -5.0)
+            .then(AffineTransform::scale(2.0, 0.5))
+            .then(AffineTransform::quarter_turn_clockwise(1, size));
+        let inv = t.inverse().expect("non-singular transform has inverse");
+        let p = Point::new(Length::from_points(17.5), Length::from_points(42.25));
+        let back = inv.transform_point(t.transform_point(p));
+        assert!((back.x.points() - p.x.points()).abs() < 1e-9);
+        assert!((back.y.points() - p.y.points()).abs() < 1e-9);
+
+        // Singular matrix has no inverse.
+        assert!(AffineTransform::scale(0.0, 1.0).inverse().is_none());
+    }
+
+    #[test]
+    fn quarter_turns_preserve_origin_and_swap_dimensions_on_odd_turns() {
+        let size = Size::new(Length::from_points(100.0), Length::from_points(200.0));
+        let rect = Rect::from_origin_size(Point::new(Length::ZERO, Length::ZERO), size);
+
+        let r90 = AffineTransform::quarter_turn_clockwise(1, size).transform_rect(rect);
+        assert!((r90.min.x.points()).abs() < 1e-9);
+        assert!((r90.min.y.points()).abs() < 1e-9);
+        assert!((r90.width().points() - 200.0).abs() < 1e-9);
+        assert!((r90.height().points() - 100.0).abs() < 1e-9);
+
+        let r180 = AffineTransform::quarter_turn_clockwise(2, size).transform_rect(rect);
+        assert!((r180.min.x.points()).abs() < 1e-9);
+        assert!((r180.min.y.points()).abs() < 1e-9);
+        assert!((r180.width().points() - 100.0).abs() < 1e-9);
+        assert!((r180.height().points() - 200.0).abs() < 1e-9);
+
+        let r270 = AffineTransform::quarter_turn_clockwise(3, size).transform_rect(rect);
+        assert!((r270.min.x.points()).abs() < 1e-9);
+        assert!((r270.min.y.points()).abs() < 1e-9);
+        assert!((r270.width().points() - 200.0).abs() < 1e-9);
+        assert!((r270.height().points() - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rect_intersection_and_containment() {
+        let a = Rect::from_points(0.0, 0.0, 100.0, 100.0);
+        let b = Rect::from_points(50.0, 25.0, 150.0, 125.0);
+        let overlap = a.intersection(b).expect("rects overlap");
+        assert_eq!(overlap, Rect::from_points(50.0, 25.0, 100.0, 100.0));
+        assert!(a.contains(overlap));
+
+        let disjoint = Rect::from_points(200.0, 200.0, 250.0, 250.0);
+        assert!(a.intersection(disjoint).is_none());
     }
 }

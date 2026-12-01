@@ -1,5 +1,6 @@
 use pdf_async_runtime::{PdfCommand, PdfUpdate};
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::handlers;
 #[cfg(feature = "pdf-viewer")]
@@ -11,29 +12,122 @@ pub async fn worker_task(
     update_tx: mpsc::UnboundedSender<pdf_async_runtime::UpdateEnvelope>,
 ) {
     #[cfg(feature = "pdf-viewer")]
-    let mut viewer_state = Some(viewer::ViewerState::new());
+    let viewer_state = Arc::new(Mutex::new(viewer::ViewerState::new()));
 
-    let mut impose_doc_store = handlers::impose::ImposeDocStore::new();
+    let impose_doc_store = Arc::new(Mutex::new(handlers::impose::ImposeDocStore::new()));
+    let typeset_gate = Arc::new(Semaphore::new(1));
+    let render_workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(1)
+        .clamp(1, 4);
+    let render_gate = Arc::new(Semaphore::new(render_workers));
+
     while let Some(job) = command_rx.recv().await {
         if !job.should_execute() {
             continue;
         }
-        let updates = pdf_async_runtime::UpdateSender::for_job(&job, update_tx.clone());
-        process_command(
-            job.command,
-            &mut impose_doc_store,
+
+        let impose_doc_store = impose_doc_store.clone();
+        let typeset_gate = typeset_gate.clone();
+        let render_gate = render_gate.clone();
+        let update_tx = update_tx.clone();
+        #[cfg(feature = "pdf-viewer")]
+        let viewer_state = viewer_state.clone();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        tokio::spawn(async move {
+            execute_job(
+                job,
+                impose_doc_store,
+                #[cfg(feature = "pdf-viewer")]
+                viewer_state,
+                typeset_gate,
+                render_gate,
+                update_tx,
+            )
+            .await;
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        execute_job(
+            job,
+            impose_doc_store,
             #[cfg(feature = "pdf-viewer")]
-            &mut viewer_state,
-            &updates,
+            viewer_state,
+            typeset_gate,
+            render_gate,
+            update_tx,
         )
         .await;
     }
 }
 
+async fn execute_job(
+    job: pdf_async_runtime::CommandEnvelope,
+    impose_doc_store: Arc<Mutex<handlers::impose::ImposeDocStore>>,
+    #[cfg(feature = "pdf-viewer")] viewer_state: Arc<Mutex<viewer::ViewerState>>,
+    typeset_gate: Arc<Semaphore>,
+    render_gate: Arc<Semaphore>,
+    update_tx: mpsc::UnboundedSender<pdf_async_runtime::UpdateEnvelope>,
+) {
+    let updates = pdf_async_runtime::UpdateSender::for_job(&job, update_tx);
+    let context = job.context;
+
+    // Typst work is deliberately single-flight. The semaphore is fair, exports
+    // retain FIFO order, and a replaceable preview rechecks ownership after it
+    // reaches the front so queued obsolete requests are discarded cheaply.
+    let _typeset_permit = if context.destination == pdf_async_runtime::DestinationId::Typesetting {
+        Some(
+            typeset_gate
+                .acquire_owned()
+                .await
+                .expect("typesetting semaphore closed"),
+        )
+    } else {
+        None
+    };
+    if !updates.should_execute() {
+        return;
+    }
+
+    // Foreground page renders wait for bounded capacity. Prefetch is best-effort:
+    // it never queues behind visible work and is simply dropped under load.
+    let _render_permit = match context.lane {
+        pdf_async_runtime::RequestLane::ViewerRender => Some(
+            render_gate
+                .acquire_owned()
+                .await
+                .expect("viewer render semaphore closed"),
+        ),
+        pdf_async_runtime::RequestLane::Prefetch => {
+            if let Ok(permit) = render_gate.try_acquire_owned() {
+                Some(permit)
+            } else {
+                let _ = updates.send_if_current(PdfUpdate::JobFinished);
+                return;
+            }
+        }
+        _ => None,
+    };
+    if !updates.should_execute() {
+        return;
+    }
+
+    process_command(
+        job.command,
+        &impose_doc_store,
+        #[cfg(feature = "pdf-viewer")]
+        &viewer_state,
+        &updates,
+    )
+    .await;
+    let _ = updates.send_if_current(PdfUpdate::JobFinished);
+}
+
 async fn process_command(
     cmd: PdfCommand,
-    impose_doc_store: &mut handlers::impose::ImposeDocStore,
-    #[cfg(feature = "pdf-viewer")] viewer_state: &mut Option<viewer::ViewerState>,
+    impose_doc_store: &Arc<Mutex<handlers::impose::ImposeDocStore>>,
+    #[cfg(feature = "pdf-viewer")] viewer_state: &Arc<Mutex<viewer::ViewerState>>,
     update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match cmd {
@@ -64,14 +158,11 @@ async fn process_command(
             handlers::impose::handle_load(input_path, update_tx).await;
         }
         PdfCommand::ImposeGeneratePreview { options, revision } => {
-            // Process the most recent preview
-            handlers::impose::handle_generate_preview(
-                options,
-                revision,
-                impose_doc_store,
-                update_tx,
-            )
-            .await;
+            let mut store = impose_doc_store.lock().await;
+            if update_tx.should_execute() {
+                handlers::impose::handle_generate_preview(options, revision, &mut store, update_tx)
+                    .await;
+            }
         }
         PdfCommand::ImposeGenerate {
             options,
@@ -89,60 +180,49 @@ async fn process_command(
         }
         #[cfg(feature = "pdf-viewer")]
         PdfCommand::ViewerLoad { path } => {
-            if let Some(state) = viewer_state {
-                handlers::viewer::handle_load(path, state, update_tx).await;
-            } else {
-                let _ = update_tx.send(PdfUpdate::Error {
-                    message: "PDF viewer not initialized".to_string(),
-                });
-            }
+            handlers::viewer::handle_load(path, viewer_state, update_tx).await;
         }
         #[cfg(feature = "pdf-viewer")]
         PdfCommand::ViewerLoadBytes {
             pdf_bytes,
-            page_count,
+            install_policy,
         } => {
-            if let Some(state) = viewer_state {
-                handlers::viewer::handle_load_bytes(pdf_bytes, page_count, state, update_tx);
-            } else {
-                let _ = update_tx.send(PdfUpdate::Error {
-                    message: "PDF viewer not initialized".to_string(),
-                });
-            }
+            handlers::viewer::handle_load_bytes(pdf_bytes, install_policy, viewer_state, update_tx)
+                .await;
         }
         #[cfg(feature = "pdf-viewer")]
         PdfCommand::ViewerRenderPage {
             doc_id,
             page_index,
-            zoom_level,
+            render_scale,
         } => {
-            if let Some(state) = viewer_state {
-                handlers::viewer::handle_render_page(
-                    doc_id, page_index, zoom_level, state, update_tx,
-                )
-                .await;
-            } else {
-                let _ = update_tx.send(PdfUpdate::Error {
-                    message: "PDF viewer not initialized".to_string(),
-                });
-            }
+            handlers::viewer::handle_render_page(
+                doc_id,
+                page_index,
+                render_scale,
+                viewer_state,
+                update_tx,
+            )
+            .await;
         }
         #[cfg(feature = "pdf-viewer")]
         PdfCommand::ViewerPrefetchPages {
             doc_id,
             page_indices,
-            zoom_level,
+            render_scale,
         } => {
-            if let Some(state) = viewer_state {
-                handlers::viewer::handle_prefetch_pages(doc_id, page_indices, zoom_level, state)
-                    .await;
-            }
+            handlers::viewer::handle_prefetch_pages(
+                doc_id,
+                page_indices,
+                render_scale,
+                viewer_state,
+                update_tx,
+            )
+            .await;
         }
         #[cfg(feature = "pdf-viewer")]
         PdfCommand::ViewerClose { doc_id } => {
-            if let Some(state) = viewer_state {
-                handlers::viewer::handle_close(doc_id, state, update_tx);
-            }
+            handlers::viewer::handle_close(doc_id, viewer_state, update_tx).await;
         }
         #[cfg(not(feature = "pdf-viewer"))]
         PdfCommand::ViewerLoad { .. }
@@ -239,5 +319,4 @@ async fn process_command(
             .await;
         }
     }
-    let _ = update_tx.send(PdfUpdate::JobFinished);
 }

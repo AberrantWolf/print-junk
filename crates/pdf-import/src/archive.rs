@@ -7,7 +7,7 @@
 //! keep their source path. The vector originals still live in the paper's
 //! e-print tarball, so for every `xN.png` (matched by conversion order against
 //! the source's `\includegraphics` commands) or same-stem vector sibling we
-//! re-rasterize the original PDF at print resolution with `PDFium`. Raster
+//! re-rasterize the original PDF at print resolution with `junk-libs-platen`. Raster
 //! originals (photos, screenshots) have no better version and are left alone.
 
 use std::collections::{HashMap, HashSet};
@@ -53,7 +53,7 @@ impl SourceArchive {
 
     /// Print-resolution replacement bytes (PNG) for the `LaTeXML` image at
     /// source-relative `rel`, if its vector original can be found and
-    /// rasterized. EPS/PS originals are skipped — `PDFium` only reads PDF.
+    /// rasterized. EPS/PS originals are skipped — `junk-libs-platen` only reads PDF.
     pub(crate) fn upgrade(&self, rel: &str) -> Option<Vec<u8>> {
         let original = if let Some(n) = converted_index(rel) {
             self.converted.get(n)?

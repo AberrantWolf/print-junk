@@ -21,11 +21,10 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 log = "0.4"
 chrono = "0.4"
-lopdf.workspace = true
 # Shared interactive page widget, used by the preview in display-only mode. Pure
 # egui/image (no PDFium), so it's portable to wasm and a normal all-target dep —
 # only the renderer below is desktop-gated. Fetched from GitHub automatically.
-junk-libs-egui-docview = { git = "https://github.com/AberrantWolf/junk-libs" }
+junk-libs-egui-docview.workspace = true
 
 # PDF rendering + typesetting (not available on WASM)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -33,11 +32,11 @@ pj-project = { path = "../pj-project" }
 # Shared render core (pure-Rust hayro engine — no binary downloads or bundling),
 # gated behind the pdf-viewer feature. For local co-development against a sibling
 # junk-libs checkout, uncomment the `[patch]` in the workspace-root Cargo.toml.
-junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", optional = true }
+junk-libs-platen = { workspace = true, optional = true }
 pdf-typeset = { path = "../pdf-typeset" }
 pdf-import = { path = "../pdf-import" }
 base64 = "0.22"
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [features]
 default = ["pdf-viewer", "hires-import"]

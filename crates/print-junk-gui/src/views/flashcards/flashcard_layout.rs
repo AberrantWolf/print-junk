@@ -19,49 +19,12 @@ pub struct FlashcardLayout {
 impl FlashcardLayout {
     /// Calculate rows/columns from card size
     pub fn calculate_grid_from_card_size(&self) -> (usize, usize) {
-        let options = self.to_options_mm();
-
-        let available_width =
-            options.page_width_mm - options.margin_left_mm - options.margin_right_mm;
-        let available_height =
-            options.page_height_mm - options.margin_top_mm - options.margin_bottom_mm;
-
-        let columns = ((available_width + options.column_spacing_mm)
-            / (options.card_width_mm + options.column_spacing_mm))
-            .floor()
-            .max(1.0) as usize;
-
-        let rows = ((available_height + options.row_spacing_mm)
-            / (options.card_height_mm + options.row_spacing_mm))
-            .floor()
-            .max(1.0) as usize;
-
-        (rows, columns)
+        self.to_options_mm().fit_grid_for_card_size()
     }
 
     /// Calculate card size from rows/columns
     pub fn calculate_card_size_from_grid(&self) -> (f32, f32) {
-        let options = self.to_options_mm();
-
-        let available_width =
-            options.page_width_mm - options.margin_left_mm - options.margin_right_mm;
-        let available_height =
-            options.page_height_mm - options.margin_top_mm - options.margin_bottom_mm;
-
-        let card_width_mm = if self.columns > 0 {
-            (available_width - (self.columns - 1) as f32 * options.column_spacing_mm)
-                / self.columns as f32
-        } else {
-            available_width
-        };
-
-        let card_height_mm = if self.rows > 0 {
-            (available_height - (self.rows - 1) as f32 * options.row_spacing_mm) / self.rows as f32
-        } else {
-            available_height
-        };
-
-        (card_width_mm, card_height_mm)
+        self.to_options_mm().card_size_for_grid()
     }
 
     /// Convert to `FlashcardOptions` (all values in mm)

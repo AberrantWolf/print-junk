@@ -153,6 +153,6 @@ mod tests {
         assert!(!restored.preview_rendering);
         assert!(restored.needs_regeneration);
         assert!(restored.preview_viewer.is_none());
-        assert!(typesetting_settings(&state, false).source_text.is_empty());
+        assert_eq!(typesetting_settings(&state, false).source_text, "");
     }
 }

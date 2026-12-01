@@ -1,7 +1,10 @@
+mod input;
+mod updates;
+
 use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
 use pdf_async_runtime::ImpositionJobOptions;
-use pdf_async_runtime::{PdfCommand, PdfUpdate};
+use pdf_async_runtime::PdfCommand;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -30,6 +33,11 @@ const CURRENT_PROJECT_KEY: &str = "print_junk_current_project";
 
 #[cfg(not(target_arch = "wasm32"))]
 const PREVIOUS_PROJECT_KEY: &str = "print_junk_previous_project";
+
+/// Open a file for the active mode. ⌘O / Ctrl+O.
+#[cfg(not(target_arch = "wasm32"))]
+const OPEN_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
 
 /// Save: re-save the open project (or prompt if none). ⌘S / Ctrl+S.
 #[cfg(not(target_arch = "wasm32"))]
@@ -135,6 +143,7 @@ impl PrintJunkApp {
         let previous_result = cc
             .storage
             .and_then(|s| s.get_string(PREVIOUS_PROJECT_KEY))
+            .filter(|value| !value.trim().is_empty())
             .map(|value| crate::project::from_session_ron(&value))
             .transpose();
         let (previous_project, restore_error) = match previous_result {
@@ -237,13 +246,55 @@ impl PrintJunkApp {
         viewers
     }
 
+    /// Exact document-owner routing for page renders and failures. This includes
+    /// pending documents participating in an atomic preview swap.
+    fn viewer_for_document_mut(
+        &mut self,
+        doc_id: pdf_async_runtime::DocumentId,
+    ) -> Option<&mut ViewerState> {
+        if self
+            .viewer_state
+            .as_ref()
+            .is_some_and(|viewer| viewer.owns_document(doc_id))
+        {
+            return self.viewer_state.as_mut();
+        }
+        if self
+            .flashcard_state
+            .preview_viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.owns_document(doc_id))
+        {
+            return self.flashcard_state.preview_viewer.as_mut();
+        }
+        if self
+            .impose_state
+            .preview_viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.owns_document(doc_id))
+        {
+            return self.impose_state.preview_viewer.as_mut();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .typesetting_state
+            .preview_viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.owns_document(doc_id))
+        {
+            return self.typesetting_state.preview_viewer.as_mut();
+        }
+        None
+    }
+
     /// Restore the auto-persisted project from eframe storage on launch.
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_project_session(&mut self) {
         let documents: Vec<_> = self
             .preview_viewers_mut()
             .into_iter()
-            .filter_map(|viewer| viewer.take().map(|viewer| viewer.current_doc_id()))
+            .filter_map(Option::take)
+            .flat_map(|viewer| viewer.document_ids().collect::<Vec<_>>())
             .collect();
         self.command_tx.new_session();
         for doc_id in documents {
@@ -595,555 +646,9 @@ impl eframe::App for PrintJunkApp {
         self.process_project_completions();
 
         // Handle drag-and-drop routed by current mode
-        let dropped: Vec<_> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        for path in dropped {
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            match self.mode {
-                Mode::Impose
-                    if ext == "pdf" && !self.impose_state.options.input_files.contains(&path) =>
-                {
-                    log::info!("Adding PDF to impose inputs: {}", path.display());
-                    self.impose_state.options.input_files.push(path);
-                    self.impose_state.invalidate_preview();
-                }
-                Mode::Flashcards if ext == "csv" => {
-                    log::info!("Loading CSV: {}", path.display());
-                    self.flashcard_state.csv_path = path.display().to_string();
-                    self.flashcard_state.csv_has_headers = true;
-                    let _ = self.command_tx.send(PdfCommand::FlashcardsLoadCsv {
-                        input_path: path,
-                        has_headers: true,
-                    });
-                }
-                Mode::Flashcards if ext == "json" => {
-                    log::info!("Loading flashcard layout/deck: {}", path.display());
-                    let _ = self
-                        .command_tx
-                        .send(PdfCommand::FlashcardsLoadConfig { path });
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                Mode::Typesetting if pdf_typeset::classify_source_extension(ext).is_some() => {
-                    log::info!("Loading typesetting source: {}", path.display());
-                    self.typesetting_state
-                        .load_source_file(path, &self.command_tx);
-                }
-                _ if ext == "pdf" => {
-                    log::info!("Loading PDF: {}", path.display());
-                    let _ = self.command_tx.send(PdfCommand::ViewerLoad { path });
-                }
-                _ => {}
-            }
-        }
+        self.handle_input_and_shortcuts(&ctx);
 
-        // Global keyboard shortcuts: Cmd+O (open), Cmd+S (Save), Cmd+Shift+S
-        // (Save As). Consuming the save shortcuts here matches them exactly, so
-        // Cmd+S and Cmd+Shift+S never both fire on one press.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let cmd_o = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
-            let save = ctx.input_mut(|i| i.consume_shortcut(&SAVE_SHORTCUT));
-            let save_as = ctx.input_mut(|i| i.consume_shortcut(&SAVE_AS_SHORTCUT));
-
-            if cmd_o {
-                match self.mode {
-                    Mode::Viewer => {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("PDF", &["pdf"])
-                            .pick_file()
-                        {
-                            log::info!("Loading PDF: {}", path.display());
-                            let _ = self.command_tx.send(PdfCommand::ViewerLoad { path });
-                        }
-                    }
-                    Mode::Impose => {
-                        if let Some(paths) = rfd::FileDialog::new()
-                            .add_filter("PDF", &["pdf"])
-                            .pick_files()
-                        {
-                            for path in paths {
-                                if !self.impose_state.options.input_files.contains(&path) {
-                                    self.impose_state.options.input_files.push(path);
-                                    self.impose_state.invalidate_preview();
-                                }
-                            }
-                        }
-                    }
-                    Mode::Flashcards => {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("CSV", &["csv"])
-                            .pick_file()
-                        {
-                            self.flashcard_state.csv_path = path.display().to_string();
-                            self.flashcard_state.csv_has_headers = true;
-                            log::info!("Loading CSV: {}", path.display());
-                            let _ = self.command_tx.send(PdfCommand::FlashcardsLoadCsv {
-                                input_path: path,
-                                has_headers: true,
-                            });
-                        }
-                    }
-                    Mode::Typesetting => {
-                        self.typesetting_state.open_file_dialog(&self.command_tx);
-                    }
-                }
-            }
-
-            // Save re-saves the open project in place (or prompts if none);
-            // Save As always prompts. PDF export lives on each mode's "Save PDF…"
-            // button, separate from the project file.
-            if save {
-                self.save_project();
-            }
-            if save_as {
-                self.save_project_dialog();
-            }
-        }
-
-        // Process all pending updates from worker
-        self.progress
-            .retain(|context, _| self.command_tx.accepts(*context));
-        while let Ok(envelope) = self.update_rx.try_recv() {
-            let context = envelope.context;
-            let update = envelope.update;
-            if !self.command_tx.accepts(context) {
-                if let PdfUpdate::ViewerLoaded { doc_id, .. } = update {
-                    let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
-                }
-                continue;
-            }
-            match update {
-                PdfUpdate::JobFinished => {
-                    self.progress.remove(&context);
-                    match (context.destination, context.lane) {
-                        (
-                            pdf_async_runtime::DestinationId::Imposition,
-                            pdf_async_runtime::RequestLane::Preview,
-                        ) => self.impose_state.preview_generation = None,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        (
-                            pdf_async_runtime::DestinationId::Typesetting,
-                            pdf_async_runtime::RequestLane::Preview,
-                        ) => self.typesetting_state.preview_rendering = false,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        (
-                            pdf_async_runtime::DestinationId::Typesetting,
-                            pdf_async_runtime::RequestLane::Import,
-                        ) => self.typesetting_state.importing = false,
-                        _ => {}
-                    }
-                }
-                PdfUpdate::Progress {
-                    operation,
-                    current,
-                    total,
-                } => {
-                    self.progress.insert(
-                        context,
-                        ProgressState {
-                            operation,
-                            current,
-                            total,
-                        },
-                    );
-                }
-                PdfUpdate::FlashcardsTableLoaded { table, warnings } => {
-                    log::info!(
-                        "Loaded {} row(s), {} column(s) from CSV",
-                        table.rows.len(),
-                        table.columns.len()
-                    );
-                    self.flashcard_state.set_table(table, warnings);
-                }
-                PdfUpdate::FlashcardsComplete { path, card_count } => {
-                    log::info!("Generated {} flashcards → {}", card_count, path.display());
-
-                    // Load preview if it's a temp file
-                    if path.starts_with(std::env::temp_dir()) {
-                        let _ = self
-                            .command_tx
-                            .followup(context, PdfCommand::ViewerLoad { path });
-                    }
-                }
-                PdfUpdate::FlashcardsConfigLoaded { options, cards } => {
-                    self.flashcard_state.apply_options(&options);
-                    if let Some(cards) = cards {
-                        log::info!("Loaded deck with {} cards", cards.len());
-                        self.flashcard_state.cards = cards;
-                        // A deck supplies finished cards — no source table to map.
-                        self.flashcard_state.csv_table = None;
-                        self.flashcard_state.csv_path.clear();
-                        self.flashcard_state.paste_text.clear();
-                        self.flashcard_state.load_warnings.clear();
-                    } else {
-                        log::info!("Applied layout template");
-                    }
-                    self.flashcard_state.needs_regeneration = true;
-                }
-                PdfUpdate::ImposeLoaded { doc_id, page_count } => {
-                    log::info!("Loaded PDF with {page_count} pages (ID: {doc_id:?})");
-                }
-                PdfUpdate::ImposeComplete { path } => {
-                    log::info!("Imposed PDF → {}", path.display());
-                }
-                PdfUpdate::ImposePreviewGenerated {
-                    pdf_bytes,
-                    page_count,
-                    revision,
-                } => {
-                    log::info!("Preview generated with {page_count} printer pages");
-                    if revision == self.impose_state.preview_revision {
-                        self.impose_state.needs_regeneration = false;
-                        // Load the preview bytes into the viewer (no disk round-trip)
-                        if !pdf_bytes.is_empty() {
-                            let _ = self.command_tx.followup(
-                                context,
-                                PdfCommand::ViewerLoadBytes {
-                                    pdf_bytes,
-                                    page_count,
-                                },
-                            );
-                        }
-                    } else {
-                        log::info!("Discarding preview for superseded imposition settings");
-                    }
-                }
-                PdfUpdate::ImposePreviewFinished { revision } => {
-                    if self.impose_state.preview_generation == Some(revision) {
-                        self.impose_state.preview_generation = None;
-                    }
-                }
-                PdfUpdate::ImposeConfigLoaded { options } => {
-                    log::info!("Configuration loaded");
-                    self.impose_state.options = options.clone();
-                    self.impose_state.invalidate_preview();
-
-                    // Recalculate stats with new options
-                    let _ = self.command_tx.send(PdfCommand::ImposeCalculateStats {
-                        options,
-                        revision: self.impose_state.preview_revision,
-                    });
-                }
-                PdfUpdate::ImposePlanAnalyzed { plan } => {
-                    if !matches!(
-                        context.lane,
-                        pdf_async_runtime::RequestLane::Preview
-                            | pdf_async_runtime::RequestLane::Analysis
-                    ) || context.revision.0 != self.impose_state.preview_revision
-                    {
-                        continue;
-                    }
-                    self.impose_state.preflight_issues.clone_from(&plan.issues);
-                    self.impose_state.plan = Some(*plan);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                PdfUpdate::TypesetEditableLoaded { path, text } => {
-                    if self.typesetting_state.source_path.as_ref() == Some(&path) {
-                        if self.typesetting_state.source_text.is_empty() {
-                            self.typesetting_state.source_text = text;
-                            self.typesetting_state.needs_regeneration = true;
-                        } else {
-                            self.operation_error = Some("Editable text changed while its source was loading. Your edits were retained.".into());
-                        }
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                PdfUpdate::TypesetPreviewGenerated {
-                    pdf_bytes,
-                    page_count,
-                } => {
-                    self.typesetting_state.preview_page_count = page_count;
-                    // Reuse the shared viewer pipeline (preserves scroll/page/zoom).
-                    let _ = self.command_tx.followup(
-                        context,
-                        PdfCommand::ViewerLoadBytes {
-                            pdf_bytes,
-                            page_count,
-                        },
-                    );
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                PdfUpdate::TypesetImported {
-                    pdf_bytes,
-                    page_count,
-                    source,
-                    payload,
-                    kind,
-                    raw_assets,
-                    body,
-                    assets,
-                    outline,
-                    title,
-                    stats,
-                    conversion,
-                    asset_report,
-                } => {
-                    self.typesetting_state.importing = false;
-                    self.typesetting_state.import_error = None;
-                    self.typesetting_state.preview_page_count = page_count;
-                    // Mirror the worker's title defaulting (the preview was compiled
-                    // with it), so the Document section shows the effective title and
-                    // later recompiles agree with what's on screen.
-                    if self.typesetting_state.config.doc_title.trim().is_empty()
-                        && let Some(t) = &title
-                    {
-                        self.typesetting_state.config.doc_title.clone_from(t);
-                    }
-                    // Cache the raw payload (persisted) plus the converted artifact
-                    // (in-memory) for cheap recompiles on settings changes.
-                    // Re-importing the same source (the assets-retry path) keeps
-                    // its section overrides — the stable ids still match.
-                    let overrides = self
-                        .typesetting_state
-                        .import
-                        .take()
-                        .filter(|s| s.source == source)
-                        .map(|s| s.overrides)
-                        .unwrap_or_default();
-                    self.typesetting_state.import = Some(crate::views::ImportSession {
-                        source,
-                        payload,
-                        kind,
-                        raw_assets,
-                        overrides,
-                        asset_report: Some(asset_report),
-                        converted: Some(crate::views::ConvertedImport {
-                            body,
-                            assets,
-                            outline,
-                            title,
-                            stats,
-                            conversion,
-                        }),
-                        reconvert_requested: true,
-                    });
-                    let _ = self.command_tx.followup(
-                        context,
-                        PdfCommand::ViewerLoadBytes {
-                            pdf_bytes,
-                            page_count,
-                        },
-                    );
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                PdfUpdate::TypesetReconverted {
-                    pdf_bytes,
-                    page_count,
-                    body,
-                    assets,
-                    outline,
-                    title,
-                    stats,
-                    conversion,
-                } => {
-                    self.typesetting_state.preview_page_count = page_count;
-                    if let Some(import) = self.typesetting_state.import.as_mut() {
-                        import.converted = Some(crate::views::ConvertedImport {
-                            body,
-                            assets,
-                            outline,
-                            title,
-                            stats,
-                            conversion,
-                        });
-                    }
-                    let _ = self.command_tx.followup(
-                        context,
-                        PdfCommand::ViewerLoadBytes {
-                            pdf_bytes,
-                            page_count,
-                        },
-                    );
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                PdfUpdate::TypesetComplete { path } => {
-                    log::info!("Typeset PDF → {}", path.display());
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                PdfUpdate::TypesetReadyForImpose { path } => {
-                    log::info!("Sending typeset PDF to Impose: {}", path.display());
-                    if !self.impose_state.options.input_files.contains(&path) {
-                        self.impose_state.options.input_files.push(path);
-                        self.impose_state.invalidate_preview();
-                    }
-                    self.mode = Mode::Impose;
-                }
-                PdfUpdate::Error { message } => {
-                    log::error!("Error: {message}");
-                    self.operation_error = Some(message.clone());
-                    // Surface an error during an import attempt next to the field.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if context.destination == pdf_async_runtime::DestinationId::Typesetting
-                        && context.lane == pdf_async_runtime::RequestLane::Import
-                    {
-                        self.typesetting_state.import_error = Some(message.clone());
-                    }
-                }
-                PdfUpdate::ViewerLoaded { doc_id, page_count } => {
-                    use pdf_async_runtime::DestinationId;
-                    if !self.command_tx.accepts_viewer(context) {
-                        let _ = self.command_tx.send(PdfCommand::ViewerClose { doc_id });
-                        continue;
-                    }
-                    let is_standalone_viewer = context.destination == DestinationId::Viewer;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let pending_typeset_page =
-                        if matches!(context.destination, DestinationId::Typesetting) {
-                            self.typesetting_state.pending_preview_page.take()
-                        } else {
-                            None
-                        };
-                    // Cloned up front so we can hand it to a new ViewerState without
-                    // a second borrow of `self` while `viewer_ref` is held.
-                    let command_tx = self.command_tx.clone();
-
-                    // Get the relevant viewer for the active mode
-                    let viewer_ref = match context.destination {
-                        DestinationId::Flashcards => &mut self.flashcard_state.preview_viewer,
-                        DestinationId::Imposition => &mut self.impose_state.preview_viewer,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        DestinationId::Typesetting => &mut self.typesetting_state.preview_viewer,
-                        // Typesetting can't run on wasm, so it never loads a preview;
-                        // map to the standalone viewer to keep the match exhaustive.
-                        _ => &mut self.viewer_state,
-                    };
-
-                    // Point the viewer at the new document, preserving page position
-                    // in place where one already exists. The first render is driven
-                    // by the DocView widget itself (its fire-and-forget request), so
-                    // there's nothing to kick off here.
-                    let old_doc_id = if let Some(existing) = viewer_ref {
-                        Some(existing.update_for_new_document(doc_id, page_count))
-                    } else {
-                        *viewer_ref = Some(ViewerState::new(
-                            doc_id,
-                            page_count,
-                            is_standalone_viewer,
-                            command_tx,
-                        ));
-                        None
-                    };
-
-                    // Free the replaced document from worker memory.
-                    if let Some(old_id) = old_doc_id {
-                        let _ = self
-                            .command_tx
-                            .send(PdfCommand::ViewerClose { doc_id: old_id });
-                    }
-
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(page_index) = pending_typeset_page
-                        && let Some(viewer) = viewer_ref.as_mut()
-                    {
-                        viewer.navigate_to_page(page_index);
-                    }
-
-                    log::info!("Loaded PDF with {page_count} pages");
-                }
-                PdfUpdate::ViewerPageRendered {
-                    doc_id,
-                    page_index,
-                    rgba_data,
-                    width,
-                    height,
-                    zoom_level,
-                    page_width_pts,
-                    page_height_pts,
-                } => {
-                    // Hand the decoded page to whichever viewer owns this document
-                    // (main viewer or an embedded preview). DocView builds the
-                    // texture itself, so we only store the bitmap. At most one
-                    // viewer matches a given doc_id.
-                    let size_pts = (page_width_pts, page_height_pts);
-                    if let Some(state) = &mut self.viewer_state
-                        && state.current_doc_id() == doc_id
-                    {
-                        state.set_rendered_page(
-                            page_index,
-                            width,
-                            height,
-                            rgba_data.clone(),
-                            size_pts,
-                        );
-                    }
-                    for preview in self.preview_viewers_mut() {
-                        if let Some(state) = preview
-                            && state.current_doc_id() == doc_id
-                        {
-                            state.set_rendered_page(
-                                page_index,
-                                width,
-                                height,
-                                rgba_data.clone(),
-                                size_pts,
-                            );
-                        }
-                    }
-
-                    // Prefetch adjacent pages for faster navigation
-                    let total_pages = self
-                        .viewer_state
-                        .as_ref()
-                        .map(ViewerState::total_pages)
-                        .or_else(|| {
-                            self.flashcard_state
-                                .preview_viewer
-                                .as_ref()
-                                .map(ViewerState::total_pages)
-                        })
-                        .or_else(|| {
-                            self.impose_state
-                                .preview_viewer
-                                .as_ref()
-                                .map(ViewerState::total_pages)
-                        })
-                        .unwrap_or(0);
-
-                    let mut prefetch_pages = Vec::new();
-                    if page_index > 0 {
-                        prefetch_pages.push(page_index - 1);
-                    }
-                    if page_index + 1 < total_pages {
-                        prefetch_pages.push(page_index + 1);
-                    }
-                    // Also prefetch 2 pages ahead for smoother forward navigation
-                    if page_index + 2 < total_pages {
-                        prefetch_pages.push(page_index + 2);
-                    }
-
-                    if !prefetch_pages.is_empty() {
-                        let _ = self.command_tx.send(PdfCommand::ViewerPrefetchPages {
-                            doc_id,
-                            page_indices: prefetch_pages,
-                            zoom_level,
-                        });
-                    }
-                }
-                PdfUpdate::ViewerClosed { doc_id } => {
-                    // Only clear if the closed doc_id matches the current one
-                    // (stale close events arrive when old documents are replaced)
-                    if let Some(state) = &self.viewer_state
-                        && state.current_doc_id() == doc_id
-                    {
-                        self.viewer_state = None;
-                        log::info!("Closed PDF");
-                    }
-                    for preview in self.preview_viewers_mut() {
-                        if preview
-                            .as_ref()
-                            .is_some_and(|s| s.current_doc_id() == doc_id)
-                        {
-                            *preview = None;
-                        }
-                    }
-                }
-            }
-        }
+        let had_worker_updates = self.drain_worker_updates();
 
         #[cfg(not(target_arch = "wasm32"))]
         let mut pending_open: Option<PathBuf> = None;
@@ -1319,13 +824,12 @@ impl eframe::App for PrintJunkApp {
                     });
             });
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let home_info = self.home_project_info();
         let mut home_action = None;
         egui::CentralPanel::default().show_inside(ui, |ui| {
             if self.show_startup {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    let home_info = self.home_project_info();
                     home_action = crate::startup::show_home(
                         ui,
                         &mut self.startup,
@@ -1383,7 +887,7 @@ impl eframe::App for PrintJunkApp {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if had_worker_updates || ctx.input(|i| !i.events.is_empty()) {
             let fingerprint = self.project_fingerprint();
             self.project_dirty = self
                 .saved_project_fingerprint
@@ -1409,6 +913,8 @@ impl eframe::App for PrintJunkApp {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(project) = &self.previous_project {
             eframe::set_value(storage, PREVIOUS_PROJECT_KEY, project);
+        } else {
+            storage.set_string(PREVIOUS_PROJECT_KEY, String::new());
         }
     }
 }

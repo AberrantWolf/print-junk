@@ -43,7 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             options.bleed.required = Insets::uniform(Length::ZERO);
             let plan = analyze_imposition(&[source], &options)?;
             let trim = plan.printer_pages[0].placements[0].trim_rect;
-            render_imposition(&plan)?.save(&directory.join(format!("{name}-imposed.pdf")))?;
+            render_imposition(&plan, &pdf_impose::RenderControl::never_cancelled())?
+                .save(&directory.join(format!("{name}-imposed.pdf")))?;
             println!(
                 "{name} {} {} {} {}",
                 trim.min.x.points(),

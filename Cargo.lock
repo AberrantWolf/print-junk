@@ -3158,7 +3158,7 @@ dependencies = [
 [[package]]
 name = "junk-libs-egui-docview"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs#487ef798974d41904963330cb6714ddba98db0a0"
+source = "git+https://github.com/AberrantWolf/junk-libs?rev=f7b410b60998cc85dfdbcfad471eae411a6d5730#f7b410b60998cc85dfdbcfad471eae411a6d5730"
 dependencies = [
  "egui",
  "image",
@@ -3169,19 +3169,20 @@ dependencies = [
 [[package]]
 name = "junk-libs-platen"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs#487ef798974d41904963330cb6714ddba98db0a0"
+source = "git+https://github.com/AberrantWolf/junk-libs?rev=f7b410b60998cc85dfdbcfad471eae411a6d5730#f7b410b60998cc85dfdbcfad471eae411a6d5730"
 dependencies = [
  "anyhow",
  "hayro 0.7.1",
  "image",
  "log",
+ "lopdf",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "junk-libs-raster"
 version = "0.1.0"
-source = "git+https://github.com/AberrantWolf/junk-libs#487ef798974d41904963330cb6714ddba98db0a0"
+source = "git+https://github.com/AberrantWolf/junk-libs?rev=f7b410b60998cc85dfdbcfad471eae411a6d5730#f7b410b60998cc85dfdbcfad471eae411a6d5730"
 dependencies = [
  "image",
 ]
@@ -4158,11 +4159,11 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 name = "pdf-async-runtime"
 version = "0.5.0"
 dependencies = [
+ "image",
  "pdf-flashcards",
  "pdf-import",
  "pdf-impose",
  "pdf-typeset",
- "thiserror 2.0.18",
  "tokio",
 ]
 
@@ -4250,7 +4251,6 @@ dependencies = [
  "ratex-types",
  "scraper",
  "serde",
- "serde_json",
  "tex2typst-rs",
  "thiserror 2.0.18",
  "tokio",
@@ -4646,6 +4646,7 @@ dependencies = [
  "pdf-impose",
  "pdf-typeset",
  "pdf-units",
+ "pj-storage",
  "tokio",
 ]
 
@@ -4665,7 +4666,6 @@ dependencies = [
  "junk-libs-egui-docview",
  "junk-libs-platen",
  "log",
- "lopdf",
  "pdf-async-runtime",
  "pdf-flashcards",
  "pdf-import",

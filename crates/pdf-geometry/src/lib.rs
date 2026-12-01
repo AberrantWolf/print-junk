@@ -712,6 +712,6 @@ mod tests {
             "Subtype" => "Type0",
             "ToUnicode" => cmap_id,
         });
-        assert!(pathological_text_maps(&document).unwrap().is_empty());
+        assert_eq!(pathological_text_maps(&document).unwrap().len(), 0);
     }
 }

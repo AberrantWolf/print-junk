@@ -3,7 +3,7 @@
 
 use std::{
     fs::File,
-    io,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -28,6 +28,11 @@ pub fn atomic_write(
             "native file persistence is unavailable in the browser",
         ))
     }
+}
+
+/// Atomically write an in-memory byte slice to `path`.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write(path, |file| file.write_all(bytes))
 }
 
 /// Stage every output before publishing any. On promotion failure restore

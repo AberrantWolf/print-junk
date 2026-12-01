@@ -23,7 +23,7 @@ serde = { workspace = true, features = ["derive"] }
 flate2 = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
 image = { workspace = true, optional = true }
-junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", optional = true }
+junk-libs-platen = { workspace = true, optional = true }
 
 [features]
 hires = ["dep:flate2", "dep:tar", "dep:image", "dep:junk-libs-platen"]

@@ -27,6 +27,30 @@ pub type SharedOutline = std::sync::Arc<Vec<OutlineEntry>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type SectionOverrides = std::collections::HashMap<String, SectionOverride>;
 
+/// One real, local PDF outline destination exposed to the viewer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewerOutlineItem {
+    pub level: usize,
+    pub title: String,
+    pub page_index: usize,
+    pub top_fraction: Option<f32>,
+}
+
+/// Navigation metadata loaded before the first page raster is requested.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewerDocumentMetadata {
+    pub page_count: usize,
+    pub outline: Vec<ViewerOutlineItem>,
+    pub page_labels: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerInstallPolicy {
+    ResetToStart,
+    PreserveLogicalLocation,
+}
+
 /// Commands sent from UI to worker
 #[derive(Debug)]
 pub enum PdfCommand {
@@ -83,20 +107,20 @@ pub enum PdfCommand {
     },
     ViewerLoadBytes {
         pdf_bytes: Vec<u8>,
-        page_count: usize,
+        install_policy: ViewerInstallPolicy,
     },
     ViewerRenderPage {
         doc_id: DocumentId,
         page_index: usize,
-        /// Zoom level as a fraction (1.0 = 100%). Use 0.0 for legacy fixed-size rendering.
-        zoom_level: f32,
+        /// Raster density in pixels per PDF point.
+        render_scale: f32,
     },
     /// Prefetch pages for faster navigation (lower priority than direct renders)
     ViewerPrefetchPages {
         doc_id: DocumentId,
         page_indices: Vec<usize>,
-        /// Zoom level as a fraction (1.0 = 100%). Use 0.0 for legacy fixed-size rendering.
-        zoom_level: f32,
+        /// Raster density in pixels per PDF point.
+        render_scale: f32,
     },
     ViewerClose {
         doc_id: DocumentId,
@@ -222,16 +246,15 @@ pub enum PdfUpdate {
     },
     ViewerLoaded {
         doc_id: DocumentId,
-        page_count: usize,
+        metadata: ViewerDocumentMetadata,
+        install_policy: ViewerInstallPolicy,
     },
     ViewerPageRendered {
         doc_id: DocumentId,
         page_index: usize,
-        width: usize,
-        height: usize,
-        rgba_data: Vec<u8>,
-        /// The zoom level this was rendered at (fraction, 1.0 = 100%)
-        zoom_level: f32,
+        image: std::sync::Arc<image::RgbaImage>,
+        /// Raster density in pixels per PDF point.
+        render_scale: f32,
         /// Native page width in PDF points
         page_width_pts: f32,
         /// Native page height in PDF points
@@ -239,6 +262,11 @@ pub enum PdfUpdate {
     },
     ViewerClosed {
         doc_id: DocumentId,
+    },
+    ViewerFailed {
+        doc_id: Option<DocumentId>,
+        operation: &'static str,
+        message: String,
     },
     /// A typeset preview PDF is ready (desktop-only).
     #[cfg(not(target_arch = "wasm32"))]

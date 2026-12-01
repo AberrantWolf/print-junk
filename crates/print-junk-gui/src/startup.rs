@@ -67,6 +67,47 @@ pub struct StartupSettings {
     /// Recently opened/saved project files, most-recent first.
     pub recent_projects: Vec<std::path::PathBuf>,
     pub recent_summaries: BTreeMap<std::path::PathBuf, RecentProjectSummary>,
+    /// Short-lived filesystem status cache so Home does not call `stat()` every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    path_status_cache: BTreeMap<std::path::PathBuf, CachedPathStatus>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct CachedPathStatus {
+    exists: bool,
+    modified: Option<String>,
+    checked_at: std::time::Instant,
+}
+
+impl StartupSettings {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn path_status(&mut self, path: &std::path::Path) -> (bool, Option<String>) {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(2);
+        let now = std::time::Instant::now();
+        if let Some(cached) = self.path_status_cache.get(path)
+            && now.duration_since(cached.checked_at) < TTL
+        {
+            return (cached.exists, cached.modified.clone());
+        }
+        let exists = path.exists();
+        let modified = if exists { modified_label(path) } else { None };
+        self.path_status_cache.insert(
+            path.to_path_buf(),
+            CachedPathStatus {
+                exists,
+                modified: modified.clone(),
+                checked_at: now,
+            },
+        );
+        (exists, modified)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn path_status(&mut self, _path: &std::path::Path) -> (bool, Option<String>) {
+        (false, None)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -204,7 +245,8 @@ pub fn show_home(
                                         ui.label(title);
                                     }
                                     if let Some(path) = &project.path {
-                                        let availability = if path.exists() {
+                                        let (exists, modified) = settings.path_status(path);
+                                        let availability = if exists {
                                             "available"
                                         } else {
                                             "source unavailable"
@@ -217,7 +259,7 @@ pub fn show_home(
                                             .small()
                                             .weak(),
                                         );
-                                        if let Some(modified) = modified_label(path) {
+                                        if let Some(modified) = modified {
                                             ui.label(egui::RichText::new(modified).small().weak());
                                         }
                                     } else {
@@ -290,7 +332,8 @@ pub fn show_home(
                                     || path.display().to_string(),
                                     |name| name.to_string_lossy().into_owned(),
                                 );
-                                let suffix = if path.exists() { "" } else { " · unavailable" };
+                                let (exists, _) = settings.path_status(&path);
+                                let suffix = if exists { "" } else { " · unavailable" };
                                 if ui.button(format!("{name}{suffix}")).clicked() {
                                     action = Some(HomeAction::OpenRecent(path.clone()));
                                 }
@@ -325,11 +368,44 @@ pub fn show_home(
                             StartupBehavior::UseLast,
                             "Continue the last session",
                         );
-                        ui.radio_value(
-                            &mut settings.behavior,
-                            StartupBehavior::AlwaysUse,
-                            "Open the last-used module",
-                        );
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut settings.behavior,
+                                StartupBehavior::AlwaysUse,
+                                "Always open:",
+                            );
+                            let selected = match settings.default_mode {
+                                Mode::Viewer => "PDF Viewer",
+                                Mode::Impose => "Imposition",
+                                Mode::Flashcards => "Flashcards",
+                                Mode::Typesetting => "Authoring",
+                            };
+                            egui::ComboBox::from_id_salt("startup_default_mode")
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut settings.default_mode,
+                                        Mode::Viewer,
+                                        "PDF Viewer",
+                                    );
+                                    ui.selectable_value(
+                                        &mut settings.default_mode,
+                                        Mode::Impose,
+                                        "Imposition",
+                                    );
+                                    ui.selectable_value(
+                                        &mut settings.default_mode,
+                                        Mode::Flashcards,
+                                        "Flashcards",
+                                    );
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    ui.selectable_value(
+                                        &mut settings.default_mode,
+                                        Mode::Typesetting,
+                                        "Authoring",
+                                    );
+                                });
+                        });
                     });
                 });
         });
@@ -337,6 +413,7 @@ pub fn show_home(
     action
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn modified_label(path: &std::path::Path) -> Option<String> {
     let elapsed = path.metadata().ok()?.modified().ok()?.elapsed().ok()?;
     let seconds = elapsed.as_secs();

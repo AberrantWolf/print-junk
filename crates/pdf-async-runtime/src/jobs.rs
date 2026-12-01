@@ -257,6 +257,20 @@ impl UpdateSender {
             })
             .map_err(Box::new)
     }
+
+    /// Send only when this replaceable request still owns its lane. Handlers use
+    /// this immediately after expensive work so obsolete previews never copy
+    /// large payloads into the UI channel.
+    pub fn send_if_current(
+        &self,
+        update: PdfUpdate,
+    ) -> Result<(), Box<mpsc::error::SendError<UpdateEnvelope>>> {
+        if self.should_execute() {
+            self.send(update)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl PdfCommand {
@@ -341,7 +355,7 @@ mod tests {
             old.context,
             PdfCommand::ViewerLoadBytes {
                 pdf_bytes: vec![],
-                page_count: 1,
+                install_policy: crate::ViewerInstallPolicy::PreserveLogicalLocation,
             },
         )
         .unwrap();
@@ -374,17 +388,63 @@ mod tests {
         tx.send(PdfCommand::ViewerRenderPage {
             doc_id: DocumentId(1),
             page_index: 0,
-            zoom_level: 1.0,
+            render_scale: 1.0,
         })
         .unwrap();
         let viewer = rx.try_recv().unwrap();
         tx.send(PdfCommand::ViewerRenderPage {
             doc_id: DocumentId(2),
             page_index: 0,
-            zoom_level: 1.0,
+            render_scale: 1.0,
         })
         .unwrap();
         assert!(!old.is_current());
         assert!(latest.is_current() && viewer.is_current());
+    }
+
+    #[test]
+    fn send_if_current_drops_superseded_replaceable_updates_only() {
+        let (cmd_tx, mut cmd_rx) = command_channel();
+        let (upd_tx, mut upd_rx) = mpsc::unbounded_channel();
+
+        cmd_tx.send(preview(1)).unwrap();
+        let stale_preview = cmd_rx.try_recv().unwrap();
+        cmd_tx.send(preview(2)).unwrap();
+        let live_preview = cmd_rx.try_recv().unwrap();
+
+        cmd_tx
+            .send(PdfCommand::ImposeGenerate {
+                options: crate::ImpositionJobOptions::default(),
+                output_path: "out.pdf".into(),
+                preview_sources: vec![],
+            })
+            .unwrap();
+        let export_job = cmd_rx.try_recv().unwrap();
+
+        let stale_sender = UpdateSender::for_job(&stale_preview, upd_tx.clone());
+        let live_sender = UpdateSender::for_job(&live_preview, upd_tx.clone());
+        let export_sender = UpdateSender::for_job(&export_job, upd_tx);
+
+        stale_sender
+            .send_if_current(PdfUpdate::Error {
+                message: "stale".into(),
+            })
+            .unwrap();
+        live_sender
+            .send_if_current(PdfUpdate::Error {
+                message: "live".into(),
+            })
+            .unwrap();
+        export_sender
+            .send_if_current(PdfUpdate::Error {
+                message: "export".into(),
+            })
+            .unwrap();
+
+        let first = upd_rx.try_recv().unwrap();
+        let second = upd_rx.try_recv().unwrap();
+        assert!(upd_rx.try_recv().is_err());
+        assert!(matches!(first.update, PdfUpdate::Error { message } if message == "live"));
+        assert!(matches!(second.update, PdfUpdate::Error { message } if message == "export"));
     }
 }

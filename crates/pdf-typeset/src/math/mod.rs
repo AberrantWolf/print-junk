@@ -159,21 +159,7 @@ fn wrap_math(math: &str, display: bool) -> String {
     }
 }
 
-/// Escape a string for a `Typst` double-quoted string literal.
-fn typst_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push(' '),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+use crate::typst_string;
 
 fn hash(value: &impl Hash) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();

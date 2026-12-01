@@ -54,7 +54,7 @@ fn source_document(page_count: usize) -> Document {
     document.objects.insert(
         pages_id,
         Object::Dictionary(
-            dictionary! {"Type"=>"Pages","Kids"=>pages.clone(),"Count"=>pages.len() as i64},
+            dictionary! {"Type"=>"Pages","Kids"=>pages.clone(),"Count"=>i64::try_from(pages.len()).unwrap_or(i64::MAX)},
         ),
     );
     let catalog = document.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages_id});
@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options.marks.fold = true;
         options.bleed.repair = BleedRepair::VectorMirror;
         let plan = analyze_imposition(std::slice::from_ref(&source), &options)?;
-        let mut output = render_imposition(&plan)?;
+        let mut output = render_imposition(&plan, &pdf_impose::RenderControl::never_cancelled())?;
         let path = output_dir.join(format!("production-{name}.pdf"));
         output.documents[0].document.save(&path)?;
         #[cfg(all(feature = "raster-bleed", not(target_arch = "wasm32")))]

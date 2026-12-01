@@ -2,6 +2,11 @@ use eframe::egui;
 use pdf_units::PaperSize;
 use std::path::PathBuf;
 
+pub mod options;
+pub use options::{
+    NoticeKind, OptionSpec, SectionSpec, notice, option_row, options_form, options_section,
+};
+
 /// Paint the brass "eyebrow": an uppercase brass label with a hairline rule
 /// running off to the right — a deliberately different voice from the per-control
 /// labels beneath it, so the panel's structure stays scannable. Shared by the
@@ -18,7 +23,7 @@ fn eyebrow(ui: &mut egui::Ui, text: &str) {
         ui.painter().hline(
             (rest.left() + 6.0)..=rest.right(),
             label.rect.center().y,
-            egui::Stroke::new(1.0, crate::theme::HAIRLINE),
+            egui::Stroke::new(1.0_f32, crate::theme::HAIRLINE),
         );
     }
 }
@@ -40,15 +45,7 @@ pub fn section(
     default_open: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.add_space(4.0);
-    let header_id = ui.make_persistent_id(id);
-    egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(),
-        header_id,
-        default_open,
-    )
-    .show_header(ui, |ui| eyebrow(ui, title))
-    .body(|ui| contents(ui));
+    options_section(ui, SectionSpec::plain(id, title, default_open), contents);
 }
 
 /// A two-column "label : control" settings form. The label column auto-sizes to
@@ -80,6 +77,7 @@ pub fn form_row<R>(
 /// Like [`form_row`], but the label carries a muted info icon that reveals
 /// `info` on hover — for short labels (e.g. bindery terms) whose full meaning is
 /// worth a tooltip without lengthening the gutter.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn form_row_info<R>(
     ui: &mut egui::Ui,
     label: &str,
@@ -113,6 +111,7 @@ pub fn form_row_enabled<R>(
 
 /// A small "i in a circle" info marker, painted (not a glyph, so it renders in
 /// any font) and revealing `tooltip` on hover.
+#[cfg(not(target_arch = "wasm32"))]
 fn info_icon(ui: &mut egui::Ui, tooltip: &str) {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(14.0, ui.spacing().interact_size.y),
@@ -121,11 +120,11 @@ fn info_icon(ui: &mut egui::Ui, tooltip: &str) {
     let c = rect.center();
     let color = crate::theme::NEWSPRINT;
     let painter = ui.painter();
-    painter.circle_stroke(c, 5.5, egui::Stroke::new(1.0, color));
+    painter.circle_stroke(c, 5.5, egui::Stroke::new(1.0_f32, color));
     painter.circle_filled(egui::pos2(c.x, c.y - 2.3), 1.0, color); // dot of the "i"
     painter.line_segment(
         [egui::pos2(c.x, c.y - 0.3), egui::pos2(c.x, c.y + 2.8)],
-        egui::Stroke::new(1.2, color),
+        egui::Stroke::new(1.2_f32, color),
     ); // stem of the "i"
     response.on_hover_text(tooltip);
 }

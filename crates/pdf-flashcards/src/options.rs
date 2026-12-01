@@ -104,4 +104,41 @@ impl FlashcardOptions {
         }
         Ok(())
     }
+
+    /// Compute how many `(rows, columns)` of the configured card size fit inside
+    /// the printable page area (page minus margins), using the configured spacing.
+    pub fn fit_grid_for_card_size(&self) -> (usize, usize) {
+        let available_width = self.page_width_mm - self.margin_left_mm - self.margin_right_mm;
+        let available_height = self.page_height_mm - self.margin_top_mm - self.margin_bottom_mm;
+
+        let columns = ((available_width + self.column_spacing_mm)
+            / (self.card_width_mm + self.column_spacing_mm))
+            .floor()
+            .max(1.0) as usize;
+        let rows = ((available_height + self.row_spacing_mm)
+            / (self.card_height_mm + self.row_spacing_mm))
+            .floor()
+            .max(1.0) as usize;
+        (rows, columns)
+    }
+
+    /// Compute the `(card_width_mm, card_height_mm)` that evenly fills the
+    /// printable page area for the configured `rows` and `columns`.
+    pub fn card_size_for_grid(&self) -> (f32, f32) {
+        let available_width = self.page_width_mm - self.margin_left_mm - self.margin_right_mm;
+        let available_height = self.page_height_mm - self.margin_top_mm - self.margin_bottom_mm;
+
+        let card_width_mm = if self.columns > 0 {
+            (available_width - (self.columns - 1) as f32 * self.column_spacing_mm)
+                / self.columns as f32
+        } else {
+            available_width
+        };
+        let card_height_mm = if self.rows > 0 {
+            (available_height - (self.rows - 1) as f32 * self.row_spacing_mm) / self.rows as f32
+        } else {
+            available_height
+        };
+        (card_width_mm, card_height_mm)
+    }
 }

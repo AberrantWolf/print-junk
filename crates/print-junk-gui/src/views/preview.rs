@@ -44,7 +44,7 @@ pub fn show_preview_pane(
                 ui.painter().rect_stroke(
                     sheet,
                     2.0,
-                    Stroke::new(1.0, HAIRLINE),
+                    Stroke::new(1.0_f32, HAIRLINE),
                     StrokeKind::Inside,
                 );
                 // The mode's own invitation copy, centered on the sheet itself.

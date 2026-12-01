@@ -340,7 +340,7 @@ async fn main() -> Result<()> {
             config.doc_title = document.title.clone().unwrap_or_default();
             config.generate_toc = true;
             let pdf = pdf_typeset::compile_prepared(&document, &config)?;
-            std::fs::write(&output, &pdf)?;
+            pj_storage::write_atomic(&output, &pdf)?;
             println!("Imported {source} → {}", output.display());
         }
         Commands::Impose(args) => run_impose(*args).await?,
@@ -494,7 +494,9 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
     if a.preflight_only {
         return Ok(());
     }
-    for path in render_imposition(&plan)?.save(&a.output)? {
+    for path in
+        render_imposition(&plan, &pdf_impose::RenderControl::never_cancelled())?.save(&a.output)?
+    {
         println!("Imposed → {}", path.display());
     }
     Ok(())
@@ -630,5 +632,31 @@ impl From<RotationArg> for Rotation {
             RotationArg::Cw180 => Self::Clockwise180,
             RotationArg::Cw270 => Self::Clockwise270,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn clap_command_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn numeric_arg_validators_reject_invalid_values() {
+        assert!(positive_f64("0").is_err());
+        assert!(positive_f64("-1.5").is_err());
+        assert!(positive_f64("NaN").is_err());
+        assert!(positive_f64("3.5").is_ok());
+
+        assert!(non_negative_f64("-0.1").is_err());
+        assert!(non_negative_f64("0").is_ok());
+
+        assert!(gray_f64("-0.1").is_err());
+        assert!(gray_f64("1.1").is_err());
+        assert!(gray_f64("0.5").is_ok());
     }
 }

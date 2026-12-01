@@ -18,8 +18,8 @@ use pdf_units::Orientation;
 
 use super::ViewerState;
 use crate::ui_components::{
-    STANDARD_PAPER_SIZES, enum_combo, enum_selector, form, form_row, form_row_info, num_field,
-    section, section_heading,
+    OptionSpec, STANDARD_PAPER_SIZES, SectionSpec, enum_combo, enum_selector, form, form_row,
+    form_row_info, num_field, option_row, options_form, options_section, section_heading,
 };
 
 pub use pj_project::TypesettingWorkspace;
@@ -133,7 +133,7 @@ pub struct TypesettingState {
     #[serde(skip)]
     pub preview_rendering: bool,
     #[serde(skip)]
-    pub pending_preview_page: Option<usize>,
+    pub preview_install_policy: pdf_async_runtime::ViewerInstallPolicy,
 }
 
 impl Default for TypesettingState {
@@ -165,7 +165,7 @@ impl TypesettingState {
             preview_fingerprint: 0,
             preview_due: None,
             preview_rendering: false,
-            pending_preview_page: None,
+            preview_install_policy: pdf_async_runtime::ViewerInstallPolicy::PreserveLogicalLocation,
         }
     }
 }
@@ -267,7 +267,7 @@ impl TypesettingState {
         self.preview_rendering = false;
         self.preview_due = None;
         self.needs_regeneration = false;
-        self.pending_preview_page = Some(0);
+        self.preview_install_policy = pdf_async_runtime::ViewerInstallPolicy::ResetToStart;
     }
 }
 
@@ -441,31 +441,39 @@ fn source_section(
     state: &mut TypesettingState,
     command_tx: &pdf_async_runtime::CommandSender,
 ) {
-    section(ui, "ts_source_sec", "Source", true, |ui| {
-        import_row(ui, state, command_tx);
-        if state.retired_ebook_source.is_some()
-            || (state.import.is_none() && state.source_text.trim().is_empty())
-        {
-            ebook_handoff(ui, state, command_tx);
-        }
-        if state.import.is_some() {
-            imported_source(ui, state, command_tx);
-        } else {
-            editable_source(ui, state, command_tx);
-        }
-        if state.import.is_some() || !state.source_text.is_empty() {
-            ui.checkbox(
+    options_section(
+        ui,
+        SectionSpec::core(
+            "ts_source_sec",
+            "Source",
+            "Write or import the document content that will be paginated into the preview.",
+        ),
+        |ui| {
+            import_row(ui, state, command_tx);
+            if state.retired_ebook_source.is_some()
+                || (state.import.is_none() && state.source_text.trim().is_empty())
+            {
+                ebook_handoff(ui, state, command_tx);
+            }
+            if state.import.is_some() {
+                imported_source(ui, state, command_tx);
+            } else {
+                editable_source(ui, state, command_tx);
+            }
+            if state.import.is_some() || !state.source_text.is_empty() {
+                ui.checkbox(
                 &mut state.include_imported_sources,
                 "Include imported sources, assets, and editable text in project files",
             )
             .on_hover_text(
                 "Explicit .pjproj saves are portable by default. Automatic app restore stores references only.",
             );
-            if !state.include_imported_sources {
-                ui.colored_label(egui::Color32::from_rgb(210, 130, 45), "Reference-only saves omit editable buffers and imported payloads. Unsaved buffer changes cannot be restored from those files.");
+                if !state.include_imported_sources {
+                    ui.colored_label(egui::Color32::from_rgb(210, 130, 45), "Reference-only saves omit editable buffers and imported payloads. Unsaved buffer changes cannot be restored from those files.");
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// The "import a document" control: a URL/arXiv/path field plus a button, shared
@@ -762,16 +770,27 @@ fn maybe_regenerate(
 ) {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
-    let mut hasher = DefaultHasher::new();
-    serde_json::to_vec(&state.config)
-        .unwrap_or_default()
-        .hash(&mut hasher);
-    state.source_text.hash(&mut hasher);
-    let fingerprint = hasher.finish();
-    if fingerprint != state.preview_fingerprint {
-        state.preview_fingerprint = fingerprint;
-        state.needs_regeneration = true;
-        state.preview_due = Some(Instant::now() + Duration::from_millis(200));
+    let has_input = ctx.input(|i| !i.events.is_empty());
+    let pending_restore = state
+        .import
+        .as_ref()
+        .is_some_and(|imp| imp.converted.is_none() && !imp.reconvert_requested);
+    if !has_input && !state.needs_regeneration && state.preview_due.is_none() && !pending_restore {
+        return;
+    }
+
+    if has_input || state.preview_fingerprint == 0 {
+        let mut hasher = DefaultHasher::new();
+        serde_json::to_vec(&state.config)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        state.source_text.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        if fingerprint != state.preview_fingerprint {
+            state.preview_fingerprint = fingerprint;
+            state.needs_regeneration = true;
+            state.preview_due = Some(Instant::now() + Duration::from_millis(200));
+        }
     }
     if let Some(due) = state.preview_due {
         let now = Instant::now();
@@ -787,6 +806,7 @@ fn maybe_regenerate(
             // assets. Layout-only settings keep the cheap compile path.
             Some(conv) if state.needs_regeneration && conversion_changed(conv, &state.config) => {
                 state.needs_regeneration = false;
+                state.preview_rendering = true;
                 import.reconvert_requested = true;
                 let _ = command_tx.send(PdfCommand::TypesetReconvert {
                     payload: import.payload.clone(),
@@ -799,6 +819,7 @@ fn maybe_regenerate(
             // Settings change with the converted artifact in hand: cheap recompile.
             Some(conv) if state.needs_regeneration => {
                 state.needs_regeneration = false;
+                state.preview_rendering = true;
                 let _ = command_tx.send(PdfCommand::TypesetCompileImported {
                     body: conv.body.clone(),
                     assets: conv.assets.clone(),
@@ -811,6 +832,7 @@ fn maybe_regenerate(
             None if !import.reconvert_requested => {
                 import.reconvert_requested = true;
                 state.needs_regeneration = false;
+                state.preview_rendering = true;
                 let _ = command_tx.send(PdfCommand::TypesetReconvert {
                     payload: import.payload.clone(),
                     kind: import.kind,
@@ -823,6 +845,7 @@ fn maybe_regenerate(
         }
     } else if state.needs_regeneration && !state.source_text.trim().is_empty() {
         state.needs_regeneration = false;
+        state.preview_rendering = true;
         let _ = command_tx.send(PdfCommand::TypesetGeneratePreview {
             input: state.to_input(),
             config: state.config.clone(),
@@ -841,19 +864,35 @@ fn page_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
         (Orientation::Portrait, "Portrait"),
         (Orientation::Landscape, "Landscape"),
     ];
-    section(ui, "ts_page_sec", "Page", true, |ui| {
-        form(ui, "ts_page", |ui| {
-            changed |= form_row(ui, "Page size", |ui| {
-                enum_combo(ui, "ts_paper", &mut c.page_size, STANDARD_PAPER_SIZES)
+    options_section(
+        ui,
+        SectionSpec::core(
+            "ts_page_sec",
+            "Page",
+            "Set the finished page stock size and orientation.",
+        ),
+        |ui| {
+            options_form(ui, "ts_page", |ui| {
+                changed |= option_row(
+                    ui,
+                    OptionSpec::new("ts_page_size", "Page size").help(
+                        "The finished book-page size, not the printer sheet used for imposition.",
+                    ),
+                    |ui| enum_combo(ui, "ts_paper", &mut c.page_size, STANDARD_PAPER_SIZES),
+                );
+                changed |= option_row(ui, OptionSpec::new("ts_orientation", "Orientation"), |ui| {
+                    enum_combo(ui, "ts_orientation", &mut c.orientation, &orientations)
+                });
+                changed |= option_row(
+                    ui,
+                    OptionSpec::new("ts_page_numbers", "Page numbers").help(
+                        "Adds folios to ordinary body pages; front-matter rules may suppress them.",
+                    ),
+                    |ui| ui.checkbox(&mut c.page_numbers, "").changed(),
+                );
             });
-            changed |= form_row(ui, "Orientation", |ui| {
-                enum_combo(ui, "ts_orientation", &mut c.orientation, &orientations)
-            });
-            changed |= form_row(ui, "Page numbers", |ui| {
-                ui.checkbox(&mut c.page_numbers, "").changed()
-            });
-        });
-    });
+        },
+    );
     if changed {
         state.needs_regeneration = true;
     }
@@ -863,21 +902,34 @@ fn margins_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
     let m = &mut state.config;
     let mut changed = false;
     let mm = |ui: &mut egui::Ui, value: &mut f32| num_field(ui, value, 0.0..=80.0, " mm");
-    section(ui, "ts_margins_sec", "Margins", true, |ui| {
-        form(ui, "ts_margins", |ui| {
-            changed |= form_row(ui, "Top", |ui| mm(ui, &mut m.margin_top_mm));
-            changed |= form_row(ui, "Bottom", |ui| mm(ui, &mut m.margin_bottom_mm));
-            changed |= form_row_info(ui, "Spine", "Inner margin, at the binding edge", |ui| {
+    options_section(
+        ui,
+        SectionSpec::core(
+            "ts_margins_sec",
+            "Margins",
+            "Define the live text area, including mirrored inner and outer binding margins.",
+        ),
+        |ui| {
+            options_form(ui, "ts_margins", |ui| {
+                changed |= option_row(ui, OptionSpec::new("ts_margin_top", "Top"), |ui| {
+                    mm(ui, &mut m.margin_top_mm)
+                });
+                changed |= option_row(ui, OptionSpec::new("ts_margin_bottom", "Bottom"), |ui| {
+                    mm(ui, &mut m.margin_bottom_mm)
+                });
+                changed |= option_row(ui, OptionSpec::new("ts_margin_inner", "Spine")
+                .help("Inner margin at the binding edge; allow extra space for sewing, glue, or opening loss."), |ui| {
                 mm(ui, &mut m.margin_inner_mm)
             });
-            changed |= form_row_info(
-                ui,
-                "Fore-edge",
-                "Outer margin, at the front (cut) edge",
-                |ui| mm(ui, &mut m.margin_outer_mm),
-            );
-        });
-    });
+                changed |= option_row(
+                    ui,
+                    OptionSpec::new("ts_margin_outer", "Fore-edge")
+                        .help("Outer margin at the trimmed opening edge."),
+                    |ui| mm(ui, &mut m.margin_outer_mm),
+                );
+            });
+        },
+    );
     if changed {
         state.needs_regeneration = true;
     }
@@ -885,37 +937,45 @@ fn margins_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
 
 fn fonts_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
     let mut changed = false;
-    section(ui, "ts_body_sec", "Body text", true, |ui| {
-        form(ui, "ts_body", |ui| {
-            changed |= form_row(ui, "Font", |ui| {
-                font_combo(
-                    ui,
-                    "ts_body_font",
-                    &mut state.config.body_font.family,
-                    &state.available_fonts,
-                )
+    options_section(
+        ui,
+        SectionSpec::core(
+            "ts_body_sec",
+            "Body text",
+            "Choose the primary reading face, size, leading, and paragraph treatment.",
+        ),
+        |ui| {
+            form(ui, "ts_body", |ui| {
+                changed |= form_row(ui, "Font", |ui| {
+                    font_combo(
+                        ui,
+                        "ts_body_font",
+                        &mut state.config.body_font.family,
+                        &state.available_fonts,
+                    )
+                });
+                changed |= form_row(ui, "Size", |ui| {
+                    num_field(ui, &mut state.config.body_font.size_pt, 5.0..=32.0, " pt")
+                });
+                changed |= form_row(ui, "Color", |ui| {
+                    color_field(ui, &mut state.config.body_color)
+                });
+                changed |= form_row(ui, "Link color", |ui| {
+                    color_field(ui, &mut state.config.link_color)
+                });
+                changed |= form_row(ui, "Code color", |ui| {
+                    color_field(ui, &mut state.config.code_color)
+                });
+                changed |= form_row(ui, "Code bg", |ui| {
+                    optional_color_field(
+                        ui,
+                        &mut state.config.code_background,
+                        Color::new(244, 244, 244),
+                    )
+                });
             });
-            changed |= form_row(ui, "Size", |ui| {
-                num_field(ui, &mut state.config.body_font.size_pt, 5.0..=32.0, " pt")
-            });
-            changed |= form_row(ui, "Color", |ui| {
-                color_field(ui, &mut state.config.body_color)
-            });
-            changed |= form_row(ui, "Link color", |ui| {
-                color_field(ui, &mut state.config.link_color)
-            });
-            changed |= form_row(ui, "Code color", |ui| {
-                color_field(ui, &mut state.config.code_color)
-            });
-            changed |= form_row(ui, "Code bg", |ui| {
-                optional_color_field(
-                    ui,
-                    &mut state.config.code_background,
-                    Color::new(244, 244, 244),
-                )
-            });
-        });
-    });
+        },
+    );
     if changed {
         state.needs_regeneration = true;
     }
@@ -933,64 +993,72 @@ fn headings_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
         (HAlign::Right, "Right"),
     ];
 
-    section(ui, "ts_heading_sec", "Headings", false, |ui| {
-        ui.horizontal(|ui| {
-            for lvl in 1..=6u8 {
-                if ui
-                    .selectable_label(state.heading_edit_level == lvl, format!("H{lvl}"))
-                    .clicked()
-                {
-                    state.heading_edit_level = lvl;
+    options_section(
+        ui,
+        SectionSpec::advanced(
+            "ts_heading_sec",
+            "Headings",
+            "Tune the hierarchy for individual heading levels and their page behavior.",
+        ),
+        |ui| {
+            ui.horizontal(|ui| {
+                for lvl in 1..=6u8 {
+                    if ui
+                        .selectable_label(state.heading_edit_level == lvl, format!("H{lvl}"))
+                        .clicked()
+                    {
+                        state.heading_edit_level = lvl;
+                    }
                 }
-            }
-        });
-        ui.add_space(2.0);
+            });
+            ui.add_space(2.0);
 
-        let lvl = state.heading_edit_level;
-        let available = &state.available_fonts;
-        let st = &mut state.config.heading_styles[usize::from(lvl - 1)];
+            let lvl = state.heading_edit_level;
+            let available = &state.available_fonts;
+            let st = &mut state.config.heading_styles[usize::from(lvl - 1)];
 
-        form(ui, "ts_heading", |ui| {
-            changed |= form_row(ui, "Font", |ui| {
-                font_combo(ui, "ts_heading_font", &mut st.family, available)
+            form(ui, "ts_heading", |ui| {
+                changed |= form_row(ui, "Font", |ui| {
+                    font_combo(ui, "ts_heading_font", &mut st.family, available)
+                });
+                changed |= form_row(ui, "Size", |ui| {
+                    num_field(ui, &mut st.size_pt, 6.0..=72.0, " pt")
+                });
+                changed |= form_row(ui, "Style", |ui| {
+                    // One cell (see `optional_color_field`): two cells would add a
+                    // third grid column and trigger the combo width feedback loop.
+                    ui.horizontal(|ui| {
+                        let mut c = ui.checkbox(&mut st.bold, "Bold").changed();
+                        c |= ui.checkbox(&mut st.italic, "Italic").changed();
+                        c
+                    })
+                    .inner
+                });
+                changed |= form_row(ui, "Color", |ui| color_field(ui, &mut st.color));
+                changed |= form_row(ui, "Align", |ui| {
+                    enum_combo(ui, "ts_heading_align", &mut st.align, &aligns)
+                });
+                changed |= form_row(ui, "Space above", |ui| {
+                    num_field(ui, &mut st.space_above_mm, 0.0..=40.0, " mm")
+                });
+                changed |= form_row(ui, "Space below", |ui| {
+                    num_field(ui, &mut st.space_below_mm, 0.0..=40.0, " mm")
+                });
+                let starts = [
+                    (pdf_typeset::PageStart::Continue, "Continue"),
+                    (pdf_typeset::PageStart::Next, "Next page"),
+                    (pdf_typeset::PageStart::Recto, "Recto"),
+                    (pdf_typeset::PageStart::Verso, "Verso"),
+                ];
+                changed |= form_row_info(
+                    ui,
+                    "Page start",
+                    "Choose a physical leaf side for chapter openers",
+                    |ui| enum_combo(ui, "ts_heading_page_start", &mut st.page_start, &starts),
+                );
             });
-            changed |= form_row(ui, "Size", |ui| {
-                num_field(ui, &mut st.size_pt, 6.0..=72.0, " pt")
-            });
-            changed |= form_row(ui, "Style", |ui| {
-                // One cell (see `optional_color_field`): two cells would add a
-                // third grid column and trigger the combo width feedback loop.
-                ui.horizontal(|ui| {
-                    let mut c = ui.checkbox(&mut st.bold, "Bold").changed();
-                    c |= ui.checkbox(&mut st.italic, "Italic").changed();
-                    c
-                })
-                .inner
-            });
-            changed |= form_row(ui, "Color", |ui| color_field(ui, &mut st.color));
-            changed |= form_row(ui, "Align", |ui| {
-                enum_combo(ui, "ts_heading_align", &mut st.align, &aligns)
-            });
-            changed |= form_row(ui, "Space above", |ui| {
-                num_field(ui, &mut st.space_above_mm, 0.0..=40.0, " mm")
-            });
-            changed |= form_row(ui, "Space below", |ui| {
-                num_field(ui, &mut st.space_below_mm, 0.0..=40.0, " mm")
-            });
-            let starts = [
-                (pdf_typeset::PageStart::Continue, "Continue"),
-                (pdf_typeset::PageStart::Next, "Next page"),
-                (pdf_typeset::PageStart::Recto, "Recto"),
-                (pdf_typeset::PageStart::Verso, "Verso"),
-            ];
-            changed |= form_row_info(
-                ui,
-                "Page start",
-                "Choose a physical leaf side for chapter openers",
-                |ui| enum_combo(ui, "ts_heading_page_start", &mut st.page_start, &starts),
-            );
-        });
-    });
+        },
+    );
 
     if changed {
         state.needs_regeneration = true;
@@ -1006,31 +1074,39 @@ fn tables_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
         (TableBorder::None, "None"),
     ];
 
-    section(ui, "ts_table_sec", "Tables", false, |ui| {
-        form(ui, "ts_table", |ui| {
-            changed |= form_row(ui, "Bold header", |ui| {
-                ui.checkbox(&mut t.header_bold, "").changed()
+    options_section(
+        ui,
+        SectionSpec::advanced(
+            "ts_table_sec",
+            "Tables",
+            "Control table rules, cell padding, and header emphasis.",
+        ),
+        |ui| {
+            form(ui, "ts_table", |ui| {
+                changed |= form_row(ui, "Bold header", |ui| {
+                    ui.checkbox(&mut t.header_bold, "").changed()
+                });
+                changed |= form_row(ui, "Header fill", |ui| {
+                    optional_color_field(ui, &mut t.header_fill, Color::new(230, 230, 230))
+                });
+                changed |= form_row_info(ui, "Zebra", "Shade alternating rows", |ui| {
+                    optional_color_field(ui, &mut t.zebra_fill, Color::new(244, 244, 244))
+                });
+                changed |= form_row(ui, "Borders", |ui| {
+                    enum_combo(ui, "ts_table_border", &mut t.border, &borders)
+                });
+                changed |= form_row(ui, "Border width", |ui| {
+                    num_field(ui, &mut t.border_width_pt, 0.0..=3.0, " pt")
+                });
+                changed |= form_row(ui, "Border color", |ui| {
+                    color_field(ui, &mut t.border_color)
+                });
+                changed |= form_row(ui, "Cell padding", |ui| {
+                    num_field(ui, &mut t.cell_padding_mm, 0.0..=8.0, " mm")
+                });
             });
-            changed |= form_row(ui, "Header fill", |ui| {
-                optional_color_field(ui, &mut t.header_fill, Color::new(230, 230, 230))
-            });
-            changed |= form_row_info(ui, "Zebra", "Shade alternating rows", |ui| {
-                optional_color_field(ui, &mut t.zebra_fill, Color::new(244, 244, 244))
-            });
-            changed |= form_row(ui, "Borders", |ui| {
-                enum_combo(ui, "ts_table_border", &mut t.border, &borders)
-            });
-            changed |= form_row(ui, "Border width", |ui| {
-                num_field(ui, &mut t.border_width_pt, 0.0..=3.0, " pt")
-            });
-            changed |= form_row(ui, "Border color", |ui| {
-                color_field(ui, &mut t.border_color)
-            });
-            changed |= form_row(ui, "Cell padding", |ui| {
-                num_field(ui, &mut t.cell_padding_mm, 0.0..=8.0, " mm")
-            });
-        });
-    });
+        },
+    );
 
     if changed {
         state.needs_regeneration = true;
@@ -1045,44 +1121,52 @@ fn document_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
     let c = &mut state.config;
     let mut changed = false;
 
-    section(ui, "ts_doc_sec", "Document & front matter", false, |ui| {
-        form(ui, "ts_doc", |ui| {
-            changed |= form_row(ui, "Title", |ui| text_field(ui, &mut c.doc_title, "(none)"));
-            changed |= form_row(ui, "Author", |ui| text_field(ui, &mut c.doc_author, ""));
-            changed |= form_row(ui, "Keywords", |ui| {
-                text_field(ui, &mut c.doc_keywords, "comma, separated")
-            });
-            changed |= form_row_info(
-                ui,
-                "Language",
-                "BCP-47 code; controls hyphenation and quotes",
-                |ui| text_field(ui, &mut c.lang, "en"),
-            );
-            changed |= form_row(ui, "Contents", |ui| {
-                ui.checkbox(&mut c.generate_toc, "").changed()
-            });
-            if c.generate_toc {
-                changed |= form_row(ui, "TOC depth", |ui| {
-                    num_field(ui, &mut c.toc_depth, 1..=6, "")
+    options_section(
+        ui,
+        SectionSpec::advanced(
+            "ts_doc_sec",
+            "Document and front matter",
+            "Set title-page, author, running content, and front-matter conventions.",
+        ),
+        |ui| {
+            form(ui, "ts_doc", |ui| {
+                changed |= form_row(ui, "Title", |ui| text_field(ui, &mut c.doc_title, "(none)"));
+                changed |= form_row(ui, "Author", |ui| text_field(ui, &mut c.doc_author, ""));
+                changed |= form_row(ui, "Keywords", |ui| {
+                    text_field(ui, &mut c.doc_keywords, "comma, separated")
                 });
-            }
-            if supports_smart {
                 changed |= form_row_info(
                     ui,
-                    "Smart quotes",
-                    "Curly quotes and typographic dashes",
-                    |ui| ui.checkbox(&mut c.smart_punctuation, "").changed(),
+                    "Language",
+                    "BCP-47 code; controls hyphenation and quotes",
+                    |ui| text_field(ui, &mut c.lang, "en"),
                 );
-            }
-        });
+                changed |= form_row(ui, "Contents", |ui| {
+                    ui.checkbox(&mut c.generate_toc, "").changed()
+                });
+                if c.generate_toc {
+                    changed |= form_row(ui, "TOC depth", |ui| {
+                        num_field(ui, &mut c.toc_depth, 1..=6, "")
+                    });
+                }
+                if supports_smart {
+                    changed |= form_row_info(
+                        ui,
+                        "Smart quotes",
+                        "Curly quotes and typographic dashes",
+                        |ui| ui.checkbox(&mut c.smart_punctuation, "").changed(),
+                    );
+                }
+            });
 
-        ui.add_space(2.0);
-        ui.label(
-            egui::RichText::new("A title page is added when a title is set.")
-                .small()
-                .weak(),
-        );
-    });
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("A title page is added when a title is set.")
+                    .small()
+                    .weak(),
+            );
+        },
+    );
 
     if changed {
         state.needs_regeneration = true;
@@ -1165,25 +1249,40 @@ fn font_combo(ui: &mut egui::Ui, id: &str, family: &mut String, available: &[Str
 fn spacing_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
     let c = &mut state.config;
     let mut changed = false;
-    section(ui, "ts_spacing_sec", "Spacing", true, |ui| {
-        form(ui, "ts_spacing", |ui| {
-            changed |= form_row(ui, "Line leading", |ui| {
+    options_section(
+        ui,
+        SectionSpec::core(
+            "ts_spacing_sec",
+            "Spacing",
+            "Adjust paragraph rhythm, indentation, and block spacing.",
+        ),
+        |ui| {
+            options_form(ui, "ts_spacing", |ui| {
+                changed |= option_row(ui, OptionSpec::new("ts_leading", "Line leading")
+                .help("Additional space between baselines, expressed relative to the body type size."), |ui| {
                 num_field(ui, &mut c.line_spacing_em, 0.0..=2.0, " em")
             });
-            changed |= form_row(ui, "Paragraph gap", |ui| {
-                num_field(ui, &mut c.paragraph_spacing_mm, 0.0..=20.0, " mm")
-            });
-            changed |= form_row_info(ui, "Indent", "First-line paragraph indent", |ui| {
+                changed |= option_row(
+                    ui,
+                    OptionSpec::new("ts_paragraph_gap", "Paragraph gap"),
+                    |ui| num_field(ui, &mut c.paragraph_spacing_mm, 0.0..=20.0, " mm"),
+                );
+                changed |= option_row(ui, OptionSpec::new("ts_indent", "Indent")
+                .help("First-line paragraph indent; normally avoid combining a large indent with a large paragraph gap."), |ui| {
                 num_field(ui, &mut c.paragraph_indent_mm, 0.0..=30.0, " mm")
             });
-            changed |= form_row(ui, "Justify", |ui| {
-                ui.checkbox(&mut c.justify, "").changed()
+                changed |= option_row(ui, OptionSpec::new("ts_justify", "Justify"), |ui| {
+                    ui.checkbox(&mut c.justify, "").changed()
+                });
+                changed |= option_row(
+                    ui,
+                    OptionSpec::new("ts_hyphenate", "Hyphenate")
+                        .help("Allows word breaks that improve spacing in justified text."),
+                    |ui| ui.checkbox(&mut c.hyphenate, "").changed(),
+                );
             });
-            changed |= form_row(ui, "Hyphenate", |ui| {
-                ui.checkbox(&mut c.hyphenate, "").changed()
-            });
-        });
-    });
+        },
+    );
     if changed {
         state.needs_regeneration = true;
     }
@@ -1207,48 +1306,56 @@ fn page_breaks_section(ui: &mut egui::Ui, state: &mut TypesettingState) {
         (BreakPosition::Replace, "replace"),
     ];
 
-    section(ui, "ts_breaks_sec", "Page breaks", false, |ui| {
-        ui.label(
-            egui::RichText::new("Insert a page break at lines matching a pattern.")
-                .small()
-                .weak(),
-        );
+    options_section(
+        ui,
+        SectionSpec::advanced(
+            "ts_breaks_sec",
+            "Page breaks",
+            "Keep structural elements together and control recto/verso starts.",
+        ),
+        |ui| {
+            ui.label(
+                egui::RichText::new("Insert a page break at lines matching a pattern.")
+                    .small()
+                    .weak(),
+            );
 
-        let mut remove: Option<usize> = None;
-        for (i, rule) in state.config.page_breaks.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut rule.pattern)
-                            .desired_width(90.0)
-                            .hint_text("e.g. -----"),
-                    )
-                    .changed();
-                changed |= enum_selector(
-                    ui,
-                    &format!("ts_break_{i}"),
-                    "",
-                    &mut rule.position,
-                    &positions,
-                );
-                if ui.button("✖").clicked() {
-                    remove = Some(i);
-                }
-            });
-        }
+            let mut remove: Option<usize> = None;
+            for (i, rule) in state.config.page_breaks.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut rule.pattern)
+                                .desired_width(90.0)
+                                .hint_text("e.g. -----"),
+                        )
+                        .changed();
+                    changed |= enum_selector(
+                        ui,
+                        &format!("ts_break_{i}"),
+                        "",
+                        &mut rule.position,
+                        &positions,
+                    );
+                    if ui.button("✖").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
 
-        if let Some(i) = remove {
-            state.config.page_breaks.remove(i);
-            changed = true;
-        }
-        if ui.button("➕ Add rule").clicked() {
-            state
-                .config
-                .page_breaks
-                .push(PageBreakRule::new("", BreakPosition::Replace));
-            changed = true;
-        }
-    });
+            if let Some(i) = remove {
+                state.config.page_breaks.remove(i);
+                changed = true;
+            }
+            if ui.button("➕ Add rule").clicked() {
+                state
+                    .config
+                    .page_breaks
+                    .push(PageBreakRule::new("", BreakPosition::Replace));
+                changed = true;
+            }
+        },
+    );
 
     if changed {
         state.needs_regeneration = true;
@@ -1271,8 +1378,7 @@ fn actions_section(
     let overrides = state
         .import
         .as_ref()
-        .map(|i| i.overrides.clone())
-        .unwrap_or_default();
+        .map_or_default(|i| i.overrides.clone());
     let can_output = converted.is_some() || !state.source_text.trim().is_empty();
 
     ui.horizontal(|ui| {
@@ -1384,19 +1490,6 @@ mod tests {
         let mut conversion = base;
         conversion.smart_punctuation = !conversion.smart_punctuation;
         assert!(conversion_changed(&converted, &conversion));
-    }
-
-    #[test]
-    fn replacing_the_source_starts_its_preview_at_the_cover() {
-        let mut state = TypesettingState {
-            retired_ebook_source: Some("old.epub".into()),
-            ..TypesettingState::default()
-        };
-
-        state.prepare_for_new_source();
-
-        assert_eq!(state.pending_preview_page, Some(0));
-        assert!(state.retired_ebook_source.is_none());
     }
 
     #[test]

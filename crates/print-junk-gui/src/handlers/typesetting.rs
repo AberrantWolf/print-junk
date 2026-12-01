@@ -8,8 +8,11 @@ use pdf_async_runtime::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn count_pdf_pages(bytes: &[u8]) -> usize {
-    lopdf::Document::load_mem(bytes).map_or(0, |doc| doc.get_pages().len())
+async fn write_pdf_atomic(path: PathBuf, bytes: Vec<u8>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || pj_storage::write_atomic(&path, &bytes))
+        .await
+        .map_err(|e| format!("PDF write task panicked: {e}"))?
+        .map_err(|e| format!("Failed to write PDF: {e}"))
 }
 
 /// Convert a raw import payload with the importer its `kind` selects. `smart`
@@ -31,7 +34,7 @@ fn convert(
 }
 
 fn send_error(update_tx: &pdf_async_runtime::UpdateSender, message: String) {
-    let _ = update_tx.send(PdfUpdate::Error { message });
+    let _ = update_tx.send_if_current(PdfUpdate::Error { message });
 }
 
 pub async fn handle_load_editable(path: PathBuf, update_tx: &pdf_async_runtime::UpdateSender) {
@@ -54,7 +57,7 @@ pub async fn handle_load_editable(path: PathBuf, update_tx: &pdf_async_runtime::
     .await;
     match result {
         Ok(Ok(text)) => {
-            let _ = update_tx.send(PdfUpdate::TypesetEditableLoaded { path, text });
+            let _ = update_tx.send_if_current(PdfUpdate::TypesetEditableLoaded { path, text });
         }
         Ok(Err(error)) => send_error(
             update_tx,
@@ -69,12 +72,13 @@ pub async fn handle_generate_preview(
     config: TypesetConfig,
     update_tx: &pdf_async_runtime::UpdateSender,
 ) {
-    match tokio::task::spawn_blocking(move || pdf_typeset::typeset(&input, &config)).await {
-        Ok(Ok(pdf_bytes)) => {
-            let page_count = count_pdf_pages(&pdf_bytes);
-            let _ = update_tx.send(PdfUpdate::TypesetPreviewGenerated {
-                pdf_bytes,
-                page_count,
+    match tokio::task::spawn_blocking(move || pdf_typeset::typeset_with_pages(&input, &config))
+        .await
+    {
+        Ok(Ok(output)) => {
+            let _ = update_tx.send_if_current(PdfUpdate::TypesetPreviewGenerated {
+                pdf_bytes: output.pdf_bytes,
+                page_count: output.page_count,
             });
         }
         Ok(Err(e)) => send_error(update_tx, format!("Authoring failed: {e}")),
@@ -89,11 +93,11 @@ pub async fn handle_generate(
     update_tx: &pdf_async_runtime::UpdateSender,
 ) {
     match tokio::task::spawn_blocking(move || pdf_typeset::typeset(&input, &config)).await {
-        Ok(Ok(pdf_bytes)) => match tokio::fs::write(&output_path, &pdf_bytes).await {
+        Ok(Ok(pdf_bytes)) => match write_pdf_atomic(output_path.clone(), pdf_bytes).await {
             Ok(()) => {
                 let _ = update_tx.send(PdfUpdate::TypesetComplete { path: output_path });
             }
-            Err(e) => send_error(update_tx, format!("Failed to write PDF: {e}")),
+            Err(e) => send_error(update_tx, e),
         },
         Ok(Err(e)) => send_error(update_tx, format!("Authoring failed: {e}")),
         Err(e) => send_error(update_tx, format!("Authoring task panicked: {e}")),
@@ -123,7 +127,7 @@ pub async fn handle_import(
         {
             config.doc_title.clone_from(title);
         }
-        let pdf = pdf_typeset::compile_prepared(&doc, &config)
+        let pdf = pdf_typeset::compile_prepared_with_pages(&doc, &config)
             .map_err(|e| format!("Authoring failed: {e}"))?;
         // Read after conversion — figure upgrades are counted as they resolve.
         let asset_report = imported.asset_report();
@@ -139,11 +143,10 @@ pub async fn handle_import(
         ))
     });
     match task.await {
-        Ok(Ok((source, kind, payload, raw_assets, doc, conversion, pdf_bytes, asset_report))) => {
-            let page_count = count_pdf_pages(&pdf_bytes);
-            let _ = update_tx.send(PdfUpdate::TypesetImported {
-                pdf_bytes,
-                page_count,
+        Ok(Ok((source, kind, payload, raw_assets, doc, conversion, output, asset_report))) => {
+            let _ = update_tx.send_if_current(PdfUpdate::TypesetImported {
+                pdf_bytes: output.pdf_bytes,
+                page_count: output.page_count,
                 source,
                 payload: Arc::new(payload),
                 kind,
@@ -178,16 +181,15 @@ pub async fn handle_reconvert(
         let conversion = pdf_typeset::ConversionOptions::from_config(&config);
         let doc = convert(kind, &payload, &resolver, &conversion);
         let assembled = pdf_typeset::assemble_body(&doc.body, &doc.outline, &overrides);
-        let pdf = pdf_typeset::compile_body(&assembled, &doc.assets, &config)
+        let pdf = pdf_typeset::compile_body_with_pages(&assembled, &doc.assets, &config)
             .map_err(|e| format!("Authoring failed: {e}"))?;
         Ok((doc, conversion, pdf))
     });
     match task.await {
-        Ok(Ok((doc, conversion, pdf_bytes))) => {
-            let page_count = count_pdf_pages(&pdf_bytes);
-            let _ = update_tx.send(PdfUpdate::TypesetReconverted {
-                pdf_bytes,
-                page_count,
+        Ok(Ok((doc, conversion, output))) => {
+            let _ = update_tx.send_if_current(PdfUpdate::TypesetReconverted {
+                pdf_bytes: output.pdf_bytes,
+                page_count: output.page_count,
                 body: Arc::new(doc.body),
                 assets: Arc::new(doc.assets),
                 outline: Arc::new(doc.outline),
@@ -215,14 +217,13 @@ pub async fn handle_compile_imported(
 ) {
     let task = tokio::task::spawn_blocking(move || {
         let assembled = pdf_typeset::assemble_body(&body, &outline, &overrides);
-        pdf_typeset::compile_body(&assembled, &assets, &config)
+        pdf_typeset::compile_body_with_pages(&assembled, &assets, &config)
     });
     match task.await {
-        Ok(Ok(pdf_bytes)) => {
-            let page_count = count_pdf_pages(&pdf_bytes);
-            let _ = update_tx.send(PdfUpdate::TypesetPreviewGenerated {
-                pdf_bytes,
-                page_count,
+        Ok(Ok(output)) => {
+            let _ = update_tx.send_if_current(PdfUpdate::TypesetPreviewGenerated {
+                pdf_bytes: output.pdf_bytes,
+                page_count: output.page_count,
             });
         }
         Ok(Err(e)) => send_error(update_tx, format!("Authoring failed: {e}")),
@@ -238,11 +239,11 @@ async fn send_pdf_to_impose(pdf_bytes: Vec<u8>, update_tx: &pdf_async_runtime::U
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let path = std::env::temp_dir().join(format!("print-junk-typeset-{unique}.pdf"));
-    match tokio::fs::write(&path, &pdf_bytes).await {
+    match write_pdf_atomic(path.clone(), pdf_bytes).await {
         Ok(()) => {
             let _ = update_tx.send(PdfUpdate::TypesetReadyForImpose { path });
         }
-        Err(e) => send_error(update_tx, format!("Failed to write PDF: {e}")),
+        Err(e) => send_error(update_tx, e),
     }
 }
 
@@ -273,11 +274,11 @@ pub async fn handle_generate_imported(
         pdf_typeset::compile_body(&assembled, &assets, &config)
     });
     match task.await {
-        Ok(Ok(pdf_bytes)) => match tokio::fs::write(&output_path, &pdf_bytes).await {
+        Ok(Ok(pdf_bytes)) => match write_pdf_atomic(output_path.clone(), pdf_bytes).await {
             Ok(()) => {
                 let _ = update_tx.send(PdfUpdate::TypesetComplete { path: output_path });
             }
-            Err(e) => send_error(update_tx, format!("Failed to write PDF: {e}")),
+            Err(e) => send_error(update_tx, e),
         },
         Ok(Err(e)) => send_error(update_tx, format!("Authoring failed: {e}")),
         Err(e) => send_error(update_tx, format!("Authoring task panicked: {e}")),

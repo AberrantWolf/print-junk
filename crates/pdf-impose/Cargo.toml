@@ -17,14 +17,14 @@ pdf-units = { path = "../pdf-units", default-features = false }
 pdf-geometry = { path = "../pdf-geometry" }
 lopdf.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "rt"] }
+tokio = { workspace = true, features = ["rt"] }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 log.workspace = true
-image = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", optional = true }
+image = { workspace = true, optional = true }
+junk-libs-platen = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]

@@ -84,11 +84,11 @@ pub fn apply(ctx: &egui::Context) {
     v.hyperlink_color = PRESS_BLUE;
     v.warn_fg_color = BRASS;
     v.error_fg_color = VERMILION;
-    v.window_stroke = Stroke::new(1.0, HAIRLINE);
+    v.window_stroke = Stroke::new(1.0_f32, HAIRLINE);
 
     // Selection / "active pill" = registration ink.
     v.selection.bg_fill = VERMILION_INK;
-    v.selection.stroke = Stroke::new(1.0, PAPER);
+    v.selection.stroke = Stroke::new(1.0_f32, PAPER);
 
     // Crisp, lightly trimmed corners; drop egui's heavy default shadows.
     let radius = CornerRadius::same(3);
@@ -106,32 +106,32 @@ pub fn apply(ctx: &egui::Context) {
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = INK;
     w.noninteractive.weak_bg_fill = INK;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, HAIRLINE); // separators / rules
-    w.noninteractive.fg_stroke = Stroke::new(1.0, NEWSPRINT); // muted/weak labels
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE); // separators / rules
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, NEWSPRINT); // muted/weak labels
     w.noninteractive.corner_radius = radius;
 
     w.inactive.bg_fill = INK_WIDGET;
     w.inactive.weak_bg_fill = INK_WIDGET;
-    w.inactive.bg_stroke = Stroke::new(1.0, HAIRLINE);
-    w.inactive.fg_stroke = Stroke::new(1.0, PAPER);
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, PAPER);
     w.inactive.corner_radius = radius;
 
     w.hovered.bg_fill = BRASS_INK;
     w.hovered.weak_bg_fill = BRASS_INK;
-    w.hovered.bg_stroke = Stroke::new(1.0, BRASS);
-    w.hovered.fg_stroke = Stroke::new(1.0, PAPER);
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, BRASS);
+    w.hovered.fg_stroke = Stroke::new(1.0_f32, PAPER);
     w.hovered.corner_radius = radius;
 
     w.active.bg_fill = VERMILION_TINT;
     w.active.weak_bg_fill = VERMILION_TINT;
-    w.active.bg_stroke = Stroke::new(1.0, VERMILION);
-    w.active.fg_stroke = Stroke::new(1.0, PAPER);
+    w.active.bg_stroke = Stroke::new(1.0_f32, VERMILION);
+    w.active.fg_stroke = Stroke::new(1.0_f32, PAPER);
     w.active.corner_radius = radius;
 
     w.open.bg_fill = INK_WIDGET;
     w.open.weak_bg_fill = INK_WIDGET;
-    w.open.bg_stroke = Stroke::new(1.0, HAIRLINE);
-    w.open.fg_stroke = Stroke::new(1.0, PAPER);
+    w.open.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
+    w.open.fg_stroke = Stroke::new(1.0_f32, PAPER);
     w.open.corner_radius = radius;
 
     style.visuals = v;
