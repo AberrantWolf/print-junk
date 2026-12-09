@@ -2,7 +2,7 @@
 //! command queues and in-flight preview caches. Payloads share immutable storage.
 use pdf_flashcards::{ColumnRole, Duplex, MeasurementSystem};
 use pdf_typeset::{InputFormat, TypesetConfig};
-use pdf_units::PaperSize;
+use pdf_units::{DuplexCalibration, PaperSize};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
@@ -40,6 +40,7 @@ pub struct FlashcardSettings {
     pub front_font_size_pt: f32,
     pub back_font_size_pt: f32,
     pub duplex: Duplex,
+    pub duplex_calibration: DuplexCalibration,
 }
 impl Default for FlashcardSettings {
     fn default() -> Self {
@@ -64,6 +65,7 @@ impl Default for FlashcardSettings {
             front_font_size_pt: 12.0,
             back_font_size_pt: 12.0,
             duplex: Duplex::LongEdge,
+            duplex_calibration: DuplexCalibration::ZERO,
         }
     }
 }

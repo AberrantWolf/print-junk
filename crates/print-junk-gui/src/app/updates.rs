@@ -144,6 +144,17 @@ impl PrintJunkApp {
                     self.impose_state.preflight_issues.clone_from(&plan.issues);
                     self.impose_state.plan = Some(*plan);
                 }
+                PdfUpdate::CalibrationComplete {
+                    path,
+                    is_verification,
+                } => {
+                    let kind = if is_verification {
+                        "verification"
+                    } else {
+                        "calibration"
+                    };
+                    log::info!("Generated duplex {kind} sheet → {}", path.display());
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 PdfUpdate::TypesetEditableLoaded { path, text } => {
                     if self.typesetting_state.source_path.as_ref() == Some(&path) {

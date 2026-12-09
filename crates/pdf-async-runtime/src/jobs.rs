@@ -292,6 +292,7 @@ impl PdfCommand {
             Self::ImposeCalculateStats { revision, .. } => {
                 (D::Imposition, L::Analysis, Some(*revision))
             }
+            Self::CalibrationGenerate { .. } => (D::Project, L::Export, None),
             Self::ViewerLoad { .. } | Self::ViewerLoadBytes { .. } => {
                 (D::Viewer, L::ViewerLoad, None)
             }

@@ -1,4 +1,5 @@
 use crate::types::{FlashcardError, Result};
+use pdf_units::{DuplexCalibration, FlipAxis};
 
 /// How the printed sheet is flipped for two-sided printing, mirroring the
 /// terminology of OS print dialogs so the user can simply match their printer.
@@ -14,6 +15,17 @@ pub enum Duplex {
     ShortEdge,
     /// Single-sided: only the fronts are printed.
     OneSided,
+}
+
+impl Duplex {
+    /// Physical flip axis for two-sided modes, or `None` for one-sided printing.
+    pub const fn flip_axis(self) -> Option<FlipAxis> {
+        match self {
+            Self::LongEdge => Some(FlipAxis::LongEdge),
+            Self::ShortEdge => Some(FlipAxis::ShortEdge),
+            Self::OneSided => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -44,6 +56,9 @@ pub struct FlashcardOptions {
     /// compatibility with layouts/decks saved before this field existed.
     #[serde(default)]
     pub duplex: Duplex,
+    /// Back-face registration offset for compensating duplex printer feed shift.
+    #[serde(default)]
+    pub duplex_calibration: DuplexCalibration,
 }
 
 /// The historical single flashcard font size (pt), now the default for each side.
@@ -69,6 +84,7 @@ impl Default for FlashcardOptions {
             front_font_size_pt: default_font_size_pt(),
             back_font_size_pt: default_font_size_pt(),
             duplex: Duplex::LongEdge,
+            duplex_calibration: DuplexCalibration::ZERO,
         }
     }
 }
@@ -100,6 +116,11 @@ impl FlashcardOptions {
         if self.page_width_mm <= 0.0 || self.page_height_mm <= 0.0 {
             return Err(FlashcardError::Pdf(
                 "page dimensions must be positive".into(),
+            ));
+        }
+        if !self.duplex_calibration.is_finite() {
+            return Err(FlashcardError::Pdf(
+                "duplex calibration offsets must be finite".into(),
             ));
         }
         Ok(())

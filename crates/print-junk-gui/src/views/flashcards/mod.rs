@@ -83,6 +83,8 @@ pub struct FlashcardState {
 
     // Two-sided printing / flip mode.
     pub duplex: Duplex,
+    // Back-face duplex registration offset.
+    pub duplex_calibration: pdf_units::DuplexCalibration,
 
     // Loaded flashcards (re-loaded from `csv_path`; not persisted).
     #[serde(skip)]
@@ -126,6 +128,7 @@ impl Default for FlashcardState {
             front_font_size_pt: 12.0,
             back_font_size_pt: 12.0,
             duplex: Duplex::LongEdge,
+            duplex_calibration: pdf_units::DuplexCalibration::ZERO,
             cards: Vec::new(),
             load_warnings: Vec::new(),
             preview_viewer: None,
@@ -174,6 +177,7 @@ impl FlashcardState {
             front_font_size_pt: self.front_font_size_pt,
             back_font_size_pt: self.back_font_size_pt,
             duplex: self.duplex,
+            duplex_calibration: self.duplex_calibration,
         }
     }
 
@@ -196,6 +200,7 @@ impl FlashcardState {
         self.front_font_size_pt = options.front_font_size_pt;
         self.back_font_size_pt = options.back_font_size_pt;
         self.duplex = options.duplex;
+        self.duplex_calibration = options.duplex_calibration;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -350,7 +355,7 @@ pub fn show_flashcards(
                         "Match the printer's duplex flip and back-side ordering.",
                     ),
                     |ui| {
-                        show_duplex_section(ui, state);
+                        show_duplex_section(ui, state, command_tx);
                     },
                 );
                 options_section(
@@ -669,7 +674,11 @@ fn show_font_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
     }
 }
 
-fn show_duplex_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
+fn show_duplex_section(
+    ui: &mut egui::Ui,
+    state: &mut FlashcardState,
+    command_tx: &pdf_async_runtime::CommandSender,
+) {
     let mut changed = false;
     ui.horizontal(|ui| {
         changed |= ui
@@ -692,6 +701,22 @@ fn show_duplex_section(ui: &mut egui::Ui, state: &mut FlashcardState) {
         Duplex::OneSided => "Only the fronts are printed.",
     };
     ui.label(egui::RichText::new(hint).small().weak());
+
+    let (w, h) = state.paper_size.dimensions_mm();
+    let sheet = pdf_units::Size::from_mm(f64::from(w), f64::from(h));
+    let flip_axis = state
+        .duplex
+        .flip_axis()
+        .unwrap_or(pdf_units::FlipAxis::LongEdge);
+    changed |= crate::ui_components::duplex_calibration_controls(
+        ui,
+        "fc_duplex_calibration",
+        state.duplex != Duplex::OneSided,
+        &mut state.duplex_calibration,
+        sheet,
+        flip_axis,
+        command_tx,
+    );
 
     if changed {
         state.needs_regeneration = true;

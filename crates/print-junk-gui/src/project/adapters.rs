@@ -26,6 +26,7 @@ pub(super) fn flashcard_settings(
         front_font_size_pt: state.front_font_size_pt,
         back_font_size_pt: state.back_font_size_pt,
         duplex: state.duplex,
+        duplex_calibration: state.duplex_calibration,
         sizing_mode: match state.sizing_mode {
             SizingMode::Grid => pj_project::SizingMode::Grid,
             SizingMode::CardSize => pj_project::SizingMode::CardSize,
@@ -58,6 +59,7 @@ impl From<FlashcardSettings> for FlashcardState {
             front_font_size_pt: settings.front_font_size_pt,
             back_font_size_pt: settings.back_font_size_pt,
             duplex: settings.duplex,
+            duplex_calibration: settings.duplex_calibration,
             sizing_mode: match settings.sizing_mode {
                 pj_project::SizingMode::Grid => SizingMode::Grid,
                 pj_project::SizingMode::CardSize => SizingMode::CardSize,

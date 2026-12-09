@@ -8,6 +8,7 @@ workspace = true
 
 [dependencies]
 pj-storage = { path = "../pj-storage" }
+pdf-calibration = { path = "../pdf-calibration" }
 pdf-flashcards = { path = "../pdf-flashcards" }
 pdf-impose = { path = "../pdf-impose", features = ["raster-bleed"] }
 pdf-async-runtime = { path = "../pdf-async-runtime" }

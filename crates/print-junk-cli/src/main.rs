@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use pdf_calibration::{CalibrationOptions, save_calibration_pdf};
 use pdf_impose::{
     BindingType, BleedOptions, BleedRepair, CreepDirection, CreepOptions, FinishSizeBasis,
     FlipAxis, ImpositionJobOptions, MarkOffset, OutputPlan, PageAlignment, PageArrangement,
@@ -7,7 +8,7 @@ use pdf_impose::{
     RasterResolution, Rotation, ScalingPolicy, analyze_imposition, load_multiple_pdfs,
     render_imposition,
 };
-use pdf_units::{Insets, Length, Orientation, PaperSize, Size};
+use pdf_units::{DuplexCalibration, Insets, Length, Orientation, PaperSize, Size};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -34,7 +35,20 @@ enum Commands {
         card_width_in: f32,
         #[arg(long, default_value_t = 3.5)]
         card_height_in: f32,
+        #[arg(long, default_value = "long-edge", value_enum)]
+        duplex: DuplexArg,
+        /// Back-face horizontal calibration offset in mm (+right / -left).
+        #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+        back_offset_x_mm: f64,
+        /// Back-face vertical calibration offset in mm (+up / -down).
+        #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+        back_offset_y_mm: f64,
+        /// Back-face skew rotation in degrees (+CCW / -CW about sheet centre).
+        #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+        back_rotation_deg: f64,
     },
+    /// Generate a two-page duplex alignment calibration or verification sheet.
+    Calibrate(CalibrateArgs),
     Import {
         source: String,
         #[arg(short, long)]
@@ -45,6 +59,33 @@ enum Commands {
         margin_mm: Option<f32>,
     },
     Impose(Box<ImposeArgs>),
+}
+
+#[derive(Args)]
+struct CalibrateArgs {
+    #[arg(short, long)]
+    output: PathBuf,
+    #[arg(long, default_value = "a4", value_enum)]
+    paper: PaperArg,
+    /// Custom sheet width in mm (requires --height-mm).
+    #[arg(long, value_parser = positive_f64, requires = "height_mm")]
+    width_mm: Option<f64>,
+    /// Custom sheet height in mm (requires --width-mm).
+    #[arg(long, value_parser = positive_f64, requires = "width_mm")]
+    height_mm: Option<f64>,
+    #[arg(long, default_value = "portrait", value_enum)]
+    orientation: SheetOrientationArg,
+    #[arg(long, default_value = "long-edge", value_enum)]
+    duplex_flip: FlipArg,
+    /// Applied back-face X offset in mm (non-zero generates a verification sheet).
+    #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+    back_offset_x_mm: f64,
+    /// Applied back-face Y offset in mm (non-zero generates a verification sheet).
+    #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+    back_offset_y_mm: f64,
+    /// Applied back-face skew rotation in degrees (+CCW / -CW; non-zero generates a verification sheet).
+    #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+    back_rotation_deg: f64,
 }
 
 #[derive(Args)]
@@ -108,6 +149,15 @@ struct ImposeArgs {
     output_plan: OutputArg,
     #[arg(long, default_value = "long-edge", value_enum)]
     duplex_flip: FlipArg,
+    /// Back-face horizontal calibration offset in mm (+right / -left).
+    #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+    back_offset_x_mm: f64,
+    /// Back-face vertical calibration offset in mm (+up / -down).
+    #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+    back_offset_y_mm: f64,
+    /// Back-face skew rotation in degrees (+CCW / -CW about sheet centre).
+    #[arg(long, default_value_t = 0.0, value_parser = finite_f64, allow_hyphen_values = true)]
+    back_rotation_deg: f64,
     #[arg(long, default_value = "none", value_enum)]
     source_rotation: RotationArg,
     #[arg(long)]
@@ -200,6 +250,17 @@ enum OrientationArg {
     Landscape,
 }
 #[derive(Clone, Copy, ValueEnum)]
+enum SheetOrientationArg {
+    Portrait,
+    Landscape,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum DuplexArg {
+    LongEdge,
+    ShortEdge,
+    OneSided,
+}
+#[derive(Clone, Copy, ValueEnum)]
 enum FinishBoxArg {
     TrimBox,
     CropBox,
@@ -279,6 +340,10 @@ async fn main() -> Result<()> {
             columns,
             card_width_in,
             card_height_in,
+            duplex,
+            back_offset_x_mm,
+            back_offset_y_mm,
+            back_rotation_deg,
         } => {
             let (table, warnings) = pdf_flashcards::load_table_from_csv(&input, true).await?;
             for warning in warnings {
@@ -293,6 +358,12 @@ async fn main() -> Result<()> {
                 columns,
                 card_width_mm: card_width_in * 25.4,
                 card_height_mm: card_height_in * 25.4,
+                duplex: duplex.into(),
+                duplex_calibration: DuplexCalibration::from_mm_and_deg(
+                    back_offset_x_mm,
+                    back_offset_y_mm,
+                    back_rotation_deg,
+                ),
                 ..Default::default()
             };
             options.validate()?;
@@ -303,6 +374,7 @@ async fn main() -> Result<()> {
                 output.display()
             );
         }
+        Commands::Calibrate(args) => run_calibrate(&args)?,
         Commands::Import {
             source,
             output,
@@ -419,6 +491,11 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
         },
         output: a.output_plan.into(),
         duplex_flip: a.duplex_flip.into(),
+        duplex_calibration: DuplexCalibration::from_mm_and_deg(
+            a.back_offset_x_mm,
+            a.back_offset_y_mm,
+            a.back_rotation_deg,
+        ),
         binding: a.binding.into(),
         arrangement: a.arrangement.into(),
         signatures: pdf_impose::SignatureOptions {
@@ -502,6 +579,48 @@ async fn run_impose(a: ImposeArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_calibrate(args: &CalibrateArgs) -> Result<()> {
+    let sheet = if let (Some(w), Some(h)) = (args.width_mm, args.height_mm) {
+        Size::from_mm(w, h)
+    } else {
+        let paper: PaperSize = args.paper.into();
+        let orientation = match args.orientation {
+            SheetOrientationArg::Portrait => Orientation::Portrait,
+            SheetOrientationArg::Landscape => Orientation::Landscape,
+        };
+        let (w, h) = paper.dimensions_with_orientation(orientation);
+        Size::from_mm(f64::from(w), f64::from(h))
+    };
+    let calibration = DuplexCalibration::from_mm_and_deg(
+        args.back_offset_x_mm,
+        args.back_offset_y_mm,
+        args.back_rotation_deg,
+    );
+    let options = CalibrationOptions::new(sheet, args.duplex_flip.into()).with_calibration(calibration);
+    save_calibration_pdf(&options, &args.output)?;
+    let kind = if calibration.is_zero() {
+        "calibration"
+    } else {
+        "verification"
+    };
+    println!(
+        "Generated duplex {kind} sheet ({:.1} × {:.1} mm, {}) → {}",
+        sheet.width.mm(),
+        sheet.height.mm(),
+        options.flip_axis.label(),
+        args.output.display()
+    );
+    Ok(())
+}
+
+fn finite_f64(s: &str) -> std::result::Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err("value must be finite".into())
+    }
+}
 fn non_negative_f64(s: &str) -> std::result::Result<f64, String> {
     let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
     if v.is_finite() && v >= 0.0 {
@@ -613,6 +732,15 @@ impl From<OutputArg> for OutputPlan {
             OutputArg::DuplexInterleaved => Self::DuplexInterleaved,
             OutputArg::SeparateFrontBack => Self::SeparateFrontBack,
             OutputArg::Simplex => Self::Simplex,
+        }
+    }
+}
+impl From<DuplexArg> for pdf_flashcards::Duplex {
+    fn from(v: DuplexArg) -> Self {
+        match v {
+            DuplexArg::LongEdge => Self::LongEdge,
+            DuplexArg::ShortEdge => Self::ShortEdge,
+            DuplexArg::OneSided => Self::OneSided,
         }
     }
 }

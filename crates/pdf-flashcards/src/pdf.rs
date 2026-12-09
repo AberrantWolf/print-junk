@@ -490,8 +490,18 @@ fn generate_flashcard_pdf_bytes(
         page_refs.push(Object::Reference(front_page_id));
 
         if double_sided {
+            let back_stream = if layout.back_page_transform == pdf_units::AffineTransform::IDENTITY
+            {
+                back_ops
+            } else {
+                let tx = layout.back_page_transform;
+                format!(
+                    "q {:.6} {:.6} {:.6} {:.6} {:.4} {:.4} cm\n{back_ops}Q\n",
+                    tx.a, tx.b, tx.c, tx.d, tx.e, tx.f
+                )
+            };
             let back_content_id =
-                doc.add_object(Stream::new(Dictionary::new(), back_ops.into_bytes()));
+                doc.add_object(Stream::new(Dictionary::new(), back_stream.into_bytes()));
             let back_page_id = add_page(
                 &mut doc,
                 pages_tree_id,

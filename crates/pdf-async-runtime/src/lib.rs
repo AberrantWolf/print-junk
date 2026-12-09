@@ -3,6 +3,7 @@ mod jobs;
 pub use jobs::*;
 
 // Re-export types from library crates
+pub use pdf_calibration::CalibrationOptions;
 pub use pdf_flashcards::{ColumnRole, CsvTable, Flashcard, FlashcardOptions, FlashcardWarning};
 #[cfg(not(target_arch = "wasm32"))]
 pub use pdf_import::{ArchiveStatus, AssetReport};
@@ -101,6 +102,11 @@ pub enum PdfCommand {
     ImposeCalculateStats {
         options: ImpositionJobOptions,
         revision: u64,
+    },
+    /// Generate a two-page duplex alignment calibration or verification sheet.
+    CalibrationGenerate {
+        options: CalibrationOptions,
+        output_path: PathBuf,
     },
     ViewerLoad {
         path: PathBuf,
@@ -240,6 +246,10 @@ pub enum PdfUpdate {
     },
     ImposePlanAnalyzed {
         plan: Box<ImpositionPlan>,
+    },
+    CalibrationComplete {
+        path: PathBuf,
+        is_verification: bool,
     },
     Error {
         message: String,

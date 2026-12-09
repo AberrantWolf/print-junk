@@ -47,6 +47,7 @@ impl FlashcardLayout {
             front_font_size_pt: 12.0,
             back_font_size_pt: 12.0,
             duplex: Duplex::default(), // Does not affect grid sizing.
+            duplex_calibration: pdf_units::DuplexCalibration::ZERO,
         }
     }
 }

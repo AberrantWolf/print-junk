@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 pj-storage = { path = "../pj-storage" }
+pdf-calibration = { path = "../pdf-calibration" }
 pdf-flashcards = { path = "../pdf-flashcards" }
 pdf-impose = { path = "../pdf-impose", features = ["raster-bleed"] }
 pdf-units = { path = "../pdf-units" }

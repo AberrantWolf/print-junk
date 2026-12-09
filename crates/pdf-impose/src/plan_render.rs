@@ -119,6 +119,10 @@ pub fn render_imposition(
             let planned = &plan.printer_pages[*page_index];
             let mut xobjects = Dictionary::new();
             let mut content = String::new();
+            let has_page_transform = planned.page_transform != AffineTransform::IDENTITY;
+            if has_page_transform {
+                let _ = writeln!(content, "q {} cm", matrix(planned.page_transform));
+            }
             for (index, placement) in planned.placements.iter().enumerate() {
                 render_control.check()?;
                 let Some(source_index) = placement.source_page else {
@@ -212,6 +216,9 @@ pub fn render_imposition(
                 content.push_str(&placement_commands(&name, placement));
             }
             content.push_str(&mark_commands(planned, &plan.options.marks));
+            if has_page_transform {
+                content.push_str("Q\n");
+            }
             let page_id = add_page(
                 &mut doc,
                 pages_id,
@@ -474,6 +481,7 @@ mod tests {
             fold_lines: Vec::new(),
             trim_lines: Vec::new(),
             bleed_lines: Vec::new(),
+            page_transform: AffineTransform::IDENTITY,
         };
         let marks = ProductionMarks {
             trim: true,
@@ -509,6 +517,7 @@ mod tests {
             signature: Some(0),
             marks: Vec::new(),
             face: crate::SheetFace::Front,
+            page_transform: AffineTransform::IDENTITY,
             placements: vec![
                 placement(
                     Rect::from_points(10.0, 10.0, 110.0, 210.0),

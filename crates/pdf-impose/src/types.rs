@@ -96,13 +96,7 @@ impl Rotation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum FlipAxis {
-    #[default]
-    LongEdge,
-    ShortEdge,
-}
+pub use pdf_units::{DuplexCalibration, FlipAxis};
 
 /// Whether the press sheet should be oriented to match the imposed page grid
 /// or retain the orientation explicitly selected by the operator.

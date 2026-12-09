@@ -57,7 +57,7 @@ pub fn show_impose(
                         "Sheet and duplex output",
                         "Match the press sheet, printer feed, and duplex flip direction.",
                     ), |ui| {
-                        changed |= sheet_output(ui, state);
+                        changed |= sheet_output(ui, state, tx);
                     });
                     options_section(ui, SectionSpec::core(
                         "impose_binding",
@@ -556,7 +556,17 @@ fn bleed_spacing(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
     changed
 }
 
-fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
+fn sheet_output(
+    ui: &mut egui::Ui,
+    state: &mut ImposeState,
+    tx: &pdf_async_runtime::CommandSender,
+) -> bool {
+    let resolved_sheet = state
+        .plan
+        .as_ref()
+        .map_or(state.options.production.press_sheet, |plan| {
+            plan.options.press_sheet
+        });
     let p = &mut state.options.production;
     let mut changed = press_sheet_controls(
         ui,
@@ -652,6 +662,15 @@ fn sheet_output(ui: &mut egui::Ui, state: &mut ImposeState) -> bool {
             "Must match the duplex setting in the printer dialog. The back form is registered ",
             "to this physical flip axis and the resolved press-sheet orientation."
         ));
+    changed |= crate::ui_components::duplex_calibration_controls(
+        ui,
+        "impose_duplex_calibration",
+        p.output != OutputPlan::Simplex,
+        &mut p.duplex_calibration,
+        resolved_sheet,
+        p.duplex_flip,
+        tx,
+    );
     egui::ComboBox::from_label("Rotate source pages")
         .selected_text(match p.source_rotation {
             Rotation::None => "None",

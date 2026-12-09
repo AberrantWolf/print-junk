@@ -71,6 +71,7 @@ impl LegacyProductionV2 {
             press_margins_need_review: matches!(self.press_margins, PressMargins::Manual(_)),
             output: self.output,
             duplex_flip: self.duplex_flip,
+            duplex_calibration: crate::DuplexCalibration::ZERO,
             binding: self.binding,
             arrangement: self.arrangement,
             signatures,

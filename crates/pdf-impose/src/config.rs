@@ -1,6 +1,6 @@
 use crate::{
-    BindingType, FlipAxis, ImposeError, PageArrangement, PressSheetOrientationMode, Result,
-    Rotation, SignatureOptions,
+    BindingType, DuplexCalibration, FlipAxis, ImposeError, PageArrangement,
+    PressSheetOrientationMode, Result, Rotation, SignatureOptions,
 };
 use pdf_units::{Insets, Length, Size};
 
@@ -242,6 +242,8 @@ pub struct ProductionOptions {
     pub press_margins: PressMargins,
     pub output: OutputPlan,
     pub duplex_flip: FlipAxis,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub duplex_calibration: DuplexCalibration,
     pub binding: BindingType,
     pub arrangement: PageArrangement,
     pub signatures: SignatureOptions,
@@ -264,6 +266,7 @@ impl Default for ProductionOptions {
             press_margins: PressMargins::Automatic,
             output: OutputPlan::DuplexInterleaved,
             duplex_flip: FlipAxis::LongEdge,
+            duplex_calibration: DuplexCalibration::ZERO,
             binding: BindingType::SaddleStitch,
             arrangement: PageArrangement::Folio,
             signatures: SignatureOptions::default(),
@@ -375,6 +378,11 @@ pub(crate) fn validate_options(o: &ProductionOptions) -> Result<()> {
     if !creep_is_valid {
         return Err(ImposeError::Config(
             "creep and caliper values must be finite and non-negative".into(),
+        ));
+    }
+    if !o.duplex_calibration.is_finite() {
+        return Err(ImposeError::Config(
+            "duplex calibration offsets must be finite".into(),
         ));
     }
     if !(72..=2400).contains(&o.bleed.raster_resolution.0) {

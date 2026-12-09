@@ -1,6 +1,7 @@
 //! Single source of truth for flashcard grid geometry and duplex mirroring.
 
 use crate::{Duplex, FlashcardOptions, FlashcardWarning};
+use pdf_units::{AffineTransform, Size};
 
 const FIT_TOLERANCE_MM: f32 = 0.01;
 
@@ -21,6 +22,7 @@ pub struct FlashcardLayoutPlan {
     pub leftover_slots: usize,
     pub double_sided: bool,
     pub grid_size_mm: (f32, f32),
+    pub back_page_transform: AffineTransform,
     pub warnings: Vec<FlashcardWarning>,
 }
 
@@ -71,6 +73,15 @@ impl FlashcardOptions {
         } else {
             (cards_per_sheet - 1) - (card_count - 1) % cards_per_sheet
         };
+        let back_page_transform = if double_sided {
+            let sheet = Size::from_mm(
+                f64::from(self.page_width_mm),
+                f64::from(self.page_height_mm),
+            );
+            self.duplex_calibration.back_page_transform(sheet)
+        } else {
+            AffineTransform::IDENTITY
+        };
         FlashcardLayoutPlan {
             cells,
             cards_per_sheet,
@@ -79,6 +90,7 @@ impl FlashcardOptions {
             leftover_slots,
             double_sided,
             grid_size_mm: (grid_width, grid_height),
+            back_page_transform,
             warnings,
         }
     }
@@ -97,6 +109,25 @@ mod tests {
         assert!(
             (cell.front_origin_mm.0 + back.0 + options.card_width_mm - options.page_width_mm).abs()
                 < 0.001
+        );
+    }
+
+    #[test]
+    fn duplex_calibration_builds_back_page_transform_only() {
+        let cal_opts = FlashcardOptions {
+            duplex_calibration: pdf_units::DuplexCalibration::from_mm_and_deg(1.5, -2.0, -0.4),
+            ..FlashcardOptions::default()
+        };
+        let plan = cal_opts.plan_layout(1);
+        assert_ne!(plan.back_page_transform, AffineTransform::IDENTITY);
+
+        let one_sided = FlashcardOptions {
+            duplex: Duplex::OneSided,
+            ..cal_opts
+        };
+        assert_eq!(
+            one_sided.plan_layout(1).back_page_transform,
+            AffineTransform::IDENTITY
         );
     }
 }

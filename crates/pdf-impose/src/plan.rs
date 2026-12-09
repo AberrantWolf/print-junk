@@ -7,8 +7,7 @@ use crate::config::{
 use crate::preflight::{PreflightIssue, PreflightLocation, PreflightSeverity, block, check_bleed};
 use crate::statistics::plan_statistics;
 use crate::{
-    BindingType, FlipAxis, PageArrangement, PlannedSignature, PressSheetOrientationMode, Result,
-    Rotation, allocate_signatures,
+    BindingType, PageArrangement, PlannedSignature, PressSheetOrientationMode, Result, Rotation, allocate_signatures,
 };
 use crate::{PlanStatistics, PlannedSourcePage};
 use pdf_geometry::PdfSourceSnapshot;
@@ -70,6 +69,9 @@ pub struct PlannedPrinterPage {
     pub trim_lines: Vec<(Point, Point)>,
     pub bleed_lines: Vec<(Point, Point)>,
     pub marks: Vec<crate::MarkLine>,
+    /// Rigid page-level calibration transform (identity on front faces;
+    /// back-face rotation about sheet centre + offset on calibrated backs).
+    pub page_transform: AffineTransform,
 }
 #[derive(Debug, Clone)]
 pub struct PlannedPhysicalSheet {
@@ -481,7 +483,7 @@ fn plan_sheets(
             None
         } else {
             let n = pages.len();
-            pages.push(make_face(
+            let mut back_page = make_face(
                 sheet,
                 SheetFace::Back,
                 &b,
@@ -494,7 +496,37 @@ fn plan_sheets(
                 o,
                 sources,
                 signature,
-            ));
+            );
+            back_page.page_transform = o.duplex_calibration.back_page_transform(o.press_sheet);
+            if sheet == 0 && !o.duplex_calibration.is_zero() {
+                let sheet_rect = Rect::from_origin_size(Point::default(), o.press_sheet);
+                let tx = back_page.page_transform;
+                let out_of_bounds = back_page
+                    .placements
+                    .iter()
+                    .map(|p| tx.transform_rect(p.clip_rect))
+                    .chain(
+                        back_page
+                            .marks
+                            .iter()
+                            .map(|m| tx.transform_rect(m.bounds(o.marks.weight))),
+                    )
+                    .any(|rect| !sheet_rect.contains(rect));
+                if out_of_bounds {
+                    issues.push(PreflightIssue {
+                        locations: Vec::new(),
+                        severity: PreflightSeverity::Warning,
+                        page: None,
+                        message: format!(
+                            "back-side duplex calibration ({:+.2}, {:+.2} mm, {:+.2}°) shifts back-face content or marks outside the press sheet",
+                            o.duplex_calibration.back_offset_x.mm(),
+                            o.duplex_calibration.back_offset_y.mm(),
+                            o.duplex_calibration.back_rotation_deg,
+                        ),
+                    });
+                }
+            }
+            pages.push(back_page);
             Some(n)
         };
         sheets.push(PlannedPhysicalSheet {
@@ -586,11 +618,7 @@ fn duplex_partner_slot(
 ) -> usize {
     let row = slot / cols;
     let col = slot % cols;
-    let long_edge_is_vertical = options.press_sheet.height >= options.press_sheet.width;
-    let mirror_columns = match options.duplex_flip {
-        FlipAxis::LongEdge => long_edge_is_vertical,
-        FlipAxis::ShortEdge => !long_edge_is_vertical,
-    };
+    let mirror_columns = options.duplex_flip.mirrors_horizontally(options.press_sheet);
     if mirror_columns {
         row * cols + (cols - 1 - col)
     } else {
@@ -750,6 +778,7 @@ fn make_face(
         trim_lines: trims,
         bleed_lines: bleeds,
         marks: Vec::new(),
+        page_transform: AffineTransform::IDENTITY,
     };
     page.marks = crate::marks::plan_marks(&page, &o.marks);
     page
@@ -1019,10 +1048,7 @@ fn reserve(o: &ProductionOptions, finish: Size, gap: Length) -> Insets {
     // The same physical patch must be printable from both faces. Intersect
     // the printable area with its reflection about the selected duplex axis.
     if o.output != OutputPlan::Simplex {
-        let columns = match o.duplex_flip {
-            FlipAxis::LongEdge => o.press_sheet.height >= o.press_sheet.width,
-            FlipAxis::ShortEdge => o.press_sheet.height < o.press_sheet.width,
-        };
+        let columns = o.duplex_flip.mirrors_horizontally(o.press_sheet);
         if columns {
             let clearance = if margins.left > margins.right {
                 margins.left
@@ -1079,6 +1105,7 @@ fn plan_outputs(k: OutputPlan, p: &[PlannedPrinterPage]) -> Vec<PlannedOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FlipAxis;
     use crate::{FinishSizeBasis, ImposeError, SignatureOptions};
     use crate::{ImpositionJobOptions, group_preflight_issues, summarize_pages};
     use lopdf::{Document, Object, dictionary};
@@ -1933,5 +1960,25 @@ mod tests {
             analyze_imposition(&[doc(true, 10.0)], &options),
             Err(ImposeError::Config(_))
         ));
+    }
+
+    #[test]
+    fn duplex_calibration_transforms_back_face_only() {
+        let calibrated_options = ProductionOptions {
+            duplex_calibration: crate::DuplexCalibration::from_mm_and_deg(2.0, -1.5, -0.5),
+            ..ProductionOptions::default()
+        };
+        let source = doc(true, 10.0);
+        let plan = analyze_imposition(std::slice::from_ref(&source), &calibrated_options).unwrap();
+
+        // Front face stays identity.
+        assert_eq!(plan.printer_pages[0].page_transform, AffineTransform::IDENTITY);
+
+        // Back face carries the rigid rotation + offset transform.
+        let expected = calibrated_options
+            .duplex_calibration
+            .back_page_transform(plan.options.press_sheet);
+        assert_eq!(plan.printer_pages[1].page_transform, expected);
+        assert_ne!(plan.printer_pages[1].page_transform, AffineTransform::IDENTITY);
     }
 }

@@ -5,6 +5,7 @@ members = [
     "crates/pj-storage",
     "crates/pj-project",
     "crates/pdf-async-runtime",
+    "crates/pdf-calibration",
     "crates/pdf-flashcards",
     "crates/pdf-geometry",
     "crates/pdf-impose",

@@ -291,3 +291,146 @@ impl<'a> FileListEditor<'a> {
         self.changed
     }
 }
+
+/// Shared duplex back-side alignment calibration controls plus a button to
+/// generate a two-page calibration (or verification) PDF for the current sheet
+/// size and flip edge.
+pub fn duplex_calibration_controls(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    enabled: bool,
+    calibration: &mut pdf_units::DuplexCalibration,
+    sheet: pdf_units::Size,
+    flip_axis: pdf_units::FlipAxis,
+    command_tx: &pdf_async_runtime::CommandSender,
+) -> bool {
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut x_mm = calibration.back_offset_x.mm();
+                let mut y_mm = calibration.back_offset_y.mm();
+                let mut rot_deg = calibration.back_rotation_deg;
+                let x_resp = ui
+                    .add(
+                        egui::DragValue::new(&mut x_mm)
+                            .prefix("Back X ")
+                            .suffix(" mm")
+                            .speed(0.1)
+                            .fixed_decimals(2)
+                            .range(-25.0..=25.0),
+                    )
+                    .on_hover_text(
+                        "Horizontal back-face shift (+right / -left) read from the back of a calibration sheet.",
+                    );
+                let y_resp = ui
+                    .add(
+                        egui::DragValue::new(&mut y_mm)
+                            .prefix("Back Y ")
+                            .suffix(" mm")
+                            .speed(0.1)
+                            .fixed_decimals(2)
+                            .range(-25.0..=25.0),
+                    )
+                    .on_hover_text(
+                        "Vertical back-face shift (+up / -down) read from the back of a calibration sheet.",
+                    );
+                let rot_resp = ui
+                    .add(
+                        egui::DragValue::new(&mut rot_deg)
+                            .prefix("Skew ")
+                            .suffix("°")
+                            .speed(0.02)
+                            .fixed_decimals(2)
+                            .range(-5.0..=5.0),
+                    )
+                    .on_hover_text(
+                        "Back-face rotation about the sheet centre (+counter-clockwise / -clockwise) to compensate repeatable paper feed skew.",
+                    );
+                if x_resp.changed() || y_resp.changed() || rot_resp.changed() {
+                    *calibration =
+                        pdf_units::DuplexCalibration::from_mm_and_deg(x_mm, y_mm, rot_deg);
+                    changed = true;
+                }
+                if !calibration.is_zero() && ui.small_button("Reset").clicked() {
+                    *calibration = pdf_units::DuplexCalibration::ZERO;
+                    changed = true;
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Read (X, Y) from the BACK of a printed calibration sheet and enter those exact values.",
+                )
+                .small()
+                .weak(),
+            );
+            let options = pdf_calibration::CalibrationOptions::new(sheet, flip_axis)
+                .with_calibration(*calibration);
+            let span_mm = options.corner_vertical_span_mm();
+            ui.collapsing("Calculate skew from top/bottom corner X", |ui| {
+                let top_id = ui.make_persistent_id((id_salt, "skew_top_x"));
+                let bot_id = ui.make_persistent_id((id_salt, "skew_bot_x"));
+                let mut top_x: f64 = ui.ctx().data_mut(|d| d.get_temp(top_id).unwrap_or(0.0));
+                let mut bot_x: f64 = ui.ctx().data_mut(|d| d.get_temp(bot_id).unwrap_or(0.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut top_x)
+                            .prefix("Top X ")
+                            .suffix(" mm")
+                            .speed(0.1)
+                            .fixed_decimals(2)
+                            .range(-15.0..=15.0),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut bot_x)
+                            .prefix("Bottom X ")
+                            .suffix(" mm")
+                            .speed(0.1)
+                            .fixed_decimals(2)
+                            .range(-15.0..=15.0),
+                    );
+                    let computed = pdf_units::DuplexCalibration::rotation_deg_from_vertical_drift(
+                        top_x, bot_x, span_mm,
+                    );
+                    if ui
+                        .small_button(format!("Apply ({computed:+.2}°)"))
+                        .on_hover_text(format!(
+                            "Computed over this sheet's {span_mm:.1} mm vertical corner span."
+                        ))
+                        .clicked()
+                    {
+                        calibration.back_rotation_deg = computed;
+                        changed = true;
+                    }
+                });
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(top_id, top_x);
+                    d.insert_temp(bot_id, bot_x);
+                });
+            });
+            let button_label = if calibration.is_zero() {
+                "Generate calibration sheet…"
+            } else {
+                "Generate verification sheet…"
+            };
+            let button_tip = if calibration.is_zero() {
+                "Save a 2-page calibration PDF sized to this sheet and flip edge. Print at 100% (Actual Size) to measure duplex shift."
+            } else {
+                "Save a 2-page verification PDF with the current X/Y offset applied. When printed at 100%, the front crosshair should land on (0, 0)."
+            };
+            if ui.button(button_label).on_hover_text(button_tip).clicked()
+                && let Some(output_path) = rfd::FileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(options.default_filename())
+                    .save_file()
+            {
+                let _ = command_tx.send(pdf_async_runtime::PdfCommand::CalibrationGenerate {
+                    options,
+                    output_path,
+                });
+            }
+        });
+    });
+    changed
+}

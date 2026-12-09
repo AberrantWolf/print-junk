@@ -305,6 +305,25 @@ async fn process_command(
             )
             .await;
         }
+        PdfCommand::CalibrationGenerate {
+            options,
+            output_path,
+        } => {
+            let is_verification = !options.calibration.is_zero();
+            match pdf_calibration::save_calibration_pdf(&options, &output_path) {
+                Ok(()) => {
+                    let _ = update_tx.send(PdfUpdate::CalibrationComplete {
+                        path: output_path,
+                        is_verification,
+                    });
+                }
+                Err(error) => {
+                    let _ = update_tx.send(PdfUpdate::Error {
+                        message: format!("Calibration sheet failed: {error}"),
+                    });
+                }
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         PdfCommand::TypesetSendImportedToImpose {
             body,

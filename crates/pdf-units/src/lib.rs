@@ -250,6 +250,11 @@ impl AffineTransform {
     pub fn scale(x: f64, y: f64) -> Self {
         Self::new(x, 0.0, 0.0, y, 0.0, 0.0)
     }
+    /// Counter-clockwise rotation in PDF's bottom-left, y-up coordinate system.
+    pub fn rotate_ccw(radians: f64) -> Self {
+        let (s, c) = radians.sin_cos();
+        Self::new(c, s, -s, c, 0.0, 0.0)
+    }
     /// Clockwise quarter-turn in PDF's bottom-left, y-up coordinate system,
     /// translated so the rotated rectangle still starts at the origin.
     pub fn quarter_turn_clockwise(turns: u8, size: Size) -> Self {
@@ -689,6 +694,153 @@ impl<'de> serde::Deserialize<'de> for PaperSize {
     }
 }
 
+// =============================================================================
+// Duplex Flip & Alignment Calibration
+// =============================================================================
+
+/// Physical edge around which a duplex printer turns the sheet between front
+/// and back faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FlipAxis {
+    #[default]
+    LongEdge,
+    ShortEdge,
+}
+
+impl FlipAxis {
+    /// Returns `true` when turning the sheet around this edge flips columns
+    /// left ↔ right (a vertical flip axis on the sheet).
+    ///
+    /// A long-edge flip is vertical on portrait stock (`height >= width`) and
+    /// horizontal on landscape stock (`width > height`); a short-edge flip is
+    /// the opposite.
+    pub fn mirrors_horizontally(self, sheet: Size) -> bool {
+        let long_edge_is_vertical = sheet.height >= sheet.width;
+        match self {
+            Self::LongEdge => long_edge_is_vertical,
+            Self::ShortEdge => !long_edge_is_vertical,
+        }
+    }
+
+    /// Map a point on the front face (in PDF coordinates, origin bottom-left)
+    /// to the point on the back face that lies directly behind it on the
+    /// physical sheet.
+    pub fn mirror_point(self, sheet: Size, point: Point) -> Point {
+        if self.mirrors_horizontally(sheet) {
+            Point::new(sheet.width - point.x, point.y)
+        } else {
+            Point::new(point.x, sheet.height - point.y)
+        }
+    }
+
+    /// Human-readable label matching standard print dialogs.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LongEdge => "Long edge",
+            Self::ShortEdge => "Short edge",
+        }
+    }
+}
+
+/// Back-face registration offset and skew rotation applied to compensate for a
+/// printer's duplex feed shift and feed angle.
+///
+/// Values are expressed in the back page's PDF coordinate system (`+X` right,
+/// `+Y` up, positive rotation counter-clockwise about the sheet centre): if a
+/// calibration sheet read from the **back** shows the front target at
+/// `(+1.5 mm, -0.5 mm)`, enter `(+1.5 mm, -0.5 mm)` directly.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct DuplexCalibration {
+    pub back_offset_x: Length,
+    pub back_offset_y: Length,
+    /// Counter-clockwise rotation of the back face about the sheet centre, in
+    /// degrees (positive = CCW, negative = CW).
+    pub back_rotation_deg: f64,
+}
+
+impl DuplexCalibration {
+    pub const ZERO: Self = Self {
+        back_offset_x: Length::ZERO,
+        back_offset_y: Length::ZERO,
+        back_rotation_deg: 0.0,
+    };
+
+    pub fn from_mm(back_offset_x_mm: f64, back_offset_y_mm: f64) -> Self {
+        Self {
+            back_offset_x: Length::from_mm(back_offset_x_mm),
+            back_offset_y: Length::from_mm(back_offset_y_mm),
+            back_rotation_deg: 0.0,
+        }
+    }
+
+    pub fn from_mm_and_deg(
+        back_offset_x_mm: f64,
+        back_offset_y_mm: f64,
+        back_rotation_deg: f64,
+    ) -> Self {
+        Self {
+            back_offset_x: Length::from_mm(back_offset_x_mm),
+            back_offset_y: Length::from_mm(back_offset_y_mm),
+            back_rotation_deg,
+        }
+    }
+
+    /// Compute the back-face correction angle (in degrees, CCW positive) from
+    /// horizontal readings taken at the top and bottom calibration targets
+    /// separated vertically by `vertical_span_mm`.
+    pub fn rotation_deg_from_vertical_drift(
+        top_x_mm: f64,
+        bottom_x_mm: f64,
+        vertical_span_mm: f64,
+    ) -> f64 {
+        if !top_x_mm.is_finite()
+            || !bottom_x_mm.is_finite()
+            || !vertical_span_mm.is_finite()
+            || vertical_span_mm <= 0.0
+        {
+            return 0.0;
+        }
+        (bottom_x_mm - top_x_mm).atan2(vertical_span_mm).to_degrees()
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.back_offset_x.points().abs() < 1e-9
+            && self.back_offset_y.points().abs() < 1e-9
+            && self.back_rotation_deg.abs() < 1e-9
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.back_offset_x.is_finite()
+            && self.back_offset_y.is_finite()
+            && self.back_rotation_deg.is_finite()
+    }
+
+    /// Rigid affine transform applied to the back page's PDF content stream:
+    /// rotates by `back_rotation_deg` around the sheet centre, then translates
+    /// by `(back_offset_x, back_offset_y)`.
+    pub fn back_page_transform(self, sheet: Size) -> AffineTransform {
+        let dx = self.back_offset_x.points();
+        let dy = self.back_offset_y.points();
+        if self.back_rotation_deg.abs() < 1e-9 {
+            return AffineTransform::translate(dx, dy);
+        }
+        let cx = (sheet.width * 0.5).points();
+        let cy = (sheet.height * 0.5).points();
+        AffineTransform::translate(-cx, -cy)
+            .then(AffineTransform::rotate_ccw(
+                self.back_rotation_deg.to_radians(),
+            ))
+            .then(AffineTransform::translate(cx + dx, cy + dy))
+    }
+
+    pub fn apply_to_point(self, point: Point) -> Point {
+        Point::new(point.x + self.back_offset_x, point.y + self.back_offset_y)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,5 +953,61 @@ mod tests {
 
         let disjoint = Rect::from_points(200.0, 200.0, 250.0, 250.0);
         assert!(a.intersection(disjoint).is_none());
+    }
+
+    #[test]
+    fn flip_axis_mirrors_expected_axis_for_portrait_and_landscape() {
+        let portrait = Size::from_mm(210.0, 297.0);
+        let landscape = Size::from_mm(297.0, 210.0);
+        let pt = Point::new(Length::from_mm(20.0), Length::from_mm(30.0));
+
+        assert!(FlipAxis::LongEdge.mirrors_horizontally(portrait));
+        assert!(!FlipAxis::ShortEdge.mirrors_horizontally(portrait));
+        assert!(!FlipAxis::LongEdge.mirrors_horizontally(landscape));
+        assert!(FlipAxis::ShortEdge.mirrors_horizontally(landscape));
+
+        let p_long = FlipAxis::LongEdge.mirror_point(portrait, pt);
+        assert!((p_long.x.mm() - 190.0).abs() < 1e-6);
+        assert!((p_long.y.mm() - 30.0).abs() < 1e-6);
+
+        let p_short = FlipAxis::ShortEdge.mirror_point(portrait, pt);
+        assert!((p_short.x.mm() - 20.0).abs() < 1e-6);
+        assert!((p_short.y.mm() - 267.0).abs() < 1e-6);
+
+        let l_long = FlipAxis::LongEdge.mirror_point(landscape, pt);
+        assert!((l_long.x.mm() - 20.0).abs() < 1e-6);
+        assert!((l_long.y.mm() - 180.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn duplex_calibration_zero_and_shift() {
+        let zero = DuplexCalibration::default();
+        assert!(zero.is_zero());
+        assert!(zero.is_finite());
+
+        let cal = DuplexCalibration::from_mm(1.5, -0.75);
+        assert!(!cal.is_zero());
+        let shifted = cal.apply_to_point(Point::new(Length::from_mm(100.0), Length::from_mm(50.0)));
+        assert!((shifted.x.mm() - 101.5).abs() < 1e-6);
+        assert!((shifted.y.mm() - 49.25).abs() < 1e-6);
+
+        // Rotation from vertical drift: front top target at +1 mm, bottom at -1 mm
+        // requires a clockwise (negative CCW) back rotation so top moves +1 mm right.
+        let sheet = Size::from_mm(210.0, 297.0);
+        let span = 297.0 - 36.0;
+        let deg = DuplexCalibration::rotation_deg_from_vertical_drift(1.0, -1.0, span);
+        assert!(deg < 0.0);
+        let rot = DuplexCalibration::from_mm_and_deg(0.0, 0.0, deg);
+        let tx = rot.back_page_transform(sheet);
+        let top_after = tx.transform_point(Point::new(
+            Length::from_mm(105.0),
+            Length::from_mm(297.0 - 18.0),
+        ));
+        let bot_after = tx.transform_point(Point::new(
+            Length::from_mm(105.0),
+            Length::from_mm(18.0),
+        ));
+        assert!((top_after.x.mm() - 106.0).abs() < 0.01);
+        assert!((bot_after.x.mm() - 104.0).abs() < 0.01);
     }
 }
