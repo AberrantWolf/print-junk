@@ -4,7 +4,7 @@
 //! this is what lets the pipeline fall back per equation instead of letting one
 //! bad formula break the whole document.
 
-use typst::layout::PagedDocument;
+use typst_layout::PagedDocument;
 use typst_as_lib::typst_kit_options::TypstKitFontOptions;
 
 use crate::build_engine;

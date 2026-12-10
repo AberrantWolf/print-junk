@@ -31,7 +31,7 @@ pub use pj_document::{
     classify_source_extension,
 };
 
-use typst::layout::PagedDocument;
+use typst_layout::PagedDocument;
 use typst_as_lib::typst_kit_options::TypstKitFontOptions;
 use typst_as_lib::{TypstEngine, TypstTemplateMainFile};
 
@@ -256,9 +256,7 @@ fn finalize_pdf_with_pages(bytes: &[u8]) -> Result<TypesetOutput, TypesetError> 
 fn clear_pagination_only_pages(pdf: &mut lopdf::Document) -> Result<(), TypesetError> {
     let pages: Vec<_> = pdf.get_pages().into_values().collect();
     for page_id in pages {
-        let bytes = pdf
-            .get_page_content(page_id)
-            .map_err(|error| TypesetError::Pdf(error.to_string()))?;
+        let bytes = pdf.get_page_content(page_id);
         if bytes.is_empty() {
             continue;
         }
@@ -437,7 +435,7 @@ mod tests {
         let document = lopdf::Document::load_mem(&pdf).unwrap();
         let pages = document.get_pages();
         assert_eq!(pages.len(), 3);
-        let blank_content = document.get_page_content(pages[&2]).unwrap();
+        let blank_content = document.get_page_content(pages[&2]);
         assert!(
             blank_content.iter().all(u8::is_ascii_whitespace),
             "the inserted verso must have no drawing or text operators: {}",

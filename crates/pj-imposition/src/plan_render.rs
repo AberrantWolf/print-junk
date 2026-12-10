@@ -360,8 +360,8 @@ fn add_page(
     let boxes = vec![
         Object::Integer(0),
         Object::Integer(0),
-        Object::Real(width as f32),
-        Object::Real(height as f32),
+        Object::Real(width),
+        Object::Real(height),
     ];
     let mut resources = dictionary! { "XObject" => xobjects };
     if let Some(font_id) = slug_font {

@@ -403,8 +403,8 @@ fn add_page(
     let page_box = Object::Array(vec![
         Object::Integer(0),
         Object::Integer(0),
-        Object::Real(page_width_pt),
-        Object::Real(page_height_pt),
+        Object::Real(f64::from(page_width_pt)),
+        Object::Real(f64::from(page_height_pt)),
     ]);
     page.set("MediaBox", page_box.clone());
     page.set("CropBox", page_box.clone());

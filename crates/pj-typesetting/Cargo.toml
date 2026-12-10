@@ -14,14 +14,15 @@ pj-units = { path = "../pj-units" }
 pj-geometry = { path = "../pj-geometry" }
 lopdf.workspace = true
 serde = { workspace = true, features = ["derive"] }
-typst = "0.14"
-typst-pdf = "0.14"
+typst = "0.15"
+typst-layout = "0.15"
+typst-pdf = "0.15"
 # embed-fonts bundles typst-assets (incl. New Computer Modern Math) so math
 # validation has a deterministic math font without relying on the system set.
-typst-as-lib = { version = "0.15", features = ["typst-kit-fonts", "typst-kit-embed-fonts"] }
+typst-as-lib = { version = "0.18", features = ["typst-kit-fonts", "typst-kit-embed-fonts"] }
 pulldown-cmark = { version = "0.13", default-features = false }
-scraper = "0.27"
-fontdb = "0.23"
+scraper = "0.29"
+fontdb = "0.24"
 thiserror.workspace = true
 log.workspace = true
 
@@ -35,5 +36,5 @@ ratex-types = "0.1.11"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
-base64 = "0.22"
+base64 = "0.23"
 image.workspace = true

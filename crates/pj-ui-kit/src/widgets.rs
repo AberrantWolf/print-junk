@@ -149,7 +149,7 @@ pub fn show_studio_rail<S>(
                 .stroke(egui::Stroke::new(1.0_f32, crate::theme::HAIRLINE))
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             let locked_rect = ui.max_rect();
             ui.expand_to_include_rect(locked_rect);
 
@@ -160,14 +160,14 @@ pub fn show_studio_rail<S>(
             );
             rail_ui.set_clip_rect(ui.clip_rect().intersect(locked_rect));
 
-            egui::Panel::bottom(egui::Id::new((panel_id, "sticky_bottom")))
+            egui::Panel::bottom((panel_id, "sticky_bottom"))
                 .frame(
                     egui::Frame::new()
                         .fill(crate::theme::INK)
                         .stroke(egui::Stroke::new(1.0_f32, crate::theme::HAIRLINE))
                         .inner_margin(egui::Margin::symmetric(6, 8)),
                 )
-                .show_inside(&mut rail_ui, |ui| {
+                .show(&mut rail_ui, |ui| {
                     let max_w = ui.max_rect().width();
                     ui.set_max_width(max_w);
                     show_sticky_bottom(state, ui);
@@ -648,40 +648,46 @@ mod tests {
         // container width to their exact single-line boundary (+0.5 px).
         let mut ltr_rect = egui::Rect::NOTHING;
         let mut rtl_rect = egui::Rect::NOTHING;
-        let _ = ctx.run_ui(raw_input_with_pointer(screen, None), |ui| {
+        ctx.run_ui(raw_input_with_pointer(screen, None), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ltr_rect = selectable_pill(ui, true, "LTR (Left Spine)").rect;
                 rtl_rect = selectable_pill(ui, false, "RTL (Right Spine)").rect;
             });
-        });
+        })
+        .textures_delta
+        .clear();
         let exact_wrap_width = ltr_rect.width() + 6.0 + rtl_rect.width() + 0.5;
 
         // Run 2 unhovered frames to settle, then 6 frames with pointer hovering
         // right over the RTL pill. Its rect must stay bit-for-bit identical.
         let mut unhovered_rtl = egui::Rect::NOTHING;
         for _ in 0..2 {
-            let _ = ctx.run_ui(raw_input_with_pointer(screen, None), |ui| {
+            ctx.run_ui(raw_input_with_pointer(screen, None), |ui| {
                 ui.set_max_width(exact_wrap_width);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let _ = selectable_pill(ui, true, "LTR (Left Spine)");
                     unhovered_rtl = selectable_pill(ui, false, "RTL (Right Spine)").rect;
                 });
-            });
+            })
+            .textures_delta
+            .clear();
         }
 
         let hover_pos = unhovered_rtl.center();
         for frame in 0..6 {
             let mut hovered_rtl = egui::Rect::NOTHING;
-            let _ = ctx.run_ui(raw_input_with_pointer(screen, Some(hover_pos)), |ui| {
+            ctx.run_ui(raw_input_with_pointer(screen, Some(hover_pos)), |ui| {
                 ui.set_max_width(exact_wrap_width);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let _ = selectable_pill(ui, true, "LTR (Left Spine)");
                     hovered_rtl = selectable_pill(ui, false, "RTL (Right Spine)").rect;
                 });
-            });
+            })
+            .textures_delta
+            .clear();
             assert_eq!(
                 hovered_rtl, unhovered_rtl,
                 "RTL pill rect changed on hovered frame {frame}"
@@ -701,7 +707,9 @@ mod tests {
             let mut mode = u8::try_from(step % 3).unwrap_or(0);
             let mut row_label_ys = Vec::new();
 
-            let _ = ctx.run_ui(raw_input_with_pointer(screen, None), |ui| {
+            let mut panel_id = egui::Id::NULL;
+            let mut out = ctx.run_ui(raw_input_with_pointer(screen, None), |ui| {
+                panel_id = ui.scope_id().with("test_locked_rail");
                 row_label_ys.clear();
                 show_studio_rail(
                     ui,
@@ -764,14 +772,14 @@ mod tests {
                     },
                 );
             });
+            out.textures_delta.clear();
 
-            let panel_state =
-                egui::containers::panel::PanelState::load(&ctx, egui::Id::new("test_locked_rail"))
-                    .expect("panel state persisted");
+            let panel_state = egui::containers::panel::PanelState::load(&ctx, panel_id)
+                .expect("panel state persisted");
             assert!(
-                (panel_state.rect.width() - 382.0).abs() < 0.5,
+                (panel_state.outer_rect.width() - 382.0).abs() < 0.5,
                 "rail width drifted to {} on step {step}",
-                panel_state.rect.width()
+                panel_state.outer_rect.width()
             );
             assert!(
                 row_label_ys[1] > row_label_ys[0] + 18.0 && row_label_ys[1] < row_label_ys[0] + 90.0,

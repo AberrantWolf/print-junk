@@ -79,7 +79,8 @@ fn open_validated_archive(path: &Path) -> std::io::Result<OpenArchive> {
         if total_size > MAX_TOTAL_SIZE {
             return Err(invalid_data("project expands beyond the supported size"));
         }
-        let name = entry.name();
+        let name = entry.name().map_err(invalid_data)?;
+        let name = name.as_ref();
         if !safe_entry_name(name) {
             return Err(invalid_data(format!("unsafe project entry: {name}")));
         }

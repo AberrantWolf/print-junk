@@ -1001,7 +1001,7 @@ mod tests {
         let doc = generate_calibration_pdf(&opts).expect("generates verification PDF");
         let pages = doc.get_pages();
         let back_id = *pages.get(&2).expect("back page exists");
-        let content = doc.get_page_content(back_id).expect("back page content");
+        let content = doc.get_page_content(back_id);
         let text = String::from_utf8_lossy(&content);
         assert!(text.contains("VERIFY FRONT CROSSHAIR"));
         assert!(text.contains("+2.00 mm"));

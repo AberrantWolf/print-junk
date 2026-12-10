@@ -477,7 +477,7 @@ impl ImposeApp {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         if !dropped.is_empty() {
@@ -528,7 +528,7 @@ impl eframe::App for ImposeApp {
                     .stroke(egui::Stroke::new(1.0_f32, HAIRLINE))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Print Junk Impose")

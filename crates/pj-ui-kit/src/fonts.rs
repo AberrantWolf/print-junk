@@ -79,7 +79,7 @@ mod tests {
     fn gui_fonts_cover_japanese_in_inputs_labels_and_headings() {
         let ctx = egui::Context::default();
         setup_fonts(&ctx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.fonts_mut(|fonts| {
                 for family in [
                     egui::FontFamily::Proportional,
@@ -90,6 +90,8 @@ mod tests {
                     assert!(fonts.has_glyphs(&font, "日本語ひらがなカタカナ漢字"));
                 }
             });
-        });
+        })
+        .textures_delta
+        .clear();
     }
 }

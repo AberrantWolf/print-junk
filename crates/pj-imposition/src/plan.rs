@@ -1780,18 +1780,18 @@ mod tests {
             "MediaBox" => vec![
                 Object::Integer(0),
                 Object::Integer(0),
-                Object::Real(width_pt as f32),
-                Object::Real(height_pt as f32),
+                Object::Real(width_pt),
+                Object::Real(height_pt),
             ]
         };
         if trim {
             p.set(
                 "TrimBox",
                 vec![
-                    Object::Real(bleed as f32),
-                    Object::Real(bleed as f32),
-                    Object::Real((width_pt - bleed) as f32),
-                    Object::Real((height_pt - bleed) as f32),
+                    Object::Real(bleed),
+                    Object::Real(bleed),
+                    Object::Real(width_pt - bleed),
+                    Object::Real(height_pt - bleed),
                 ],
             );
         }

@@ -629,7 +629,7 @@ impl ViewerState {
 
             let resp = ui.interact(
                 page_rect,
-                ui.id().with("press_bed_drag"),
+                ui.scope_id().with("press_bed_drag"),
                 Sense::click_and_drag(),
             );
             let drag_down = ui.input(|i| i.pointer.middle_down() || i.pointer.primary_down());
@@ -646,7 +646,7 @@ impl ViewerState {
         });
 
         self.panning = is_panning;
-        self.scroll_offset = out.state.offset;
+        self.scroll_offset = out.state.clamped_offset();
         self.restore_anchor = false;
         if display.x > 0.0 && display.y > 0.0 {
             self.view_state.viewport_anchor = NormalizedPagePoint {
@@ -671,7 +671,7 @@ pub fn show_press_bed(
 ) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(INK_DEEP))
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             if let Some(state) = viewer.as_mut() {
                 if let Some(text) = slug {
                     proof_slug(ui, text);

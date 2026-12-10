@@ -510,7 +510,7 @@ impl eframe::App for TypesetApp {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         if let Some(first) = dropped.first() {
@@ -525,7 +525,7 @@ impl eframe::App for TypesetApp {
                     .stroke(egui::Stroke::new(1.0_f32, HAIRLINE))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Print Junk Typeset")

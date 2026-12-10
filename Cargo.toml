@@ -27,16 +27,16 @@ authors = ["Scott Harper <scott@rynban.net>"]
 
 [workspace.dependencies]
 # PDF libraries
-lopdf = { version = "0.40", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 # PDF rendering lives in the shared `junk-libs-platen` crate (a git dep of
 # print-junk-gui and pj-import) — pure Rust, no binary to vendor or bundle.
-junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", rev = "f7b410b60998cc85dfdbcfad471eae411a6d5730" }
-junk-libs-egui-docview = { git = "https://github.com/AberrantWolf/junk-libs", rev = "f7b410b60998cc85dfdbcfad471eae411a6d5730" }
+junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", rev = "9081e41be2e86fe0ae25d01a40f1f5f85724f560" }
+junk-libs-egui-docview = { git = "https://github.com/AberrantWolf/junk-libs", rev = "9081e41be2e86fe0ae25d01a40f1f5f85724f560" }
 
 # GUI
-egui = "0.34"
-eframe = "0.34"
-rfd = "0.17"
+egui = "0.38"
+eframe = "0.38"
+rfd = "0.18"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -53,8 +53,8 @@ ttf-parser = "0.25"
 serde = "1"
 serde_json = "1"
 log = "0.4"
-sha2 = "0.10"
-zip = { version = "5", default-features = false, features = ["deflate"] }
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Local co-development against a sibling junk-libs checkout: uncomment to build
 # print-junk against your working copy instead of the pinned GitHub revision.

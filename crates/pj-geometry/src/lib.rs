@@ -309,7 +309,7 @@ fn parse_box(doc: &Document, object: &Object, page: usize, name: &'static str) -
 fn number(object: &Object) -> Option<f64> {
     match object {
         Object::Integer(v) => Some(*v as f64),
-        Object::Real(v) => Some(f64::from(*v)),
+        Object::Real(v) => Some(*v),
         _ => None,
     }
 }
@@ -378,7 +378,7 @@ pub fn create_page_form<S: BuildHasher>(
         Object::Array(
             [m.a, m.b, m.c, m.d, m.e, m.f]
                 .into_iter()
-                .map(|v| Object::Real(v as f32))
+                .map(Object::Real)
                 .collect(),
         ),
     );
@@ -401,7 +401,7 @@ fn rect_object(r: Rect) -> Object {
             r.max.y.points(),
         ]
         .into_iter()
-        .map(|v| Object::Real(v as f32))
+        .map(Object::Real)
         .collect(),
     )
 }

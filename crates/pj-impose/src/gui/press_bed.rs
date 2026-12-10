@@ -76,7 +76,7 @@ pub fn show_right_press_bed(
                 .stroke(Stroke::new(1.0_f32, HAIRLINE))
                 .inner_margin(egui::Margin::symmetric(10, 5)),
         )
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut bed.tab, BedTab::SheetProof, "Sheet Proof");
                 ui.selectable_value(&mut bed.tab, BedTab::BookDummy, "Book Dummy");
@@ -120,7 +120,7 @@ pub fn show_right_press_bed(
                         .fill(INK_DEEP)
                         .inner_margin(egui::Margin::same(16)),
                 )
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     show_book_dummy(ui, &mut bed.dummy_signature_idx, plan, unit);
                 });
         }
@@ -131,7 +131,7 @@ pub fn show_right_press_bed(
                         .fill(INK_DEEP)
                         .inner_margin(egui::Margin::same(16)),
                 )
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     show_source_inspector(ui, &mut bed.inspector_doc_idx, snapshots, unit);
                 });
         }
@@ -539,7 +539,7 @@ fn show_book_dummy(
             vec2(col_w - 3.0, spine_rect.height() - 24.0),
         );
         let is_sel = i == *selected_sig;
-        let resp = ui.interact(col, ui.id().with(("dummy_sig", i)), Sense::click());
+        let resp = ui.interact(col, ui.scope_id().with(("dummy_sig", i)), Sense::click());
         if resp.clicked() {
             *selected_sig = i;
         }

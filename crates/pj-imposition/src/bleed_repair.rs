@@ -274,7 +274,7 @@ pub(crate) fn create_raster_form(
         );
     }
     resources.set("XObject", xobjects);
-    let dict = dictionary! {"Type"=>"XObject","Subtype"=>"Form","FormType"=>1,"BBox"=>vec![Object::Integer(0),Object::Integer(0),Object::Real(size.width.points()as f32),Object::Real(size.height.points()as f32)],"Resources"=>resources};
+    let dict = dictionary! {"Type"=>"XObject","Subtype"=>"Form","FormType"=>1,"BBox"=>vec![Object::Integer(0),Object::Integer(0),Object::Real(size.width.points()),Object::Real(size.height.points())],"Resources"=>resources};
     Ok(RasterRepairForm {
         id: output.add_object(Stream::new(dict, content.into_bytes())),
         pixel_width,

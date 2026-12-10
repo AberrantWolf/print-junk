@@ -914,7 +914,9 @@ mod tests {
 
         let mut run_frame = |job: &mut ImpositionJobOptions, pointer: Option<egui::Pos2>| {
             let mut state_pair = (&mut rail_ui, job);
-            let out = ctx.run_ui(raw_input(screen, pointer), |ui| {
+            let mut panel_id = egui::Id::NULL;
+            let mut out = ctx.run_ui(raw_input(screen, pointer), |ui| {
+                panel_id = ui.scope_id().with("impose_left_rail");
                 show_studio_rail(
                     ui,
                     "impose_left_rail",
@@ -937,13 +939,13 @@ mod tests {
                     },
                 );
             });
-            let state =
-                egui::containers::panel::PanelState::load(&ctx, egui::Id::new("impose_left_rail"))
-                    .expect("impose_left_rail state");
+            out.textures_delta.clear();
+            let state = egui::containers::panel::PanelState::load(&ctx, panel_id)
+                .expect("impose_left_rail state");
             assert!(
-                (state.rect.width() - 382.0).abs() < 0.5,
+                (state.outer_rect.width() - 382.0).abs() < 0.5,
                 "impose_left_rail resized itself to {}",
-                state.rect.width()
+                state.outer_rect.width()
             );
             out
         };

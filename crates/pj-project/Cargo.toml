@@ -26,7 +26,7 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 sha2.workspace = true
 zip.workspace = true
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 ron = { version = "0.12", optional = true }
 
 [dev-dependencies]

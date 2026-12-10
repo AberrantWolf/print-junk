@@ -417,7 +417,7 @@ impl eframe::App for CardsApp {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         if let Some(first) = dropped.into_iter().next() {
@@ -452,7 +452,7 @@ impl eframe::App for CardsApp {
                     .stroke(Stroke::new(1.0_f32, HAIRLINE))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Print Junk Cards")
@@ -600,7 +600,7 @@ impl eframe::App for CardsApp {
                     .stroke(Stroke::new(1.0_f32, HAIRLINE))
                     .inner_margin(egui::Margin::symmetric(10, 5)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(
                         &mut self.bed_mode,
@@ -630,7 +630,7 @@ impl eframe::App for CardsApp {
                             .fill(INK_DEEP)
                             .inner_margin(egui::Margin::same(18)),
                     )
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         self.show_card_loupe(ui);
                     });
             }
