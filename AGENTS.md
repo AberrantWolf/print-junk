@@ -4,96 +4,81 @@ This file provides guidance for coding agents working in this repository.
 
 ## Purpose
 
-Collection of PDF processing and generation tools — features wanted but not found in usable FOSS form. Targets real-world print production and bookbinding workflows.
+Collection of PDF processing and generation tools — features wanted but not found in usable FOSS form. Targets real-world print production and bookbinding workflows through a connected suite of 3 focused dual-mode (`CLI + GUI`) executables.
 
 ## Commands
 
 ```bash
-# Build everything
+# Build the full suite (CLI + GUI)
 cargo build --release --locked
 
-# Build without the PDF viewer
-cargo build --no-default-features
+# Build headless CLI-only (without GUI or PDF viewer)
+cargo build --workspace --no-default-features --locked
 
-# Run the apps
-cargo run --release --bin print-junk-gui
-cargo run --release --bin pdft -- --help
+# Run the 3 dual-mode tools (no flags = GUI; flags or pipes = headless CLI)
+cargo run --release -p pj-impose
+cargo run --release -p pj-impose -- --help
+cargo run --release -p pj-typeset -- --help
+cargo run --release -p pj-cards -- --help
 
 # Tests
 cargo test --workspace --locked         # whole workspace
-cargo test -p pdf-impose                # one crate
-cargo test -p pdf-impose --test production_regressions
-cargo test -p pdf-impose spread         # tests matching a substring
+cargo test -p pj-imposition             # one crate
+cargo test -p pj-imposition --test production_regressions
+cargo test -p pj-imposition spread      # tests matching a substring
 
 # Lint — workspace lint config is strict; correctness/suspicious are deny-level
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Imposition example binaries (visual/format sanity checks)
-cargo run -p pdf-impose --example production_formats
-cargo run -p pdf-impose --example coordinate_fixture -- /tmp/print-junk-coordinates
+cargo run -p pj-imposition --example production_formats
+cargo run -p pj-imposition --example coordinate_fixture -- /tmp/print-junk-coordinates
 
 # Typesetting sample (writes a typeset PDF for visual checks)
-cargo run -p pdf-typeset --example sample -- /tmp/sample.pdf
+cargo run -p pj-typesetting --example sample -- /tmp/sample.pdf
 ```
 
-Note: `platen_render_test` (in `print-junk-gui`) requires the `pdf-viewer` feature; it is skipped under `--no-default-features`.
+Note: `platen_render_test` (in `pj-ui-kit`) requires the `pdf-viewer` feature; it is skipped under `--no-default-features`.
 
 ## Architecture
 
-Cargo workspace. Two binaries share logic through library crates — **no PDF logic lives in the apps**; it goes in the libraries so both CLI and GUI (and WASM) reuse it.
+Cargo workspace. Three focused dual-mode (`CLI + GUI`) binaries share domain logic through library crates — **no PDF domain logic lives in the app crates**; it goes in the `pj-*` libraries so both CLI and GUI reuse it, and `pj-impose` / `pj-cards` stay 100% free of Typst and HTTP dependencies.
 
 ```
 crates/
-  print-junk-cli      CLI (binary: pdft) — clap-based, calls libraries directly
-  print-junk-gui      Desktop GUI (egui/eframe) + WASM web build
-  pdf-async-runtime   PdfCommand / PdfUpdate channel message types (the contract between UI and worker)
-  pdf-impose          Imposition library (the bulk of domain logic)
-  pdf-geometry        Source-coordinate normalization, PDF snapshots and text-map checks
-  pj-document         Shared authoring-source and asset-resolution primitives
-  pj-storage          Atomic single-file writes and staged multi-output promotion
-  pj-project          Desktop project DTOs, portable archives and version-first migrations
-  pdf-flashcards      Flashcard PDF generation from CSV
-  pdf-typeset         Plain text / Markdown / HTML → Typst (desktop-only)
-  pdf-import          Markdown / HTML / URL / arXiv acquisition and assets
-  pdf-units           Shared paper sizes, orientation, margins, mm/pt conversions (I/O-free)
+  pj-impose          Dual-mode CLI + GUI imposition & bindery studio (`.pjimpose`)
+  pj-typeset         Dual-mode CLI + GUI Typst book typesetting studio (`.pjtypeset`)
+  pj-cards           Dual-mode CLI + GUI duplex flashcard studio (`.pjcards`)
+  pj-win-shim        Console-subsystem `.com` pass-through shim for Windows terminal piping
+  pj-ui-kit          Shared Pressroom theme, fonts, transactional viewer, printer dialog & IPC
+  pj-runtime         Domain-agnostic generic async job coordinator & viewer channels
+  pj-imposition      Imposition planner, sheet-to-page auto-sizing solver, marks & PDF renderer
+  pj-geometry        Source-coordinate normalization, PDF snapshots and text-map checks
+  pj-calibration     2-page duplex back-side registration calibration & verification PDFs
+  pj-document        Shared authoring-source classification, EPUB boundary & asset resolvers
+  pj-storage         Atomic single/batch file writes, `printers.json` & SHA-256 file watching
+  pj-project         Feature-gated studio archives (`.pjimpose`/`.pjtypeset`/`.pjcards`) + `.pjproj` import
+  pj-flashcards      Flashcard table mapping, grid planner & subsetted CID PDF generation
+  pj-typesetting     Plain text / Markdown / HTML → Typst book compiler (stamps `/TrimBox`)
+  pj-import          Markdown / HTML / URL / arXiv acquisition and vector figure upgrades
+  pj-units           Shared paper sizes, stock presets, printer profiles, transforms & unit math
 ```
 
-### GUI async model (important)
+### Connected Suite Seams & GUI Async Model
 
-The GUI never blocks on PDF work. It follows a command/update channel pattern:
+- **Dual-mode startup (`pj_ui_kit::classify_invocation`)**: Zero arguments or positional inputs only (when not piped) launches the GUI directly onto the workbench; CLI flags (`-o`, `--help`, subcommands), `-`, or redirected `stdin`/`stdout` run headless CLI without initializing `eframe`.
+- **Unix PDF piping**: `pj-typesetting` stamps explicit `/TrimBox` and `/BleedBox` on generated pages so `pj-typeset doc.md | pj-impose - > out.pdf` carries exact finished trim geometry over standard streams.
+- **Shared shop config & live handoff**: `~/.config/print-junk/printers.json` (`pj_units::ShopConfig` via `pj_storage`) shares calibrated printer profiles and display units across tools. `FileWatchTracker` reloads updated PDFs/manuscripts/CSVs on disk, and `pj_ui_kit::suite_ipc` powers one-click **"Open in Impose →"** from `pj-typeset`.
+- **Non-blocking async UI**: The GUI never blocks on PDF or disk I/O. Each studio defines its own `RoutedCommand` / update enum over `pj-runtime` channels; `pj-ui-kit` provides the shared `ViewerBackend` (hayro/platen LRU page cache) and transactional `ViewerState` (swapping pending previews only once the target page raster arrives, with optional screen-space `OverlayPainter` callbacks).
+- **Studio archives**: `pj-project` feature-gates `.pjimpose` (`imposition`), `.pjtypeset` (`typesetting`, embedding imported assets & editable text), and `.pjcards` (`flashcards`, embedding pasted rows), while transparently importing legacy `.pjproj` v3..v7 archives.
 
-- The UI thread sends `PdfCommand` variants over an mpsc channel.
-- `worker.rs` runs an async `worker_task` that pattern-matches each command and dispatches to `handlers/{flashcards,impose,viewer}.rs`.
-- Handlers send `PdfUpdate` variants back (progress, results, errors), which the UI drains each frame.
-- The command/update enums live in `pdf-async-runtime` so both sides depend on one shared contract.
-- Coordinator-owned session/request/revision/destination IDs accompany every update. Coalescing is lane-local; exports and saves are never coalesced. Viewer loads retain the originating job identity.
-- Explicit project archives use a dedicated FIFO native worker. `pj-project` owns desktop project DTOs, version-first migrations and validated portable archives; GUI adapters capture inputs without viewer/job state. Save snapshots retain shared embedded payloads; only matching saved revisions become clean.
-- On desktop the worker runs on a tokio multi-thread runtime; on WASM it uses `wasm-bindgen-futures` (tokio `sync` only). Keep handler logic runtime-agnostic.
+### pj-imposition structure
 
-GUI source split: `app.rs` (eframe app state/update loop) → `views/` (egui rendering) and `handlers/` (worker-side command processing). The `viewer.rs`/`ViewerState` is gated behind the `pdf-viewer` feature. The Typesetting mode and project save/restore (`project.rs`) are desktop-only, gated with `cfg(not(target_arch = "wasm32"))` (Typst doesn't build for WASM); on the web build the Typesetting tab shows an "unavailable" message.
-
-Project save/restore: automatic eframe persistence contains references/settings only. Explicit `.pjproj` files are portable ZIP archives by default, embedding imported sources/assets, editable typesetting text and pasted flashcards when enabled. Reference-only saves omit those buffers and require the original sources. Archive replacement is atomic; opening/saving archives runs off the UI thread. Do not clone project snapshots through serde, because automatic persistence intentionally omits payloads.
-
-### pdf-impose structure
-
-`config.rs` owns versioned production settings; `source.rs` resolves geometry from immutable source snapshots; `signatures.rs` owns allocation and per-signature creep; `plan.rs` owns placement/production geometry; `statistics.rs` projects supplied/effective coverage and physical totals; `marks.rs` plans mark primitives and occupied bounds; `preflight.rs` owns structured findings; `plan_render.rs` emits the immutable plan. Rendering consumes the plan's own source snapshots, transforms and marks rather than reconstructing those decisions. Integration regressions live in `tests/production_regressions.rs`.
+`config.rs` owns versioned production settings (`PRODUCTION_CONFIG_VERSION = 4`), `SourcePageSpec` curation, and `ExportScope`; `source.rs` resolves geometry (`FinishSizeBasis::Auto`), cover skipping, 2-up spread splitting, and auto-detected bleed from immutable source snapshots; `signatures.rs` owns allocation and per-signature creep; `plan.rs` owns `solve_sheet_cell_size` (`FinishSizeBasis::FitSheet`), RTL/LTR signature & cut-and-stack placement, and `scope_plan_outputs`; `statistics.rs` projects coverage and physical totals; `marks.rs` plans outer marks, stepped spine collation blocks, inner-valley sewing ticks, and waste-margin slugs; `preflight.rs` owns Tier-1 `AssumedSetting`s and Tier-2/3 `PreflightIssue`s with structured `PreflightFix` actions; `plan_render.rs` emits PDFs. Integration regressions live in `tests/production_regressions.rs`.
 
 ### Ebook conversion boundary
 
-PDF is the only ebook-to-print handoff. Print Junk does not parse, edit, or
-paginate EPUB files and does not bundle a browser or Python renderer. Direct
-users to export a single-page PDF with Calibre, inspect it, then open it in
-Imposition. Keep this rule centralized through `pj-document` source-format
-classification and its shared handoff guidance; file pickers, drag/drop, CLI,
-and project migrations must agree. Private ebooks and generated PDFs stay
-outside Git.
-
-### Platform matrix
-
-- Desktop (macOS/Linux/Windows): both CLI and GUI; GUI includes the platen-backed (hayro) viewer and the Typst-backed typesetting mode.
-- Web (WASM): GUI only, no viewer and no typesetting.
-- The browser-filesystem runtime gap remains deferred: native path-based import/export and atomic filesystem APIs are not a browser storage implementation. A successful WASM compilation does not prove those workflows work in a browser.
-- Desktop-only capabilities: the PDF viewer (`pdf-viewer` feature) and the Typesetting mode + project save/restore (`cfg(not(target_arch = "wasm32"))`, since Typst is a large native dependency). All other functionality must work on every platform.
+PDF is the only ebook-to-print handoff. Print Junk does not parse, edit, or paginate EPUB files and does not bundle a browser or Python renderer. Direct users to export a single-page PDF with Calibre, inspect it, then open it in `pj-impose`. Keep this rule centralized through `pj-document` source-format classification and its shared handoff guidance; file pickers, drag/drop, CLI, and project migrations must agree. Private ebooks and generated PDFs stay outside Git.
 
 ## Terminology (print/bookbinding domain)
 
@@ -106,7 +91,7 @@ outside Git.
 ## Development guidelines
 
 1. Be concise, correct, direct.
-2. Shared logic goes in library crates, never in the CLI/GUI apps.
+2. Shared logic goes in library crates, never in the CLI/GUI app glue.
 3. Responsive UIs only — async + channels, never block the UI thread.
 4. Modular design: with any major change, ask whether a file should be split or logic extracted into a (reusable) crate.
 5. **There is no stable API.** Always favor better design over preserving existing signatures. When a new system replaces an old one, delete the old one — don't leave both.

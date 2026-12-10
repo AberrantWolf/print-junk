@@ -1,104 +1,83 @@
 # Print Junk
 
-Print-production PDF tools for printers, bookbinders, and people making physical books.
+A connected suite of 3 dual-mode (`CLI + GUI`) print-production and bookbinding tools for printers, bookbinders, and people making physical books and study decks.
 
-## Features
+Run any tool **with no flags** (or pass positional file paths) to open its interactive **Pressroom GUI**, or pass **CLI flags / Unix pipes** to run headless in scripts and pipelines without downloading or loading tools you don't need:
 
-- **PDF imposition** — signature, perfect, spiral, and case binding; folio/quarto/octavo arrangements; balanced signatures; creep; bleed analysis and repair; duplex-aware press clearances; and production marks.
-- **PDF viewer** — page navigation with caching and prefetch.
-- **Flashcard generator** — printable duplex cards from CSV.
-- **Authoring** — experimental desktop typesetting from plain text, Markdown, HTML/XHTML, URLs, and arXiv papers using Typst.
+- **`pj-impose` (Print Junk Impose)** — Signature imposition (`Folio`, `Quarto`, `Octavo` for single-nested Saddle-Stitch, multi-signature Sewn Case, and Gathered Perfect), printshop `Cut & Stack` flat layouts, Left-to-Right & Right-to-Left (`RTL`) reading progressions, Sheet-to-Page Auto-Sizing, caliper-based paper creep, bleed analysis & vector/raster repair, authentic bindery marks (outer-spine stepped collation blocks, inner-valley sewing ticks, waste-margin sheet slugs), duplex registration calibration, screen-only Duplex X-Ray & Book Dummy proof views, and absorbed PDF box/text-map inspection. 100% offline (zero Typst or network dependencies).
+- **`pj-typeset` (Print Junk Typeset)** — Book typesetting studio converting Markdown, Plain Text, HTML/XHTML, web URLs, and `arXiv` papers (with high-resolution LaTeX vector figure upgrades) into print-ready PDFs stamped with explicit `/TrimBox` via Typst. Includes live file-watch reloading, interactive section outline curation, book presets, upstream press-sheet trim auto-sizing, and one-click **Open in Impose →** handoff.
+- **`pj-cards` (Print Junk Cards)** — Duplex-registered flashcard & study deck generator from CSV, TSV, or pasted Anki/spreadsheet rows, with bundled CJK typography, Card Loupe inspection, cut-sheet X-Ray proof, and shared printer calibration. 100% offline.
 
-Print Junk deliberately does not edit or paginate EPUB files. Ebook conversion is a separate editorial decision with source-specific CSS, font, image, and pagination tradeoffs. Use Calibre to export a single-page PDF, inspect that PDF, then open it in Print Junk's Imposition mode.
+## Connected-but-Separate Workflows
 
-For a production-friendly Calibre handoff:
+1. **Unix PDF Piping**: `pj-typeset` stamps explicit `/TrimBox` on every page and streams pure PDF bytes to `stdout`, while `pj-impose` reads `stdin` and auto-detects `/TrimBox`:
+   ```bash
+   pj-typeset manuscript.md --preset trade | pj-impose -b sewn -a quarto -s a3 -o signatures.pdf
+   ```
+   Or derive the exact book trim size upstream for 100% native font scale on your target press sheet:
+   ```bash
+   pj-typeset zine.md --fit-sheet letter --arrangement folio | pj-impose -o zine-booklet.pdf
+   ```
+2. **Live GUI Handoff & Disk Watching**: Click **Open in Impose →** in `pj-typeset` to write `<name>.block.pdf` atomically and open (or focus) `pj-impose`. With `⟳ Watching Disk` active in `pj-impose`, re-exporting from `pj-typeset`, `typst watch`, `latexmk`, or Calibre automatically updates the imposed signatures live.
+3. **Shared Shop Printer Profiles**: `~/.config/print-junk/printers.json` shares calibrated `(Back X, Back Y, Skew°)` duplex offsets, non-printable hardware margins, default paper, and `mm`/`in` display units across `pj-impose` and `pj-cards`.
 
-1. Set the intended finished page size and comfortable book margins in Calibre.
-2. Export ordinary single pages—not spreads, printer sheets, or a booklet.
-3. Leave crop, registration, and collation marks to Print Junk.
-4. Inspect headings, images, tables, page breaks, fonts, and the first/last page before imposition.
-5. In Print Junk, confirm finished size and bleed before generating press sheets.
+## Ebook Conversion Boundary
 
-Calibre documents its current [PDF output options](https://manual.calibre-ebook.com/generated/en/ebook-convert.html#pdf-output-options). It is optional and is not bundled with Print Junk.
+Print Junk deliberately does not edit or paginate EPUB files. Use [Calibre](https://calibre-ebook.com/download) to export an ordinary single-page PDF at your intended finished trim size (without pre-imposed spreads or crop marks), inspect it, then open that PDF in `pj-impose`.
 
-## Installation
-
-Download the latest release for your platform from the [Releases page](https://github.com/AberrantWolf/print-junk/releases).
-
-| Platform | Prerequisites |
-|---|---|
-| macOS | None. If Gatekeeper blocks the app, right-click → **Open** or run `xattr -cr print-junk-gui`. |
-| Windows | [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), usually already installed. |
-| Linux | GUI system libraries listed in [INSTALL.md](INSTALL.md). |
-
-## Quick start
+## Quick Start
 
 ```bash
-# GUI
-./print-junk-gui
+# Launch interactive Pressroom GUIs (zero flags, or positional file paths)
+pj-impose
+pj-impose novel.pdf
+pj-typeset chapter1.md
+pj-cards vocab.csv
 
-# CLI help
-./pdft --help
+# Headless CLI imposition, calibration, and PDF box inspection
+pj-impose novel.pdf -b sewn -a folio --sheets-per-sig 4 --stock 80gsm --marks bindery -o imposed.pdf
+pj-impose calibrate -s a4 --flip long -o duplex-cal.pdf
+pj-impose inspect novel.pdf
 
-# Impose a PDF for signature binding
-./pdft impose -i input.pdf -o output.pdf \
-  --binding saddle-stitch --arrangement folio --sheets-per-signature 4
+# Headless CLI typesetting & arXiv import
+pj-typeset arXiv:2310.12345 --preset preprint -o paper.pdf
 
-# Generate flashcards from CSV
-./pdft flashcards -i cards.csv -o output.pdf --rows 2 --columns 3
-
-# Experimental: typeset an arXiv paper, then impose it
-./pdft import 2310.12345 -o paper.pdf
-./pdft impose -i paper.pdf -o booklet.pdf \
-  --binding saddle-stitch --arrangement folio
+# Headless CLI flashcards (from file or piped TSV)
+pj-cards cards.csv --preset poker --duplex long -o deck.pdf
 ```
 
-Flashcard CSV files and pasted CSV/TSV accept `\n` within a cell for a new line on
-either side. For example, `日本語\nにほんご,Japanese\nlanguage` makes one card with
-two lines on each side. Use `\\` for a literal backslash (so `\\n` prints `\n`).
-Standard quoted CSV cells with actual line breaks also work. The first line on
-each side uses the base font size; later lines use the smaller detail size.
-
-New imposition jobs balance signatures across the book. Use `--signature-policy pad-to-size` for fixed-size padded signatures or `short-final` for a smaller final signature. Balanced jobs also accept `--balance-last-signatures N` and `--minimum-signature-sheets N`.
-
-Preflight requires an explicit finished-size choice when the source has no TrimBox. Manual press margins are non-printable sheet areas: artwork, bleed, and marks must fit inside them.
-
-Explicit `.pjproj` saves embed imported sources and editable buffers by default. Automatic session restore retains paths and settings only. Reference-only project saves cannot restore unsaved buffers.
-
-WASM compilation is maintained, but native path-based file workflows have not been replaced with browser storage APIs. Compilation is not browser I/O acceptance.
-
-## Building from source
+## Building from Source
 
 ```bash
+# Build all 3 dual-mode tools (CLI + GUI)
 cargo build --release --locked
-cargo run --release --bin print-junk-gui
-cargo run --release --bin pdft -- --help
-```
 
-The PDF viewer and hi-resolution arXiv figure upgrade are enabled by default. For a lighter build:
-
-```bash
+# Build pure headless CLI binaries only (no GUI or PDF viewer dependencies)
 cargo build --release --no-default-features --locked
 ```
 
-See [INSTALL.md](INSTALL.md) for native dependencies and troubleshooting.
+See [INSTALL.md](INSTALL.md) for platform packages, macOS CLI symlink setup (`File ▾ → Install Command Line Tools…`), and Linux development headers.
 
 ## Architecture
 
 ```text
 crates/
-  print-junk-cli      CLI (`pdft`)
-  print-junk-gui      Desktop GUI plus WASM build
-  pdf-async-runtime   Typed UI/worker job ownership
-  pdf-geometry        Source snapshots, coordinates, bounded PDF checks
-  pdf-impose          Planning, preflight, marks, and imposition rendering
-  pdf-flashcards      Flashcard generation
-  pdf-typeset         Typst authoring pipeline (desktop)
-  pdf-import          Markdown/HTML, URL, and arXiv acquisition
-  pdf-units           Paper, margin, and unit types
-  pj-document         Shared authoring-source and asset primitives
-  pj-project          Portable projects and migrations (desktop)
-  pj-storage          Atomic files and staged multi-output promotion
+  pj-impose          Dual-mode CLI + GUI imposition & bindery studio (`.pjimpose`)
+  pj-typeset         Dual-mode CLI + GUI Typst book typesetting studio (`.pjtypeset`)
+  pj-cards           Dual-mode CLI + GUI duplex flashcard studio (`.pjcards`)
+  pj-win-shim        Console-subsystem `.com` pass-through shim for Windows terminal piping
+  pj-ui-kit          Shared Pressroom theme, fonts, transactional PDF viewer, printer dialog & IPC
+  pj-runtime         Domain-agnostic async UI/worker job coordinator & viewer channels
+  pj-imposition      Authoritative imposition planner, sheet-to-page solver, marks & PDF renderer
+  pj-typesetting     Plain text / Markdown / HTML → Typst book compiler (stamps `/TrimBox`)
+  pj-import          Local file, URL, and arXiv HTML + LaTeX vector figure acquisition
+  pj-flashcards      CSV/TSV table mapping, duplex grid planner & subsetted CID PDF generator
+  pj-calibration     2-page duplex registration calibration & verification PDF generator
+  pj-geometry        Strict PDF box resolution, snapshots & pathological ToUnicode checks
+  pj-project         Feature-gated studio archives (`.pjimpose`/`.pjtypeset`/`.pjcards`) + `.pjproj` import
+  pj-storage         Atomic file publication, `printers.json` persistence & SHA-256 file watching
+  pj-document        Centralized authoring format classification, EPUB boundary & asset resolvers
+  pj-units           Paper sizes, stocks, printer profiles, affine transforms & unit math
 ```
 
 ## License

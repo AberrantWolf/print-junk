@@ -1,0 +1,32 @@
+[package]
+name = "pj-imposition"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "dep:serde_json", "pj-units/serde"]
+raster-bleed = ["dep:image", "dep:junk-libs-platen"]
+
+[dependencies]
+pj-storage = { path = "../pj-storage" }
+pj-units = { path = "../pj-units", default-features = false }
+pj-geometry = { path = "../pj-geometry" }
+lopdf.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
+log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+image = { workspace = true, optional = true }
+junk-libs-platen = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3.15"
+tokio = { workspace = true, features = ["macros", "rt"] }

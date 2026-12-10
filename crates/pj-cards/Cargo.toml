@@ -1,0 +1,44 @@
+[package]
+name = "pj-cards"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Print Junk Cards — Dual-mode CLI & GUI duplex-registered flashcard & study deck PDF studio"
+
+[[bin]]
+name = "pj-cards"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["gui", "pdf-viewer"]
+gui = [
+    "dep:pj-ui-kit",
+    "dep:pj-runtime",
+    "dep:eframe",
+    "dep:egui",
+    "dep:rfd",
+    "dep:log",
+]
+pdf-viewer = ["gui", "pj-ui-kit/pdf-viewer"]
+
+[dependencies]
+pj-calibration = { path = "../pj-calibration" }
+pj-flashcards = { path = "../pj-flashcards" }
+pj-project = { path = "../pj-project", default-features = false, features = ["flashcards"] }
+pj-storage = { path = "../pj-storage" }
+pj-units = { path = "../pj-units", features = ["serde"] }
+clap.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# Optional GUI dependencies (omitted under `--no-default-features`)
+pj-runtime = { path = "../pj-runtime", optional = true }
+pj-ui-kit = { path = "../pj-ui-kit", default-features = false, optional = true }
+eframe = { workspace = true, features = ["persistence"], optional = true }
+egui = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+log = { workspace = true, optional = true }

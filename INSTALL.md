@@ -1,48 +1,37 @@
 # Installation Guide
 
-## From a release
+## From a Release
 
-Download the GUI or CLI from the [Releases page](https://github.com/AberrantWolf/print-junk/releases).
+Download either the **full Print Junk Suite** (`Print-Junk-Suite-vX.Y.Z-...`) or any **individual tool** (`pj-impose`, `pj-typeset`, `pj-cards`) from the [Releases page](https://github.com/AberrantWolf/print-junk/releases).
 
-### GUI
+Every binary is **dual-mode (`CLI + GUI`)**:
+- Double-clicking an app (or running `pj-impose` / `pj-impose book.pdf` in a terminal with no flags) opens the interactive **Pressroom GUI**.
+- Passing CLI flags (`-o`, `--help`, `calibrate`, etc.) or Unix pipes (`pj-typeset doc.md | pj-impose > out.pdf`) runs pure headless CLI without opening a window.
 
-| Platform | Download | Install |
+| Platform | Suite Archive | Individual Tool Archives |
 |---|---|---|
-| macOS Apple Silicon | `Print-Junk-vX.Y.Z-macos-arm64.zip` | Unzip and drag **Print Junk.app** to Applications. |
-| macOS Intel | `Print-Junk-vX.Y.Z-macos-x64.zip` | Unzip and drag **Print Junk.app** to Applications. |
-| Linux x64 | `Print-Junk-vX.Y.Z-linux-x64.AppImage` | `chmod +x` the file, then run it. |
-| Windows x64 | `Print-Junk-vX.Y.Z-windows-x64.zip` | Unzip and run `print-junk-gui.exe`. |
+| macOS Apple Silicon | `Print-Junk-Suite-vX.Y.Z-macos-arm64.zip` | `pj-impose-...zip`, `pj-typeset-...zip`, `pj-cards-...zip` |
+| macOS Intel | `Print-Junk-Suite-vX.Y.Z-macos-x64.zip` | `pj-impose-...zip`, `pj-typeset-...zip`, `pj-cards-...zip` |
+| Linux x64 | `Print-Junk-Suite-vX.Y.Z-linux-x64.tar.gz` | `pj-impose-...tar.gz`, `pj-typeset-...tar.gz`, `pj-cards-...tar.gz` |
+| Windows x64 | `Print-Junk-Suite-vX.Y.Z-windows-x64.zip` | `pj-impose-...zip`, `pj-typeset-...zip`, `pj-cards-...zip` |
 
-### CLI
+### macOS CLI Symlinks
 
-| Platform | Download |
-|---|---|
-| macOS Apple Silicon | `pdft-vX.Y.Z-macos-arm64.tar.gz` |
-| macOS Intel | `pdft-vX.Y.Z-macos-x64.tar.gz` |
-| Linux x64 | `pdft-vX.Y.Z-linux-x64.tar.gz` |
-| Windows x64 | `pdft-vX.Y.Z-windows-x64.zip` |
+After dragging **Print Junk Impose.app**, **Print Junk Typeset.app**, and/or **Print Junk Cards.app** into `/Applications`, open any of them and choose **`File ▾ → Install Command Line Tools…`** to symlink `pj-impose`, `pj-typeset`, and `pj-cards` into `~/.local/bin` for terminal use.
 
-Extract `pdft` somewhere on your `PATH`. It has no bundled Python or publisher-renderer runtime.
-
-## Ebook input
-
-Print Junk accepts PDF as the ebook-to-print handoff. It does not open EPUB files.
-
-Install [Calibre](https://calibre-ebook.com/download) separately if you need to convert an ebook. Export a single-page PDF at the intended finished size, inspect it, then open that PDF in Print Junk's Imposition mode. Do not pre-impose spreads or add printer marks in Calibre.
-
-## Platform notes
-
-### macOS Gatekeeper
-
-If the unsigned app is blocked, right-click the app and select **Open**, or run:
+If an unsigned build is blocked by Gatekeeper, right-click the `.app` and select **Open**, or run:
 
 ```bash
-xattr -cr "Print Junk.app"
+xattr -cr "/Applications/Print Junk Impose.app"
 ```
 
-### Linux runtime dependencies
+### Windows Console Piping (`.com` + `.exe`)
 
-The AppImage bundles its dependencies. A directly installed binary may need:
+Each Windows archive includes both `<tool>.exe` (GUI subsystem, so double-clicking in Explorer never flashes a black console window) and a tiny `<tool>.com` pass-through shim in the same folder. Add the folder to your `PATH`; PowerShell and `cmd.exe` automatically resolve `.com` first for terminal commands and pipes.
+
+Install the [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) if not already installed.
+
+### Linux Runtime Dependencies
 
 ```bash
 # Debian/Ubuntu
@@ -55,32 +44,26 @@ sudo dnf install libxcb libxkbcommon mesa-libGL gtk3
 sudo pacman -S libxcb libxkbcommon mesa gtk3
 ```
 
-### Windows
+## Ebook Input
 
-Install the [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) if it is not already present.
+Print Junk accepts PDF as the ebook-to-print handoff and does not open EPUB files directly. Install [Calibre](https://calibre-ebook.com/download) to export a single-page PDF at your intended finished trim size, inspect it, then open that PDF in `pj-impose`.
 
-## From source
-
-Supported release targets are macOS Intel/Apple Silicon, Linux x64, and Windows x64.
+## Building from Source
 
 ```bash
+# Build all 3 dual-mode executables (CLI + GUI)
 cargo build --release --locked
-```
 
-To build without the PDF viewer:
+# Build just one tool (e.g. offline imposition without Typst)
+cargo build --release --locked -p pj-impose
 
-```bash
+# Build pure headless CLI binaries without GUI/viewer dependencies
 cargo build --release --no-default-features --locked
 ```
 
 Linux GUI development headers:
 
 ```bash
-# Debian/Ubuntu
 sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
   libxkbcommon-dev libgl1-mesa-dev libgtk-3-dev libatk1.0-dev
 ```
-
-## Troubleshooting
-
-When reporting a problem, include the operating system, architecture (`uname -m` where available), the complete error, and whether the input is an authored source or a finished PDF.

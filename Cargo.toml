@@ -1,19 +1,22 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/pj-calibration",
+    "crates/pj-cards",
     "crates/pj-document",
-    "crates/pj-storage",
+    "crates/pj-flashcards",
+    "crates/pj-geometry",
+    "crates/pj-impose",
+    "crates/pj-imposition",
+    "crates/pj-import",
     "crates/pj-project",
-    "crates/pdf-async-runtime",
-    "crates/pdf-calibration",
-    "crates/pdf-flashcards",
-    "crates/pdf-geometry",
-    "crates/pdf-impose",
-    "crates/pdf-import",
-    "crates/pdf-typeset",
-    "crates/pdf-units",
-    "crates/print-junk-cli",
-    "crates/print-junk-gui",
+    "crates/pj-runtime",
+    "crates/pj-storage",
+    "crates/pj-typeset",
+    "crates/pj-typesetting",
+    "crates/pj-ui-kit",
+    "crates/pj-units",
+    "crates/pj-win-shim",
 ]
 
 [workspace.package]
@@ -26,7 +29,7 @@ authors = ["Scott Harper <scott@rynban.net>"]
 # PDF libraries
 lopdf = { version = "0.40", default-features = false }
 # PDF rendering lives in the shared `junk-libs-platen` crate (a git dep of
-# print-junk-gui and pdf-import) — pure Rust, no binary to vendor or bundle.
+# print-junk-gui and pj-import) — pure Rust, no binary to vendor or bundle.
 junk-libs-platen = { git = "https://github.com/AberrantWolf/junk-libs", rev = "f7b410b60998cc85dfdbcfad471eae411a6d5730" }
 junk-libs-egui-docview = { git = "https://github.com/AberrantWolf/junk-libs", rev = "f7b410b60998cc85dfdbcfad471eae411a6d5730" }
 
@@ -50,7 +53,6 @@ ttf-parser = "0.25"
 serde = "1"
 serde_json = "1"
 log = "0.4"
-env_logger = "0.11"
 sha2 = "0.10"
 zip = { version = "5", default-features = false, features = ["deflate"] }
 

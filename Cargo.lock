@@ -788,12 +788,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byteorder"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
-
-[[package]]
 name = "byteorder-lite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1134,16 +1128,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
-]
-
-[[package]]
-name = "console_error_panic_hook"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
-dependencies = [
- "cfg-if",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -1722,29 +1706,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "env_filter"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e90c2accc4b07a8456ea0debdc2e7587bdd890680d71173a15d4ae604f6eef"
-dependencies = [
- "log",
- "regex",
-]
-
-[[package]]
-name = "env_logger"
-version = "0.11.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0621c04f2196ac3f488dd583365b9c09be011a4ab8b9f37248ffcc8f6198b56a"
-dependencies = [
- "anstream",
- "anstyle",
- "env_filter",
- "jiff",
- "log",
-]
-
-[[package]]
 name = "epaint"
 version = "0.34.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2170,13 +2131,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0de51e6874e94e7bf76d726fc5d13ba782deca734ff60d5bb2fb2607c7406555"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
  "wasip2",
  "wasip3",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2668,17 +2627,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "icns"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "467efeb2c1e570cebb9863f9173447f8fe92303d66adc97cb89ac824b60e7a0f"
-dependencies = [
- "byteorder",
- "hayro-jpeg2000",
- "png 0.18.1",
-]
-
-[[package]]
 name = "icu_collections"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3045,30 +2993,6 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
-
-[[package]]
-name = "jiff"
-version = "0.2.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4603d3033e49e2b0e31229fcab20a5d40089c607d975cd9c80551dc69eed9102"
-dependencies = [
- "jiff-static",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff-static"
-version = "0.2.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "782d32378dddf207193ac91cefb848ad41abb58195c95168e1291227a0832b47"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
 
 [[package]]
 name = "jni"
@@ -4156,130 +4080,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
-name = "pdf-async-runtime"
-version = "0.5.0"
-dependencies = [
- "image",
- "pdf-calibration",
- "pdf-flashcards",
- "pdf-import",
- "pdf-impose",
- "pdf-typeset",
- "tokio",
-]
-
-[[package]]
-name = "pdf-calibration"
-version = "0.5.0"
-dependencies = [
- "lopdf",
- "pdf-units",
- "pj-storage",
- "tempfile",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "pdf-flashcards"
-version = "0.5.0"
-dependencies = [
- "csv",
- "log",
- "lopdf",
- "pdf-units",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "ttf-parser",
-]
-
-[[package]]
-name = "pdf-geometry"
-version = "0.5.0"
-dependencies = [
- "approx",
- "flate2",
- "lopdf",
- "pdf-units",
- "sha2",
- "thiserror 2.0.18",
- "weezl",
-]
-
-[[package]]
-name = "pdf-import"
-version = "0.5.0"
-dependencies = [
- "flate2",
- "image",
- "junk-libs-platen",
- "log",
- "lopdf",
- "pj-document",
- "regex",
- "serde",
- "tar",
- "thiserror 2.0.18",
- "ureq",
- "url",
-]
-
-[[package]]
-name = "pdf-impose"
-version = "0.5.0"
-dependencies = [
- "image",
- "junk-libs-platen",
- "log",
- "lopdf",
- "pdf-geometry",
- "pdf-units",
- "pj-storage",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
-name = "pdf-typeset"
-version = "0.5.0"
-dependencies = [
- "base64",
- "fontdb",
- "image",
- "log",
- "lopdf",
- "pdf-geometry",
- "pdf-units",
- "pj-document",
- "pulldown-cmark",
- "ratex-layout",
- "ratex-parser",
- "ratex-svg",
- "ratex-types",
- "scraper",
- "serde",
- "tex2typst-rs",
- "thiserror 2.0.18",
- "tokio",
- "typst",
- "typst-as-lib",
- "typst-pdf",
-]
-
-[[package]]
-name = "pdf-units"
-version = "0.5.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "pdf-writer"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4459,6 +4259,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "pj-calibration"
+version = "0.5.0"
+dependencies = [
+ "lopdf",
+ "pj-storage",
+ "pj-units",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "pj-cards"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "eframe",
+ "egui",
+ "log",
+ "pj-calibration",
+ "pj-flashcards",
+ "pj-project",
+ "pj-runtime",
+ "pj-storage",
+ "pj-ui-kit",
+ "pj-units",
+ "rfd",
+ "tokio",
+]
+
+[[package]]
 name = "pj-document"
 version = "0.5.0"
 dependencies = [
@@ -4467,16 +4298,103 @@ dependencies = [
 ]
 
 [[package]]
+name = "pj-flashcards"
+version = "0.5.0"
+dependencies = [
+ "csv",
+ "log",
+ "lopdf",
+ "pj-units",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "ttf-parser",
+]
+
+[[package]]
+name = "pj-geometry"
+version = "0.5.0"
+dependencies = [
+ "approx",
+ "flate2",
+ "lopdf",
+ "pj-units",
+ "sha2",
+ "thiserror 2.0.18",
+ "weezl",
+]
+
+[[package]]
+name = "pj-import"
+version = "0.5.0"
+dependencies = [
+ "flate2",
+ "image",
+ "junk-libs-platen",
+ "log",
+ "lopdf",
+ "pj-document",
+ "regex",
+ "serde",
+ "tar",
+ "thiserror 2.0.18",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "pj-impose"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "eframe",
+ "egui",
+ "log",
+ "pj-calibration",
+ "pj-document",
+ "pj-geometry",
+ "pj-imposition",
+ "pj-project",
+ "pj-runtime",
+ "pj-storage",
+ "pj-ui-kit",
+ "pj-units",
+ "rfd",
+ "tokio",
+]
+
+[[package]]
+name = "pj-imposition"
+version = "0.5.0"
+dependencies = [
+ "image",
+ "junk-libs-platen",
+ "log",
+ "lopdf",
+ "pj-geometry",
+ "pj-storage",
+ "pj-units",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "pj-project"
 version = "0.5.0"
 dependencies = [
  "base64",
- "pdf-flashcards",
- "pdf-import",
- "pdf-impose",
- "pdf-typeset",
- "pdf-units",
+ "pj-flashcards",
+ "pj-import",
+ "pj-imposition",
  "pj-storage",
+ "pj-typesetting",
+ "pj-units",
  "ron",
  "serde",
  "serde_json",
@@ -4486,11 +4404,106 @@ dependencies = [
 ]
 
 [[package]]
+name = "pj-runtime"
+version = "0.5.0"
+dependencies = [
+ "image",
+ "tokio",
+]
+
+[[package]]
 name = "pj-storage"
 version = "0.5.0"
 dependencies = [
+ "pj-units",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
+
+[[package]]
+name = "pj-typeset"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "eframe",
+ "egui",
+ "log",
+ "pj-document",
+ "pj-import",
+ "pj-imposition",
+ "pj-project",
+ "pj-runtime",
+ "pj-storage",
+ "pj-typesetting",
+ "pj-ui-kit",
+ "pj-units",
+ "rfd",
+ "tokio",
+]
+
+[[package]]
+name = "pj-typesetting"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "fontdb",
+ "image",
+ "log",
+ "lopdf",
+ "pj-document",
+ "pj-geometry",
+ "pj-units",
+ "pulldown-cmark",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-svg",
+ "ratex-types",
+ "scraper",
+ "serde",
+ "tex2typst-rs",
+ "thiserror 2.0.18",
+ "tokio",
+ "typst",
+ "typst-as-lib",
+ "typst-pdf",
+]
+
+[[package]]
+name = "pj-ui-kit"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "image",
+ "junk-libs-egui-docview",
+ "junk-libs-platen",
+ "log",
+ "pj-calibration",
+ "pj-runtime",
+ "pj-storage",
+ "pj-units",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "pj-units"
+version = "0.5.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pj-win-shim"
+version = "0.5.0"
 
 [[package]]
 name = "pkg-config"
@@ -4643,60 +4656,6 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn",
-]
-
-[[package]]
-name = "print-junk-cli"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "clap",
- "env_logger",
- "log",
- "pdf-calibration",
- "pdf-flashcards",
- "pdf-import",
- "pdf-impose",
- "pdf-typeset",
- "pdf-units",
- "pj-storage",
- "tokio",
-]
-
-[[package]]
-name = "print-junk-gui"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "base64",
- "chrono",
- "console_error_panic_hook",
- "eframe",
- "egui",
- "getrandom 0.4.2",
- "icns",
- "image",
- "junk-libs-egui-docview",
- "junk-libs-platen",
- "log",
- "pdf-async-runtime",
- "pdf-calibration",
- "pdf-flashcards",
- "pdf-import",
- "pdf-impose",
- "pdf-typeset",
- "pdf-units",
- "pj-project",
- "pj-storage",
- "rfd",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "winresource",
 ]
 
 [[package]]
@@ -5588,15 +5547,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_spanned"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "serde_yaml"
 version = "0.9.34+deprecated"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6017,7 +5967,7 @@ dependencies = [
  "cfg-expr",
  "heck",
  "pkg-config",
- "toml 0.8.23",
+ "toml",
  "version-compare",
 ]
 
@@ -6269,24 +6219,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
- "serde_spanned 0.6.9",
+ "serde_spanned",
  "toml_datetime 0.6.11",
  "toml_edit 0.22.27",
-]
-
-[[package]]
-name = "toml"
-version = "1.1.2+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81f3d15e84cbcd896376e6730314d59fb5a87f31e4b038454184435cd57defee"
-dependencies = [
- "indexmap",
- "serde_core",
- "serde_spanned 1.1.1",
- "toml_datetime 1.1.1+spec-1.1.0",
- "toml_parser",
- "toml_writer",
- "winnow 1.0.3",
 ]
 
 [[package]]
@@ -6315,7 +6250,7 @@ checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
  "indexmap",
  "serde",
- "serde_spanned 0.6.9",
+ "serde_spanned",
  "toml_datetime 0.6.11",
  "toml_write",
  "winnow 0.7.15",
@@ -6347,12 +6282,6 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
-
-[[package]]
-name = "toml_writer"
-version = "1.1.1+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
 
 [[package]]
 name = "tracing"
@@ -6485,7 +6414,7 @@ dependencies = [
  "indexmap",
  "rustc-hash 2.1.2",
  "stacker",
- "toml 0.8.23",
+ "toml",
  "typst-library",
  "typst-macros",
  "typst-syntax",
@@ -6616,7 +6545,7 @@ dependencies = [
  "smallvec",
  "syntect",
  "time",
- "toml 0.8.23",
+ "toml",
  "ttf-parser",
  "two-face",
  "typed-arena",
@@ -6724,7 +6653,7 @@ dependencies = [
  "ecow",
  "rustc-hash 2.1.2",
  "serde",
- "toml 0.8.23",
+ "toml",
  "typst-timing",
  "typst-utils",
  "unicode-ident",
@@ -8011,16 +7940,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0592e1c9d151f854e6fd382574c3a0855250e1d9b2f99d9281c6e6391af352f1"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "winresource"
-version = "0.1.31"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0986a8b1d586b7d3e4fe3d9ea39fb451ae22869dcea4aa109d287a374d866087"
-dependencies = [
- "toml 1.1.2+spec-1.1.0",
- "version_check",
 ]
 
 [[package]]

@@ -8,19 +8,26 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["full"]
+imposition = ["dep:pj-imposition"]
+flashcards = ["dep:pj-flashcards"]
+typesetting = ["dep:pj-typesetting", "dep:pj-import", "dep:base64"]
+full = ["imposition", "flashcards", "typesetting", "dep:ron"]
+
 [dependencies]
-pdf-flashcards = { path = "../pdf-flashcards" }
-pdf-impose = { path = "../pdf-impose" }
-pdf-import = { path = "../pdf-import" }
-pdf-typeset = { path = "../pdf-typeset" }
-pdf-units = { path = "../pdf-units" }
+pj-flashcards = { path = "../pj-flashcards", optional = true }
+pj-imposition = { path = "../pj-imposition", optional = true }
+pj-import = { path = "../pj-import", optional = true }
+pj-typesetting = { path = "../pj-typesetting", optional = true }
+pj-units = { path = "../pj-units" }
 pj-storage = { path = "../pj-storage" }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 sha2.workspace = true
 zip.workspace = true
-base64 = "0.22"
-ron = "0.12"
+base64 = { version = "0.22", optional = true }
+ron = { version = "0.12", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

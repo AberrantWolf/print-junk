@@ -1,0 +1,47 @@
+[package]
+name = "pj-typeset"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Print Junk Typeset — Dual-mode CLI & GUI book typesetting studio (Markdown, Text, HTML, URL, arXiv → Typst → PDF)"
+
+[[bin]]
+name = "pj-typeset"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["gui", "pdf-viewer", "hires-import"]
+gui = [
+    "dep:pj-ui-kit",
+    "dep:pj-runtime",
+    "dep:eframe",
+    "dep:egui",
+    "dep:rfd",
+    "dep:log",
+]
+pdf-viewer = ["gui", "pj-ui-kit/pdf-viewer"]
+hires-import = ["pj-import/hires"]
+
+[dependencies]
+pj-document = { path = "../pj-document" }
+pj-imposition = { path = "../pj-imposition", default-features = false, features = ["serde"] }
+pj-import = { path = "../pj-import" }
+pj-project = { path = "../pj-project", default-features = false, features = ["typesetting"] }
+pj-storage = { path = "../pj-storage" }
+pj-typesetting = { path = "../pj-typesetting" }
+pj-units = { path = "../pj-units", features = ["serde"] }
+clap.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# Optional GUI dependencies (omitted under `--no-default-features`)
+pj-runtime = { path = "../pj-runtime", optional = true }
+pj-ui-kit = { path = "../pj-ui-kit", default-features = false, optional = true }
+eframe = { workspace = true, features = ["persistence"], optional = true }
+egui = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+log = { workspace = true, optional = true }

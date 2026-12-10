@@ -1,0 +1,20 @@
+[package]
+name = "pj-geometry"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lopdf.workspace = true
+pj-units = { path = "../pj-units", default-features = false }
+thiserror.workspace = true
+sha2.workspace = true
+flate2 = "1"
+weezl = "0.1"
+
+[dev-dependencies]
+approx = "0.5"

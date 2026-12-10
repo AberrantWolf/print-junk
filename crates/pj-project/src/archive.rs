@@ -4,7 +4,7 @@ use crate::{
     AppProject, FlashcardSettings, PROJECT_VERSION, ProjectRef, ProjectSummary,
     TypesettingSettings, from_json, invalid_data,
 };
-use pdf_impose::ImpositionJobOptions;
+use pj_imposition::ImpositionJobOptions;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

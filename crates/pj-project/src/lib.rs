@@ -1,17 +1,35 @@
 //! Desktop project snapshots and portable, atomic archives.
 //! No GUI state, renderer handles, or command queues are serialized.
-use pdf_impose::ImpositionJobOptions;
-use serde::{Deserialize, Serialize};
+//!
+//! Feature flags (`imposition`, `typesetting`, `flashcards`) allow each studio
+//! binary (`pj-impose`, `pj-typeset`, `pj-cards`) to depend only on its own
+//! domain crate without pulling Typst into offline imposition or card tools.
+
+#[cfg(feature = "full")]
 mod archive;
 mod migration;
+#[cfg(feature = "full")]
 mod session_migration;
 mod settings;
+mod studio;
+
+#[cfg(feature = "full")]
 pub use archive::{read_file, write_file};
+#[cfg(feature = "full")]
 pub use migration::{from_json, from_session_ron};
+#[cfg(any(feature = "typesetting", feature = "flashcards"))]
 pub use settings::*;
+pub use studio::*;
+
+#[cfg(feature = "full")]
+use pj_imposition::ImpositionJobOptions;
+#[cfg(feature = "full")]
+use serde::{Deserialize, Serialize};
+
 pub const PROJECT_EXTENSION: &str = "pjproj";
 pub const PROJECT_VERSION: u32 = 7;
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 pub struct ProjectRef<'a> {
     pub version: u32,
@@ -20,8 +38,7 @@ pub struct ProjectRef<'a> {
     pub typesetting: &'a TypesettingSettings,
 }
 
-/// Lightweight manifest data used by Home and recent-project inspection without
-/// inflating embedded source blobs.
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSummary {
@@ -30,6 +47,7 @@ pub struct ProjectSummary {
     pub source_badges: Vec<String>,
 }
 
+#[cfg(feature = "full")]
 impl ProjectSummary {
     pub fn from_project(project: &ProjectRef<'_>) -> Self {
         let mut modules = Vec::new();
@@ -64,6 +82,7 @@ impl ProjectSummary {
     }
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppProject {
@@ -74,6 +93,7 @@ pub struct AppProject {
     pub typesetting: TypesettingSettings,
 }
 
+#[cfg(feature = "full")]
 impl AppProject {
     pub fn as_project_ref(&self) -> ProjectRef<'_> {
         ProjectRef {
@@ -85,6 +105,7 @@ impl AppProject {
     }
 }
 
+#[cfg(feature = "full")]
 pub fn capture(project: &ProjectRef<'_>) -> AppProject {
     AppProject {
         version: PROJECT_VERSION,
@@ -95,15 +116,13 @@ pub fn capture(project: &ProjectRef<'_>) -> AppProject {
     }
 }
 
-/// Dirty state belongs to editable inputs and approvals, not preview reports
-/// or which inspector happens to be open. Large immutable payloads are shared
-/// in snapshots, so their identity can be compared without hashing every frame.
+#[cfg(feature = "full")]
 pub fn input_fingerprint(project: &ProjectRef<'_>) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     let mut settings = serde_json::to_value(project).expect("project settings are serializable");
     if let Some(typesetting) = settings["typesetting"].as_object_mut() {
-        for key in ["workspace", "preview_visible"] {
+        for key in ["workspace", "preview_visible", "watch_source_file"] {
             typesetting.remove(key);
         }
         if let Some(import) = typesetting
@@ -123,11 +142,11 @@ pub fn input_fingerprint(project: &ProjectRef<'_>) -> u64 {
     hasher.finish()
 }
 
-fn invalid_data(error: impl ToString) -> std::io::Error {
+pub(crate) fn invalid_data(error: impl ToString) -> std::io::Error {
     let message = error.to_string();
     drop(error);
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests;

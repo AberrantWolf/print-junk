@@ -79,14 +79,26 @@ jobs:
       - run: cargo build --workspace --no-default-features --locked
 
   wasm:
-    name: WASM compilation (not browser filesystem acceptance)
+    name: WASM portability check (portable pj-* crates)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - run: cargo build -p print-junk-gui --target wasm32-unknown-unknown --no-default-features --locked
+      - run: >
+          cargo check
+          -p pj-units
+          -p pj-document
+          -p pj-geometry
+          -p pj-calibration
+          -p pj-imposition
+          -p pj-flashcards
+          -p pj-storage
+          -p pj-runtime
+          --target wasm32-unknown-unknown
+          --no-default-features
+          --locked
 
   output-regressions:
     name: Independent PDF output regressions
@@ -96,5 +108,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y poppler-utils fonts-dejavu-core
       - run: python -m pip install -r tools/pdf-quality/requirements.txt
-      - run: cargo build -p pdf-impose --example coordinate_fixture --locked
+      - run: cargo build -p pj-imposition --example coordinate_fixture --locked
       - run: python tools/pdf-quality/check_coordinates.py "${{ runner.temp }}/pj-coordinates" --fixture-binary target/debug/examples/coordinate_fixture

@@ -1,0 +1,32 @@
+[package]
+name = "pj-import"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pj-document = { path = "../pj-document" }
+ureq = "3.3"
+url = "2.5"
+regex = "1"
+thiserror.workspace = true
+log.workspace = true
+serde = { workspace = true, features = ["derive"] }
+
+# Hi-res figure upgrades (the `hires` feature): fetch the arXiv e-print source
+# and re-rasterize vector figures at print resolution via the shared render
+# core. Optional so `--no-default-features` builds skip the renderer entirely.
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", optional = true }
+image = { workspace = true, optional = true }
+junk-libs-platen = { workspace = true, optional = true }
+
+[features]
+hires = ["dep:flate2", "dep:tar", "dep:image", "dep:junk-libs-platen"]
+
+[dev-dependencies]
+lopdf.workspace = true

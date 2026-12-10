@@ -4,7 +4,7 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 fn to_json(project: &ProjectRef<'_>) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(project)
 }
-use pdf_typeset::InputFormat;
+use pj_typesetting::InputFormat;
 
 #[test]
 fn session_versions_are_read_before_schema_and_legacy_defaults_are_explicit() {
@@ -12,15 +12,15 @@ fn session_versions_are_read_before_schema_and_legacy_defaults_are_explicit() {
     struct LegacySession<'a> {
         version: u32,
         flashcards: &'a FlashcardSettings,
-        impose: pdf_impose::LegacyImpositionJobV2,
+        impose: pj_imposition::LegacyImpositionJobV2,
         typesetting: &'a TypesettingSettings,
     }
     let flashcards = FlashcardSettings::default();
     let typesetting = TypesettingSettings::default();
     let mut impose = ImpositionJobOptions::default();
-    impose.production.press_margins = pdf_impose::PressMargins::Manual(pdf_units::Insets::uniform(
-        pdf_units::Length::from_mm(11.0),
-    ));
+    impose.production.press_margins = pj_imposition::PressMargins::Manual(
+        pj_units::Insets::uniform(pj_units::Length::from_mm(11.0)),
+    );
     let mut legacy = serde_json::to_value(&impose).unwrap();
     legacy["version"] = 2.into();
     legacy["production"]
@@ -43,7 +43,7 @@ fn session_versions_are_read_before_schema_and_legacy_defaults_are_explicit() {
     assert_eq!(restored.version, PROJECT_VERSION);
     assert_eq!(
         restored.impose.production.signatures.policy,
-        pdf_impose::SignaturePolicy::PadToSize
+        pj_imposition::SignaturePolicy::PadToSize
     );
     assert_eq!(restored.impose.production.signatures.maximum_sheets, 4);
     assert_eq!(
@@ -59,7 +59,7 @@ fn session_versions_are_read_before_schema_and_legacy_defaults_are_explicit() {
             .production
             .signatures
             .policy,
-        pdf_impose::SignaturePolicy::Balanced
+        pj_imposition::SignaturePolicy::Balanced
     );
     let Err(error) =
         from_session_ron("(version: 99, impose: (version: 99), future_schema: Some(Broken))")

@@ -1,0 +1,18 @@
+[package]
+name = "pj-calibration"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pj-units = { path = "../pj-units" }
+pj-storage = { path = "../pj-storage" }
+lopdf.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3.15"

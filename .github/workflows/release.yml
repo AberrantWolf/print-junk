@@ -54,10 +54,8 @@ jobs:
           key: ${{ matrix.target }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ matrix.target }}-cargo-registry-
 
-      - name: Build release binaries
+      - name: Build release suite binaries
         run: cargo build --release --locked --target ${{ matrix.target }}
-
-      # --- macOS code signing setup ---
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS' && env.HAS_MACOS_SIGNING == 'true'
@@ -83,79 +81,56 @@ jobs:
             exit 1
           fi
           echo "MACOS_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-          echo "Found signing identity: $IDENTITY"
 
-      # --- CLI packaging (all platforms) ---
-
-      - name: Package CLI (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME}"
-          CLI_DIR="pdft-${VERSION}-${{ matrix.display_name }}"
-          mkdir -p "$CLI_DIR"
-          cp "target/${{ matrix.target }}/release/pdft" "$CLI_DIR/"
-          tar czf "${CLI_DIR}.tar.gz" "$CLI_DIR"
-          echo "CLI_ARCHIVE=${CLI_DIR}.tar.gz" >> "$GITHUB_ENV"
-
-      - name: Package CLI (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $Version = "$env:GITHUB_REF_NAME"
-          $CliDir = "pdft-${Version}-${{ matrix.display_name }}"
-          New-Item -ItemType Directory -Path $CliDir
-          Copy-Item "target\${{ matrix.target }}\release\pdft.exe" "$CliDir\"
-          Compress-Archive -Path "$CliDir\*" -DestinationPath "${CliDir}.zip"
-          echo "CLI_ARCHIVE=${CliDir}.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      # --- GUI packaging (platform-specific native bundles) ---
-
-      - name: Build GUI .app bundle (macOS)
+      - name: Package macOS .app bundles & standalone tarballs
         if: runner.os == 'macOS'
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME}"
-          APP="Print Junk.app"
+          mkdir -p dist suite_apps
+          ENTITLEMENTS="crates/pj-ui-kit/assets/entitlements.plist"
 
-          mkdir -p "$APP/Contents/MacOS"
-          mkdir -p "$APP/Contents/Resources"
+          build_mac_app() {
+            local BIN="$1"
+            local APP_TITLE="$2"
+            local BUNDLE_ID="$3"
+            local APP_DIR="suite_apps/${APP_TITLE}.app"
 
-          cp "target/${{ matrix.target }}/release/print-junk-gui" "$APP/Contents/MacOS/"
-          cp "crates/print-junk-gui/assets/icon.icns" "$APP/Contents/Resources/AppIcon.icns"
+            mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+            cp "target/${{ matrix.target }}/release/${BIN}" "$APP_DIR/Contents/MacOS/"
+            cp "crates/pj-ui-kit/assets/icon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+            sed \
+              -e "s/\${VERSION}/${VERSION#v}/g" \
+              -e "s/\${APP_NAME}/${APP_TITLE}/g" \
+              -e "s/\${BUNDLE_ID}/${BUNDLE_ID}/g" \
+              -e "s/\${EXECUTABLE}/${BIN}/g" \
+              "crates/pj-ui-kit/assets/Info.plist" > "$APP_DIR/Contents/Info.plist"
 
-          # Substitute version into Info.plist
-          sed "s/\${VERSION}/${VERSION#v}/g" \
-            "crates/print-junk-gui/assets/Info.plist" > "$APP/Contents/Info.plist"
+            if [ "$HAS_MACOS_SIGNING" = "true" ]; then
+              codesign --force --options runtime --timestamp \
+                --entitlements "$ENTITLEMENTS" \
+                --sign "$MACOS_SIGN_IDENTITY" \
+                "$APP_DIR/Contents/MacOS/${BIN}"
+              codesign --force --options runtime --timestamp \
+                --entitlements "$ENTITLEMENTS" \
+                --sign "$MACOS_SIGN_IDENTITY" \
+                "$APP_DIR"
+              codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+            fi
 
-          echo "GUI_APP=${APP}" >> "$GITHUB_ENV"
-          echo "GUI_ARCHIVE=Print-Junk-${VERSION}-${{ matrix.display_name }}.zip" >> "$GITHUB_ENV"
+            # Individual dual-mode app zip (so users can download just Impose without Typeset)
+            ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" \
+              "dist/${BIN}-${VERSION}-${{ matrix.display_name }}.zip"
+          }
 
-      - name: Sign GUI .app bundle (macOS)
-        if: runner.os == 'macOS' && env.HAS_MACOS_SIGNING == 'true'
-        shell: bash
-        run: |
-          ENTITLEMENTS="crates/print-junk-gui/assets/entitlements.plist"
+          build_mac_app "pj-impose" "Print Junk Impose" "com.aberrantwolf.print-junk.impose"
+          build_mac_app "pj-typeset" "Print Junk Typeset" "com.aberrantwolf.print-junk.typeset"
+          build_mac_app "pj-cards" "Print Junk Cards" "com.aberrantwolf.print-junk.cards"
 
-          # Sign the GUI executable, then its bundle.
-          codesign --force --options runtime --timestamp \
-            --entitlements "$ENTITLEMENTS" \
-            --sign "$MACOS_SIGN_IDENTITY" \
-            "$GUI_APP/Contents/MacOS/print-junk-gui"
-          codesign --force --options runtime --timestamp \
-            --entitlements "$ENTITLEMENTS" \
-            --sign "$MACOS_SIGN_IDENTITY" \
-            "$GUI_APP"
+          ditto -c -k --sequesterRsrc suite_apps \
+            "dist/Print-Junk-Suite-${VERSION}-${{ matrix.display_name }}.zip"
 
-          codesign --verify --deep --strict --verbose=2 "$GUI_APP"
-
-      - name: Zip GUI .app bundle (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          ditto -c -k --sequesterRsrc --keepParent "$GUI_APP" "$GUI_ARCHIVE"
-
-      - name: Notarize and staple (macOS)
+      - name: Notarize and staple macOS bundles
         if: runner.os == 'macOS' && env.HAS_MACOS_SIGNING == 'true'
         env:
           APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
@@ -163,66 +138,62 @@ jobs:
           TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
         shell: bash
         run: |
-          xcrun notarytool submit "$GUI_ARCHIVE" \
+          VERSION="${GITHUB_REF_NAME}"
+          SUITE_ZIP="dist/Print-Junk-Suite-${VERSION}-${{ matrix.display_name }}.zip"
+          xcrun notarytool submit "$SUITE_ZIP" \
             --apple-id "$APPLE_ID" \
             --password "$NOTARY_PW" \
             --team-id "$TEAM_ID" \
             --wait
-          xcrun stapler staple "$GUI_APP"
-          xcrun stapler validate "$GUI_APP"
+          for APP_DIR in suite_apps/*.app; do
+            xcrun stapler staple "$APP_DIR"
+            xcrun stapler validate "$APP_DIR"
+          done
+          rm -f dist/*.zip
+          ditto -c -k --sequesterRsrc --keepParent "suite_apps/Print Junk Impose.app" \
+            "dist/pj-impose-${VERSION}-${{ matrix.display_name }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "suite_apps/Print Junk Typeset.app" \
+            "dist/pj-typeset-${VERSION}-${{ matrix.display_name }}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "suite_apps/Print Junk Cards.app" \
+            "dist/pj-cards-${VERSION}-${{ matrix.display_name }}.zip"
+          ditto -c -k --sequesterRsrc suite_apps "$SUITE_ZIP"
 
-          # Re-zip so the downloaded archive carries the stapled ticket.
-          rm "$GUI_ARCHIVE"
-          ditto -c -k --sequesterRsrc --keepParent "$GUI_APP" "$GUI_ARCHIVE"
-
-      - name: Package GUI (Linux AppImage)
+      - name: Package Linux dual-mode binaries
         if: runner.os == 'Linux'
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME}"
-          APPDIR="Print-Junk.AppDir"
+          mkdir -p dist suite_bin
+          for BIN in pj-impose pj-typeset pj-cards; do
+            cp "target/${{ matrix.target }}/release/${BIN}" suite_bin/
+            tar czf "dist/${BIN}-${VERSION}-${{ matrix.display_name }}.tar.gz" -C suite_bin "${BIN}"
+          done
+          tar czf "dist/Print-Junk-Suite-${VERSION}-${{ matrix.display_name }}.tar.gz" -C suite_bin .
 
-          mkdir -p "$APPDIR/usr/bin"
-
-          cp "target/${{ matrix.target }}/release/print-junk-gui" "$APPDIR/usr/bin/"
-          cp "crates/print-junk-gui/assets/print-junk-gui.desktop" "$APPDIR/"
-          cp "crates/print-junk-gui/assets/icon-256.png" "$APPDIR/print-junk-gui.png"
-
-          # Create AppRun symlink
-          ln -s usr/bin/print-junk-gui "$APPDIR/AppRun"
-
-          # Download and run appimagetool
-          wget -q "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-          chmod +x appimagetool-x86_64.AppImage
-          ./appimagetool-x86_64.AppImage --appimage-extract-and-run "$APPDIR" \
-            "Print-Junk-${VERSION}-linux-x64.AppImage"
-
-          echo "GUI_ARCHIVE=Print-Junk-${VERSION}-linux-x64.AppImage" >> "$GITHUB_ENV"
-
-      - name: Package GUI (Windows)
+      - name: Package Windows dual-mode binaries & console .com shims
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $Version = "$env:GITHUB_REF_NAME"
-          $GuiDir = "Print-Junk-${Version}-${{ matrix.display_name }}"
-          New-Item -ItemType Directory -Path $GuiDir
-          Copy-Item "target\${{ matrix.target }}\release\print-junk-gui.exe" "$GuiDir\"
-          Compress-Archive -Path "$GuiDir\*" -DestinationPath "${GuiDir}.zip"
-          echo "GUI_ARCHIVE=${GuiDir}.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          New-Item -ItemType Directory -Path "dist"
+          New-Item -ItemType Directory -Path "suite_win"
+          $Shim = "target\${{ matrix.target }}\release\pj-win-shim.exe"
 
-      # --- Upload both artifacts ---
+          foreach ($Bin in @("pj-impose", "pj-typeset", "pj-cards")) {
+            $SingleDir = "single_${Bin}"
+            New-Item -ItemType Directory -Path $SingleDir
+            Copy-Item "target\${{ matrix.target }}\release\${Bin}.exe" "$SingleDir\${Bin}.exe"
+            Copy-Item $Shim "$SingleDir\${Bin}.com"
+            Copy-Item "$SingleDir\*" "suite_win\"
+            Compress-Archive -Path "$SingleDir\*" -DestinationPath "dist\${Bin}-${Version}-${{ matrix.display_name }}.zip"
+          }
+          Compress-Archive -Path "suite_win\*" -DestinationPath "dist\Print-Junk-Suite-${Version}-${{ matrix.display_name }}.zip"
 
-      - name: Upload CLI artifact
+      - name: Upload release archives
         uses: actions/upload-artifact@v7
         with:
-          name: cli-${{ matrix.display_name }}
-          path: ${{ env.CLI_ARCHIVE }}
-
-      - name: Upload GUI artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: gui-${{ matrix.display_name }}
-          path: ${{ env.GUI_ARCHIVE }}
+          name: release-${{ matrix.display_name }}
+          path: dist/*
 
   release:
     name: Create Release

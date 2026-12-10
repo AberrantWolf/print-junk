@@ -1,30 +1,34 @@
 //! Versioned project data, independent of windows, textures, font enumeration,
 //! command queues and in-flight preview caches. Payloads share immutable storage.
-use pdf_flashcards::{ColumnRole, Duplex, MeasurementSystem};
-use pdf_typeset::{InputFormat, TypesetConfig};
-use pdf_units::{DuplexCalibration, PaperSize};
+
+#[cfg(any(feature = "typesetting", feature = "flashcards"))]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "typesetting")]
 use std::{path::PathBuf, sync::Arc};
 
+#[cfg(feature = "typesetting")]
 pub type SharedAssets = Arc<Vec<(String, Vec<u8>)>>;
-pub type SectionOverrides = std::collections::HashMap<String, pdf_typeset::SectionOverride>;
+#[cfg(feature = "typesetting")]
+pub type SectionOverrides = std::collections::HashMap<String, pj_typesetting::SectionOverride>;
 
+#[cfg(feature = "flashcards")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SizingMode {
     Grid,
     CardSize,
 }
 
+#[cfg(feature = "flashcards")]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlashcardSettings {
     pub csv_path: String,
     pub csv_has_headers: bool,
-    pub column_roles: Vec<ColumnRole>,
+    pub column_roles: Vec<pj_flashcards::ColumnRole>,
     #[serde(skip)]
     pub paste_text: String,
-    pub paper_size: PaperSize,
-    pub measurement_system: MeasurementSystem,
+    pub paper_size: pj_units::PaperSize,
+    pub measurement_system: pj_flashcards::MeasurementSystem,
     pub sizing_mode: SizingMode,
     pub margin_top: f32,
     pub margin_bottom: f32,
@@ -39,9 +43,11 @@ pub struct FlashcardSettings {
     #[serde(alias = "font_size_pt")]
     pub front_font_size_pt: f32,
     pub back_font_size_pt: f32,
-    pub duplex: Duplex,
-    pub duplex_calibration: DuplexCalibration,
+    pub duplex: pj_flashcards::Duplex,
+    pub duplex_calibration: pj_units::DuplexCalibration,
 }
+
+#[cfg(feature = "flashcards")]
 impl Default for FlashcardSettings {
     fn default() -> Self {
         Self {
@@ -49,9 +55,9 @@ impl Default for FlashcardSettings {
             csv_has_headers: true,
             column_roles: Vec::new(),
             paste_text: String::new(),
-            paper_size: PaperSize::Letter,
-            measurement_system: MeasurementSystem::Inches,
-            sizing_mode: SizingMode::Grid,
+            paper_size: pj_units::PaperSize::Letter,
+            measurement_system: pj_flashcards::MeasurementSystem::Inches,
+            sizing_mode: SizingMode::CardSize,
             margin_top: 10.16,
             margin_bottom: 10.16,
             margin_left: 10.16,
@@ -59,17 +65,18 @@ impl Default for FlashcardSettings {
             card_width: 63.5,
             card_height: 88.9,
             rows: 2,
-            columns: 3,
+            columns: 2,
             row_spacing: 5.08,
             column_spacing: 5.08,
             front_font_size_pt: 12.0,
             back_font_size_pt: 12.0,
-            duplex: Duplex::LongEdge,
-            duplex_calibration: DuplexCalibration::ZERO,
+            duplex: pj_flashcards::Duplex::LongEdge,
+            duplex_calibration: pj_units::DuplexCalibration::ZERO,
         }
     }
 }
 
+#[cfg(feature = "typesetting")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TypesettingWorkspace {
@@ -82,6 +89,7 @@ pub enum TypesettingWorkspace {
     Output,
 }
 
+#[cfg(feature = "typesetting")]
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImportedSource {
@@ -89,17 +97,20 @@ pub struct ImportedSource {
     #[serde(alias = "html", skip_serializing)]
     pub payload: Arc<String>,
     #[serde(default = "default_import_kind")]
-    pub kind: InputFormat,
+    pub kind: pj_typesetting::InputFormat,
     #[serde(deserialize_with = "deserialize_legacy_assets", skip_serializing)]
     pub raw_assets: SharedAssets,
     pub overrides: SectionOverrides,
-    pub asset_report: Option<pdf_import::AssetReport>,
+    pub asset_report: Option<pj_import::AssetReport>,
 }
-fn default_import_kind() -> InputFormat {
-    InputFormat::Html
+
+#[cfg(feature = "typesetting")]
+fn default_import_kind() -> pj_typesetting::InputFormat {
+    pj_typesetting::InputFormat::Html
 }
 
 /// Legacy v3 inline assets; explicit archives now store verified blob references.
+#[cfg(feature = "typesetting")]
 pub fn deserialize_legacy_assets<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<SharedAssets, D::Error> {
@@ -116,33 +127,35 @@ pub fn deserialize_legacy_assets<'de, D: serde::Deserializer<'de>>(
         .map(Arc::new)
 }
 
+#[cfg(feature = "typesetting")]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TypesettingSettings {
     pub source_path: Option<PathBuf>,
     #[serde(skip)]
     pub source_text: String,
-    pub format: InputFormat,
-    pub config: TypesetConfig,
+    pub format: pj_typesetting::InputFormat,
+    pub config: pj_typesetting::TypesetConfig,
     pub include_imported_sources: bool,
     pub workspace: TypesettingWorkspace,
     pub preview_visible: bool,
+    pub watch_source_file: bool,
     pub import: Option<ImportedSource>,
-    /// Source path retained when a v6 project used the retired EPUB workflow.
-    /// The UI presents the Calibre-to-PDF recovery path and never interprets it
-    /// as an authoring source.
     pub retired_ebook_source: Option<String>,
 }
+
+#[cfg(feature = "typesetting")]
 impl Default for TypesettingSettings {
     fn default() -> Self {
         Self {
             source_path: None,
             source_text: String::new(),
-            format: InputFormat::Markdown,
-            config: TypesetConfig::default(),
+            format: pj_typesetting::InputFormat::Markdown,
+            config: pj_typesetting::TypesetConfig::default(),
             include_imported_sources: true,
             workspace: TypesettingWorkspace::Source,
             preview_visible: true,
+            watch_source_file: true,
             import: None,
             retired_ebook_source: None,
         }

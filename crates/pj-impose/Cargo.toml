@@ -1,0 +1,47 @@
+[package]
+name = "pj-impose"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Print Junk Impose — Dual-mode CLI & GUI signature imposition, cut-and-stack, and duplex bindery studio"
+
+[[bin]]
+name = "pj-impose"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["gui", "pdf-viewer", "raster-bleed"]
+gui = [
+    "dep:pj-ui-kit",
+    "dep:pj-runtime",
+    "dep:eframe",
+    "dep:egui",
+    "dep:rfd",
+    "dep:log",
+]
+pdf-viewer = ["gui", "pj-ui-kit/pdf-viewer"]
+raster-bleed = ["pj-imposition/raster-bleed"]
+
+[dependencies]
+pj-calibration = { path = "../pj-calibration" }
+pj-document = { path = "../pj-document" }
+pj-geometry = { path = "../pj-geometry" }
+pj-imposition = { path = "../pj-imposition", features = ["serde"] }
+pj-project = { path = "../pj-project", default-features = false, features = ["imposition"] }
+pj-storage = { path = "../pj-storage" }
+pj-units = { path = "../pj-units", features = ["serde"] }
+clap.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# Optional GUI dependencies (omitted under `--no-default-features`)
+pj-runtime = { path = "../pj-runtime", optional = true }
+pj-ui-kit = { path = "../pj-ui-kit", default-features = false, optional = true }
+eframe = { workspace = true, features = ["persistence"], optional = true }
+egui = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
